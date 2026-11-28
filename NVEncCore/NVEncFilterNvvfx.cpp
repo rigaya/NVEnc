@@ -705,17 +705,29 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen does not support interlaced input.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
-    // Decoder/VPP pipelines can normalize 10-bit 4:2:0 to 16-bit planar YV12_16.
-    // All accepted high-depth formats have a GPU path to P010; never fall back to RGBA8.
+    if (prm->vuiInfo.matrix == RGY_MATRIX_UNSPECIFIED) {
+        prm->vuiInfo.matrix = (CspMatrix)COLOR_VALUE_AUTO_RESOLUTION;
+    }
+    prm->vuiInfo.apply_auto(prm->vuiInfo, pParam->frameIn.height);
+    const auto& vui = prm->vuiInfo;
     const auto inputCsp = pParam->frameIn.csp;
-    m_hdr10 = inputCsp == RGY_CSP_P010
-        || inputCsp == RGY_CSP_YV12_10
-        || inputCsp == RGY_CSP_YV12_16;
-    if (RGY_CSP_BIT_DEPTH[inputCsp] > 8 && !m_hdr10) {
-        AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen unsupported high-bit-depth input CSP: %s (expected P010, YV12_10, or YV12_16).\n"), RGY_CSP_NAMES[inputCsp]);
+    const bool hdr10 = vui.transfer == RGY_TRANSFER_ST2084;
+    if (vui.transfer == RGY_TRANSFER_ARIB_B67) {
+        AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen does not support HLG input.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
-    if (m_hdr10 && ((pParam->frameIn.width | pParam->frameIn.height) & 1)) {
+    if (hdr10) {
+        if (vui.matrix != RGY_MATRIX_BT2020_NCL || vui.colorprim != RGY_PRIM_BT2020) {
+            AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen HDR10 requires BT.2020 primaries and BT.2020 NCL matrix.\n"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+        // デコーダーや前段フィルタが10bit 4:2:0をYV12_16に変換する場合がある。
+        if (inputCsp != RGY_CSP_P010 && inputCsp != RGY_CSP_YV12_10 && inputCsp != RGY_CSP_YV12_16) {
+            AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen unsupported HDR10 input CSP: %s (expected P010, YV12_10, or YV12_16).\n"), RGY_CSP_NAMES[inputCsp]);
+            return RGY_ERR_UNSUPPORTED;
+        }
+    }
+    if (hdr10 && ((pParam->frameIn.width | pParam->frameIn.height) & 1)) {
         AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen P010 requires even dimensions.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
@@ -730,6 +742,11 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
     AddMessage(RGY_LOG_DEBUG, _T("GPU CC: %d.%d.\n"),
         prm->compute_capability.first, prm->compute_capability.second);
 
+    if (m_effect && m_hdr10 != hdr10) {
+        close();
+        m_param.reset();
+    }
+    m_hdr10 = hdr10;
     auto err = initEffect(prm->modelDir);
     if (err != RGY_ERR_NONE) {
         return err;
@@ -740,7 +757,7 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         return err;
     }
 
-    // Keep SDR RGBA8 unchanged; P010 uses packed RGB10A2 end-to-end inside VFG.
+    // SDRの高ビット深度フレームも、補間時はRGBA8に変換する。
     const auto vfgFormat = m_hdr10 ? NVCV_RGB10A2 : NVCV_RGBA;
     const auto vfgType   = m_hdr10 ? NVCV_P32 : NVCV_U8;
     if (!m_prevImg || (int)m_prevImg->width != pParam->frameIn.width || (int)m_prevImg->height != pParam->frameIn.height) {
@@ -808,10 +825,6 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         return RGY_ERR_INVALID_PARAM;
     }
 
-    if (prm->vuiInfo.matrix == RGY_MATRIX_UNSPECIFIED) {
-        prm->vuiInfo.matrix = (CspMatrix)COLOR_VALUE_AUTO_RESOLUTION;
-    }
-    prm->vuiInfo.apply_auto(prm->vuiInfo, pParam->frameIn.height);
     if (m_hdr10 && pParam->frameIn.csp != RGY_CSP_P010) {
         // Preserve high-depth samples while normalizing YV12_10 / YV12_16 to P010 on GPU.
         auto filter = std::make_unique<NVEncFilterCspCrop>();
@@ -851,19 +864,15 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         m_dstCrop = std::move(filter);
     }
     if (m_hdr10) {
-        // Preserve the P010 16-bit storage (10 effective bits) and BT.2020 NCL.
-        // NvCVImage_Transfer converts between YUV420/U16 and RGB10A2/P32 on GPU.
-        if (prm->vuiInfo.matrix != RGY_MATRIX_BT2020_NCL) {
-            AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen 10-bit path requires BT.2020 NCL.\n"));
-            return RGY_ERR_UNSUPPORTED;
-        }
         const auto allocYuv = [&](std::unique_ptr<NvCVImage>& img) -> RGY_ERR {
             if (!img) img = std::make_unique<NvCVImage>();
             const auto status = err_to_rgy(NvCVImage_Alloc(img.get(),
                 pParam->frameIn.width, pParam->frameIn.height,
                 NVCV_YUV420, NVCV_U16, NVCV_NV12, NVCV_GPU, 1));
-            if (status == RGY_ERR_NONE)
-                img->colorspace = NVCV_2020 | NVCV_VIDEO_RANGE | NVCV_CHROMA_COSITED;
+            if (status == RGY_ERR_NONE) {
+                const auto range = vui.colorrange == RGY_COLORRANGE_FULL ? NVCV_FULL_RANGE : NVCV_VIDEO_RANGE;
+                img->colorspace = NVCV_2020 | range | NVCV_CHROMA_COSITED;
+            }
             return status;
         };
         if ((sts = allocYuv(m_hdrYuvIn)) != RGY_ERR_NONE ||
@@ -881,7 +890,9 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         paramCrop->frameIn = pParam->frameIn;
         paramCrop->frameOut = paramCrop->frameIn;
         paramCrop->frameOut.csp = RGY_CSP_RGB32;
-        paramCrop->matrix = prm->vuiInfo.matrix;
+        paramCrop->frameOut.bitdepth = RGY_CSP_BIT_DEPTH[RGY_CSP_RGB32];
+        paramCrop->matrix = vui.matrix;
+        paramCrop->colorrange = vui.colorrange;
         paramCrop->baseFps = pParam->baseFps;
         paramCrop->frameIn.mem_type = RGY_MEM_TYPE_GPU;
         paramCrop->frameOut.mem_type = RGY_MEM_TYPE_GPU;
@@ -901,7 +912,9 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         shared_ptr<NVEncFilterParamCrop> paramCrop(new NVEncFilterParamCrop());
         paramCrop->frameIn = pParam->frameOut;
         paramCrop->frameIn.csp = RGY_CSP_RGB32;
-        paramCrop->matrix = prm->vuiInfo.matrix;
+        paramCrop->frameIn.bitdepth = RGY_CSP_BIT_DEPTH[RGY_CSP_RGB32];
+        paramCrop->matrix = vui.matrix;
+        paramCrop->colorrange = vui.colorrange;
         paramCrop->frameOut = pParam->frameOut;
         paramCrop->baseFps = pParam->baseFps;
         paramCrop->frameIn.mem_type = RGY_MEM_TYPE_GPU;
