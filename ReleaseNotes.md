@@ -1,5 +1,9 @@
 # NVEnc Release Notes
 
+## 9.43
+
+- Fix NVVFX Frame Generation incorrectly identifies high-bit-depth SDR buffers as HDR. ( #817 )
+
 ## 9.42
 
 - Allow ngx-vsr quality 4 (Q4) and Streaming Ultra (23) at the same resolution as the input in [--vpp-resize](./NVEncC_Options.en.md#--vpp-resize-string-or-param1value1param2value2). ( #816 )
