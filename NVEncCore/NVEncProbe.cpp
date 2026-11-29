@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdint>
 #include "rgy_util.h"
+#include "rgy_perf_monitor.h"
 #include "NVEncDevice.h"
 #include "NVEncProbe.h"
 
@@ -18,6 +19,44 @@ Json cuda_pci_bdf(CUdevice device) {
         return nullptr;
     }
     return rgy_probe::identity_string(rgy_gpu_inventory::normalize_pci_bdf(busId));
+}
+
+Json cuda_compute_capability(CUdevice device) {
+    int major = 0, minor = 0;
+    if (cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device) != CUDA_SUCCESS
+        || cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device) != CUDA_SUCCESS) {
+        return nullptr;
+    }
+    return strsprintf("%d.%d", major, minor);
+}
+
+Json nvidia_driver_version() {
+#if ENABLE_NVML
+    auto library = RGY_LOAD_LIBRARY(NVML_DLL_PATH);
+    if (!library) library = RGY_LOAD_LIBRARY(NVML_DLL_PATH_FALLBACK);
+    if (!library) return nullptr;
+
+    // ドライバーの版はシステム共通で、GPUハンドルやPCIe情報の取得を必要としない。
+    const auto init = reinterpret_cast<pfnvmlInit>(RGY_GET_PROC_ADDRESS(library, "nvmlInit_v2"));
+    const auto shutdown = reinterpret_cast<pfnvmlShutdown>(RGY_GET_PROC_ADDRESS(library, "nvmlShutdown"));
+    const auto getVersion = reinterpret_cast<pfnvmlSystemGetDriverVersion>(
+        RGY_GET_PROC_ADDRESS(library, "nvmlSystemGetDriverVersion"));
+    char version[80] = {};
+    bool obtained = false;
+    if (init && shutdown && getVersion && init() == NVML_SUCCESS) {
+        obtained = getVersion(version, sizeof(version)) == NVML_SUCCESS;
+        shutdown();
+    }
+    RGY_FREE_LIBRARY(library);
+    if (obtained && version[0]) {
+        std::string release(version);
+        const auto majorEnd = release.find('.');
+        if (majorEnd != std::string::npos) {
+            return release.substr(0, release.find('.', majorEnd + 1));
+        }
+    }
+#endif
+    return nullptr;
 }
 
 Json cuda_uuid(CUdevice device) {
@@ -152,6 +191,7 @@ int nvenc_probe_devices() {
         return 1;
     }
 
+    const auto driverVersion = nvidia_driver_version();
     std::vector<std::unique_ptr<NVGPUInfo>> gpuList;
     const auto status = ctrl.GetDeviceList(gpuList, 0, false, [&](int index, RGY_ERR error) {
         auto failure = rgy_probe::get_failure();
@@ -168,6 +208,8 @@ int nvenc_probe_devices() {
         char name[256] = {};
         device["name"] = cuDeviceGetName(name, sizeof(name), cudaDevice) == CUDA_SUCCESS
             ? Json(rgy_probe::utf8(char_to_tstring(name).c_str())) : Json(nullptr);
+        device["cuda_compute_capability"] = cuda_compute_capability(cudaDevice);
+        device["driver_version"] = driverVersion;
         device["encode_test_visible"] = false;
         rgy_probe::set_encode_failure(device, std::move(failure));
         devices.push_back(std::move(device));
@@ -183,6 +225,8 @@ int nvenc_probe_devices() {
     for (const auto &gpu : gpuList) {
         auto device = nvenc_probe_device_identity(gpu->id(), gpu->cudevicetx());
         device["name"] = rgy_probe::utf8(gpu->name().c_str());
+        device["cuda_compute_capability"] = strsprintf("%d.%d", gpu->cc().first, gpu->cc().second);
+        device["driver_version"] = driverVersion;
         // --check-hwと同じNVEnc GUIDの一覧から判定する。
         const auto& features = gpu->nvenc_codec_features();
         const auto supports = [&](const GUID& codec) {
