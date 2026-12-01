@@ -3753,12 +3753,11 @@ void NVEncFilterCspCrop::close() {
 }
 
 
-// VFG HDR10: GPU-only BT.2020 non-constant-luminance Y'CbCr <-> R10G10B10A2.
+// VFG用にBT.2020 NCLのP010とRGB10A2をGPU上で相互変換する。
 // P010の上位10bitを入力のレンジに応じて正規化する。
-// RGB10A2 stores full-range PQ-coded RGB' (R in bits 0-9, G 10-19,
-// B 20-29, opaque alpha 30-31). No SDR tonemapping or 8-bit intermediate.
-// Keep this adjacent to the existing CUDA colorspace kernels.
-namespace nvvfx_hdr10 {
+// RGB10A2のフルレンジRGB′にはPQまたはHLGの信号値を格納し、伝達特性は変換しない。
+// Rは0–9bit、Gは10–19bit、Bは20–29bit、不透明アルファは30–31bit。
+namespace nvvfx_rgb10a2 {
 
 __device__ __forceinline__ float saturate01(float v) {
     return fminf(fmaxf(v, 0.0f), 1.0f);
@@ -3834,14 +3833,14 @@ __global__ void rgbToP010Kernel(const uint8_t* srcRgb, int srcPitch,
     outUV[bx * 2]     = (uint16_t)(video10(avgU * .25f, 512.f, fullrange ? 1023.f : 896.f, fullrange ? 0 : 64, fullrange ? 1023 : 960) << 6);
     outUV[bx * 2 + 1] = (uint16_t)(video10(avgV * .25f, 512.f, fullrange ? 1023.f : 896.f, fullrange ? 0 : 64, fullrange ? 1023 : 960) << 6);
 }
-} // namespace nvvfx_hdr10
+} // namespace nvvfx_rgb10a2
 
 cudaError_t runNvvfxP010ToRGB10A2(
     const uint8_t* y, const uint8_t* uv, int srcPitch,
     uint8_t* rgb, int rgbPitch, int width, int height, bool fullrange, cudaStream_t stream) {
     const dim3 block(32, 8);
     const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
-    nvvfx_hdr10::p010ToRgbKernel<<<grid, block, 0, stream>>>(
+    nvvfx_rgb10a2::p010ToRgbKernel<<<grid, block, 0, stream>>>(
         y, uv, srcPitch, rgb, rgbPitch, width, height, fullrange);
     return cudaPeekAtLastError();
 }
@@ -3853,7 +3852,7 @@ cudaError_t runNvvfxRGB10A2ToP010(
     const dim3 block(32, 8);
     const dim3 grid(((width / 2) + block.x - 1) / block.x,
                     ((height / 2) + block.y - 1) / block.y);
-    nvvfx_hdr10::rgbToP010Kernel<<<grid, block, 0, stream>>>(
+    nvvfx_rgb10a2::rgbToP010Kernel<<<grid, block, 0, stream>>>(
         rgb, rgbPitch, y, uv, dstPitch, width, height, fullrange);
     return cudaPeekAtLastError();
 }
