@@ -389,9 +389,9 @@ std::pair<RGY_ERR, const TCHAR *> RGYParallelEnc::isParallelEncPossible(const en
     if (prm->common.nTrimCount != 0) {
         return { RGY_ERR_UNSUPPORTED, _T("Parallel encoding is not possible: --trim is eanbled.\n") };
     }
-#if ENCODER_QSV || ENCODER_NVENC
+#if ENCODER_QSV || ENCODER_NVENC || ENCODER_VCEENC
     if (prm->dynamicRC.size() > 0 && prm->ctrl.parallelEnc.chunkPipeHandles.size() == 0) {
-        return { RGY_ERR_UNSUPPORTED, _T("Parallel encoding is not possible: --dynamic-rc is eanbled.\n") };
+        return { RGY_ERR_UNSUPPORTED, _T("Parallel encoding is not possible: --dynamic-rc is enabled.\n") };
     }
 #endif
     if (prm->common.timecodeFile.length() != 0) {
@@ -491,7 +491,7 @@ encParams RGYParallelEnc::genPEParam(const int ip, const encParams *prm, rgy_rat
     prmParallel.common.maxCll.clear(); // 親プロセスでmux時に行う
     prmParallel.common.timecode = false; // 親プロセスでmux時に行う
     prmParallel.common.timecodeFile.clear(); // 親プロセスでmux時に行う
-#if ENCODER_QSV || ENCODER_NVENC
+#if ENCODER_QSV || ENCODER_NVENC || ENCODER_VCEENC
     if (prmParallel.dynamicRC.size() > 0) {
         const auto chunkStartFrameId = prmParallel.ctrl.parallelEnc.chunkPipeHandles.front().startFrameId;
         if (chunkStartFrameId < 0) {
@@ -499,13 +499,30 @@ encParams RGYParallelEnc::genPEParam(const int ip, const encParams *prm, rgy_rat
         } else {
             const auto origDynamicRC = prmParallel.dynamicRC;
             prmParallel.dynamicRC.clear();
-            for (auto& origRC : origDynamicRC) {
+            for (const auto& origRC : origDynamicRC) {
                 auto rc = origRC;
-                rc.start = std::max(0, rc.start - chunkStartFrameId);
-                rc.end = rc.end - chunkStartFrameId;
-                if (rc.end >= 0) {
+                if (rc.startTime >= 0.0 || rc.endTime >= 0.0) {
+                    // 時刻指定ゾーン: 子のタイムスタンプも絶対時刻 (上でタイムベースを強制上書き)
+                    // なのでそのまま有効。補正不要。
                     prmParallel.dynamicRC.push_back(rc);
+                    continue;
                 }
+                // フレーム番号指定ゾーン: チャンク内0起点のフレーム番号へ変換する
+                if (rc.end >= 0 && rc.end < chunkStartFrameId) {
+                    continue; // ゾーン全体がチャンク開始より前 → 破棄
+                }
+                if (rc.start < chunkStartFrameId) {
+                    rc.start = 0; // またがりは先頭でクランプ
+                } else {
+                    rc.start -= chunkStartFrameId;
+                }
+                if (rc.end >= 0) {
+                    rc.end -= chunkStartFrameId; // 省略 (end<0) は終端のまま残す
+                }
+                // チャンク終端でのはみ出し (end がチャンク末尾を超える) はクランプしない:
+                // 子のフレーム番号はチャンク内0起点で単調増加なので、はみ出したゾーンは
+                // 子では自然にマッチしなくなるだけ
+                prmParallel.dynamicRC.push_back(rc);
             }
         }
     }
