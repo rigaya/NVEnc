@@ -255,6 +255,7 @@
     - [--vpp-chromashift \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-chromashift-param1value1param2value2)
     - [--vpp-deblock \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-deblock-param1value1param2value2)
     - [--vpp-deflicker \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-deflicker-param1value1param2value2)
+    - [--vpp-autolevels \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-autolevels-param1value1param2value2)
     - [--vpp-stab \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-stab-param1value1param2value2)
     - [--vpp-colorfix \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-colorfix-param1value1param2value2)
     - [--vpp-dehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-dehalo-param1value1param2value2)
@@ -1998,6 +1999,7 @@ vpp过滤器的应用顺序是固定的，与命令行的顺序无关，将按�
 - [--vpp-chromashift](#--vpp-chromashift-param1value1param2value2)
 - [--vpp-deblock](#--vpp-deblock-param1value1param2value2)
 - [--vpp-deflicker](#--vpp-deflicker-param1value1param2value2)
+- [--vpp-autolevels](#--vpp-autolevels-param1value1param2value2)
 - [--vpp-stab](#--vpp-stab-param1value1param2value2)
 - [--vpp-colorfix](#--vpp-colorfix-param1value1param2value2)
 - [--vpp-dehalo](#--vpp-dehalo-param1value1param2value2)
@@ -3723,6 +3725,39 @@ H.264 非强滤波风格的空间去块滤镜。这是作用于输入图像的 V
   --vpp-deflicker
   --vpp-deflicker strength=0.8,damping=0.9,frames=60,predictor=false,chroma=true
   ```
+
+### --vpp-autolevels [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
+根据同一场景中相邻帧的亮度统计调整YUV电平和色度增益。在`--vpp-deflicker`之后运行。
+
+| 参数 | 默认值 | 说明 |
+|:--|:--|:--|
+| autolevel | true | 从亮度直方图估计输入电平。设为false且未指定输入电平时，使用采样值的完整范围。 |
+| autogamma | false | 根据同一场景内的平均亮度自动估算伽马。 |
+| gamma | 1.0 | 手动设置伽马，必须大于0。启用autogamma时不使用此值。 |
+| midpoint | 0.5 | 自动伽马的目标中点，必须大于0且小于1。 |
+| gammin, gammax | 1/gammax, 1.5 | 自动伽马的上下限。gammin为0.1～1.0，gammax为1.0～10.0。 |
+| radius | 7 | 当前帧前后各纳入统计的帧数，最小为0。输出另有2帧延迟，以便异步读取统计结果。 |
+| scene_thresh | 20 | 初次场景切换检测的亮度变化阈值，范围0～255。 |
+| sc2_thresh | 12 | 二次检测的像素亮度差阈值，范围0～256。设为256可禁用二次检测。 |
+| sc2_perc | 33.33 | 二次检测所需的变化像素比例，范围为0%以上且小于100%。 |
+| ignore | 1/512 | 亮度直方图两端分别排除的像素比例，范围0～0.45。 |
+| ignore_low, ignore_high | ignore | 分别覆盖暗部和亮部的排除比例。 |
+| border, border_l, border_r, border_t, border_b | 0 | 排除在统计之外的边缘宽度，以像素为单位。每边取通用设置和该边设置的较大值。 |
+| min_range | 100 | 当前帧的亮度范围小于此值时减弱调整。设为0可禁用，否则范围为64～128。 |
+| input_low, input_high | 自动 | 指定输入电平，范围0～255。两者均指定时，下限必须小于上限。 |
+| output_low, output_high | 自动 | 指定输出电平，范围0～255。有限范围默认为16/235，完整范围默认为0/255。 |
+
+输入和输出电平及场景切换阈值以8位为基准，并在内部转换为实际处理位深。可以用`-1`显式选择自动电平。电平范围使用输入VUI；输入未指定范围时，可显式指定`--colorrange full`或`--colorrange limited`。
+
+- 示例
+
+  ```
+  --vpp-autolevels
+  --vpp-autolevels radius=1,border=8,ignore_high=0.01
+  --vpp-autolevels autolevel=false,autogamma=true,gammax=10
+  ```
+
+参考了Theodor Anschütz、Jim Battle和StainlessS的AutoLevels行为。
 
 ### --vpp-stab [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
 CUDA 相机抖动稳定器。通过相位相关性从亮度平面估计帧间平移，并对画面进行形变补偿。

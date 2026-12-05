@@ -250,6 +250,7 @@
   - [--vpp-chromashift \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-chromashift-param1value1param2value2)
   - [--vpp-deblock \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-deblock-param1value1param2value2)
   - [--vpp-deflicker \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-deflicker-param1value1param2value2)
+  - [--vpp-autolevels \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-autolevels-param1value1param2value2)
   - [--vpp-stab \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-stab-param1value1param2value2)
   - [--vpp-colorfix \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-colorfix-param1value1param2value2)
   - [--vpp-dehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-dehalo-param1value1param2value2)
@@ -1938,6 +1939,7 @@ vppフィルタの適用順は固定で、コマンドラインの順序によ�
 - [--vpp-chromashift](#--vpp-chromashift-param1value1param2value2)
 - [--vpp-deblock](#--vpp-deblock-param1value1param2value2)
 - [--vpp-deflicker](#--vpp-deflicker-param1value1param2value2)
+- [--vpp-autolevels](#--vpp-autolevels-param1value1param2value2)
 - [--vpp-stab](#--vpp-stab-param1value1param2value2)
 - [--vpp-colorfix](#--vpp-colorfix-param1value1param2value2)
 - [--vpp-dehalo](#--vpp-dehalo-param1value1param2value2)
@@ -3703,6 +3705,39 @@ H.264の非強フィルタ相当の空間デブロックフィルタ。エンコ
   --vpp-deflicker
   --vpp-deflicker strength=0.8,damping=0.9,frames=60,predictor=false,chroma=true
   ```
+
+### --vpp-autolevels [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
+同一シーン内の近傍フレームの輝度統計に基づき、YUVのレベルと色差のゲインを補正する。`--vpp-deflicker`の直後に適用される。
+
+| パラメータ | 既定値 | 意味 |
+|:--|:--|:--|
+| autolevel | true | 輝度ヒストグラムから入力レベルを推定する。falseで入力レベルを指定しなければ、画素値の全範囲を使う。 |
+| autogamma | false | 平均輝度からガンマを推定する。 |
+| gamma | 1.0 | autogammaがfalseのときに使う手動ガンマ(0より大きい値)。 |
+| midpoint | 0.5 | 自動ガンマの目標値(0より大きく1未満)。 |
+| gammin, gammax | 1/gammax, 1.5 | 自動ガンマの下限(0.1～1.0)と上限(1.0～10.0)。 |
+| radius | 7 | 統計に使う前後それぞれのフレーム数。0なら当該フレームのみを使う。 |
+| scene_thresh | 20 | シーンチェンジの一次判定のしきい値(0～255)。 |
+| sc2_thresh | 12 | 二次判定で使う画素差のしきい値(0～256)。256で二次判定を無効化する。 |
+| sc2_perc | 33.33 | 二次判定で必要な変化画素の割合(0%以上100%未満)。 |
+| ignore | 1/512 | ヒストグラムの両端から除外する画素の割合(0～0.45)。 |
+| ignore_low, ignore_high | ignore | 暗い側と明るい側の除外割合をそれぞれ上書きする。 |
+| border, border_l, border_r, border_t, border_b | 0 | 統計から除外する縁の幅を画素単位で指定する。各辺には`border`と各辺の指定値の大きい方を使う。 |
+| min_range | 100 | 当該フレームの輝度範囲がこの値より小さいときに補正を弱める。0で無効、64～128で指定する。 |
+| input_low, input_high | 自動 | 入力レベルを0～255で上書きする。両方を指定するときは下限を上限より小さくする。 |
+| output_low, output_high | 自動 | 出力レベルを0～255で上書きする。既定値はリミテッドレンジで16/235、フルレンジで0/255。 |
+
+入力・出力レベルとシーンチェンジのしきい値は8bit基準で指定し、内部で入力ビット深度に合わせて変換する。入力・出力レベルの自動設定は`-1`で明示できる。レンジには入力のVUIを使う。入力のレンジが未指定で、`--colorrange full`または`--colorrange limited`を明示した場合は、その指定を使う。
+
+- 使用例
+
+  ```
+  --vpp-autolevels
+  --vpp-autolevels radius=1,border=8,ignore_high=0.01
+  --vpp-autolevels autolevel=false,autogamma=true,gammax=10
+  ```
+
+Theodor Anschütz、Jim Battle、StainlessSによるAutoLevelsの動作を参考にした。
 
 ### --vpp-stab [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
 CUDAによる手ぶれ補正フィルタ。輝度成分から位相相関でフレーム間の平行移動を推定し、フレームをワープして補正する。

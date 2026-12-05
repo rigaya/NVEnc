@@ -112,6 +112,7 @@
 #include "NVEncFilterChromaShift.h"
 #include "NVEncFilterDeblock.h"
 #include "NVEncFilterDeflicker.h"
+#include "NVEncFilterAutoLevels.h"
 #include "NVEncFilterStab.h"
 #include "NVEncFilterColorFix.h"
 #include "NVEncFilterGuidedFilter.h"
@@ -3111,6 +3112,7 @@ std::vector<VppType> NVEncCore::CreateVppFilterOrder(const InEncodeVideoParam *i
     if (inputParam->vpp.chromashift.enable) filterPipeline.push_back(VppType::CL_CHROMASHIFT);
     if (inputParam->vpp.deblock.enable)    filterPipeline.push_back(VppType::CL_DEBLOCK);
     if (inputParam->vpp.deflicker.enable)  filterPipeline.push_back(VppType::CL_DEFLICKER);
+    if (inputParam->vpp.autolevels.enable) filterPipeline.push_back(VppType::CL_AUTOLEVELS);
     if (inputParam->vpp.stab.enable)       filterPipeline.push_back(VppType::CL_STAB);
     if (inputParam->vpp.colorfix.enable)   filterPipeline.push_back(VppType::CL_COLORFIX);
     if (inputParam->vpp.dehaze.enable)     filterPipeline.push_back(VppType::CL_DEHAZE);
@@ -3383,7 +3385,10 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     };
 
     size_t ifilter = 0;
-    if (filterPipeline.size() > 0 && (inputFrame.csp != firstFilterCsp || filterPipeline.front() == VppType::CL_CROP)) {
+    // AutoLevelsが最初に来る場合も、出力が遅延する前に入力面の解放をキューで管理できるようにする。
+    if (!filterPipeline.empty() && (inputFrame.csp != firstFilterCsp
+        || filterPipeline.front() == VppType::CL_CROP
+        || filterPipeline.front() == VppType::CL_AUTOLEVELS)) {
         if (filterPipeline.front() == VppType::CL_CROP) {
             ifilter++;
         }
@@ -4900,6 +4905,33 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         //パラメータ情報を更新
         m_pLastFilterParam = std::dynamic_pointer_cast<NVEncFilterParam>(param);
         //入力フレーム情報を更新
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
+        return RGY_ERR_NONE;
+    }
+    if (vppType == VppType::CL_AUTOLEVELS) {
+        auto filter = std::make_unique<NVEncFilterAutoLevels>();
+        auto param = std::make_shared<NVEncFilterParamAutoLevels>();
+        param->autolevels = inputParam->vpp.autolevels;
+        param->sampleBitDepth = std::min<int>(RGY_CSP_BIT_DEPTH[inputFrame.csp], GetEncoderBitDepth(inputParam));
+        param->vui = vuiInfo;
+        const auto inputRange = param->vui.colorrange;
+        const auto requestedRange = inputParam->common.out_vui.colorrange;
+        if ((inputRange == RGY_COLORRANGE_UNSPECIFIED || inputRange == RGY_COLORRANGE_AUTO)
+            && (requestedRange == RGY_COLORRANGE_FULL || requestedRange == RGY_COLORRANGE_LIMITED)) {
+            param->vui.colorrange = requestedRange;
+        }
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
+        const auto sts = filter->init(param, m_pLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        cufilters.push_back(std::move(filter));
+        m_pLastFilterParam = param;
         inputFrame = param->frameOut;
         m_encFps = param->baseFps;
         return RGY_ERR_NONE;

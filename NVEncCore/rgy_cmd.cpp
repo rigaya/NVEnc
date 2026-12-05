@@ -8204,6 +8204,130 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         return 0;
     }
+    if (IS_OPTION("vpp-autolevels") && ENABLE_VPP_FILTER_AUTOLEVELS) {
+        auto settings = vpp->autolevels;
+        settings.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            vpp->autolevels = settings;
+            return 0;
+        }
+        i++;
+        double ignore = -1.0;
+        bool hasIgnoreLow = false;
+        bool hasIgnoreHigh = false;
+        const auto paramList = std::vector<std::string>{
+            "enable", "autolevel", "autogamma", "gamma", "midpoint", "gammax", "gammin",
+            "radius", "scene_thresh", "sc2_thresh", "sc2_perc", "ignore", "ignore_low", "ignore_high",
+            "border", "border_l", "border_r", "border_t", "border_b", "min_range",
+            "input_low", "input_high", "output_low", "output_high"
+        };
+        const struct {
+            const TCHAR *name;
+            bool *value;
+        } boolParams[] = {
+            { _T("enable"), &settings.enable },
+            { _T("autolevel"), &settings.autolevel },
+            { _T("autogamma"), &settings.autogamma },
+        };
+        const struct {
+            const TCHAR *name;
+            int *value;
+            int min;
+            int max;
+        } intParams[] = {
+            { _T("radius"), &settings.radius, 0, std::numeric_limits<int>::max() - 2 },
+            { _T("scene_thresh"), &settings.scene_thresh, 0, 255 },
+            { _T("sc2_thresh"), &settings.sc2_thresh, 0, 256 },
+            { _T("border"), &settings.border, 0, std::numeric_limits<int>::max() },
+            { _T("border_l"), &settings.border_l, 0, std::numeric_limits<int>::max() },
+            { _T("border_r"), &settings.border_r, 0, std::numeric_limits<int>::max() },
+            { _T("border_t"), &settings.border_t, 0, std::numeric_limits<int>::max() },
+            { _T("border_b"), &settings.border_b, 0, std::numeric_limits<int>::max() },
+            { _T("min_range"), &settings.min_range, 0, 128 },
+            { _T("input_low"), &settings.input_low, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, 255 },
+            { _T("input_high"), &settings.input_high, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, 255 },
+            { _T("output_low"), &settings.output_low, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, 255 },
+            { _T("output_high"), &settings.output_high, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, 255 },
+        };
+        const struct {
+            const TCHAR *name;
+            double *value;
+            double min;
+            double max;
+        } floatParams[] = {
+            { _T("gamma"), &settings.gamma, 0.0, std::numeric_limits<double>::max() },
+            { _T("midpoint"), &settings.midpoint, 0.0, 1.0 },
+            { _T("gammax"), &settings.gammax, 1.0, 10.0 },
+            { _T("gammin"), &settings.gammin, 0.1, 1.0 },
+            { _T("sc2_perc"), &settings.sc2_perc, 0.0, 100.0 },
+            { _T("ignore"), &ignore, 0.0, 0.45 },
+            { _T("ignore_low"), &settings.ignore_low, 0.0, 0.45 },
+            { _T("ignore_high"), &settings.ignore_high, 0.0, 0.45 },
+        };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            const auto pos = param.find(_T('='));
+            if (pos == tstring::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            const auto param_arg = tolowercase(param.substr(0, pos));
+            const auto param_val = param.substr(pos + 1);
+            const auto invalidValue = [&]() {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            };
+            const auto matchesName = [&](const auto &entry) { return param_arg == entry.name; };
+            try {
+                size_t parsed = 0;
+                if (const auto entry = std::find_if(std::begin(boolParams), std::end(boolParams), matchesName);
+                    entry != std::end(boolParams)) {
+                    if (cmd_string_to_bool(entry->value, param_val)) {
+                        return invalidValue();
+                    }
+                } else if (const auto entryInt = std::find_if(std::begin(intParams), std::end(intParams), matchesName);
+                    entryInt != std::end(intParams)) {
+                    const auto value = std::stoi(param_val, &parsed);
+                    if (parsed != param_val.size() || value < entryInt->min || value > entryInt->max
+                        || (entryInt->value == &settings.min_range && value > 0 && value < 64)) {
+                        return invalidValue();
+                    }
+                    *entryInt->value = value;
+                } else if (const auto entryFloat = std::find_if(std::begin(floatParams), std::end(floatParams), matchesName);
+                    entryFloat != std::end(floatParams)) {
+                    const auto value = std::stod(param_val, &parsed);
+                    if (parsed != param_val.size() || !std::isfinite(value) || value < entryFloat->min || value > entryFloat->max
+                        || (entryFloat->value == &settings.gamma && value == 0.0)
+                        || (entryFloat->value == &settings.midpoint && (value == 0.0 || value == 1.0))
+                        || (entryFloat->value == &settings.sc2_perc && value == 100.0)) {
+                        return invalidValue();
+                    }
+                    *entryFloat->value = value;
+                    hasIgnoreLow |= entryFloat->value == &settings.ignore_low;
+                    hasIgnoreHigh |= entryFloat->value == &settings.ignore_high;
+                } else {
+                    print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                    return 1;
+                }
+            } catch (const std::exception &) {
+                return invalidValue();
+            }
+        }
+        if (ignore >= 0.0) {
+            if (!hasIgnoreLow) {
+                settings.ignore_low = ignore;
+            }
+            if (!hasIgnoreHigh) {
+                settings.ignore_high = ignore;
+            }
+        }
+        if (settings.input_low >= 0 && settings.input_high >= 0 && settings.input_low >= settings.input_high) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" input_high="),
+                strsprintf(_T("%d (must exceed input_low)"), settings.input_high));
+            return 1;
+        }
+        vpp->autolevels = settings;
+        return 0;
+    }
     if (IS_OPTION("vpp-stab") && ENABLE_VPP_FILTER_STAB) {
         vpp->stab.enable = true;
         if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
@@ -15343,6 +15467,42 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             cmd << _T(" --vpp-deflicker");
         }
     }
+    if (ENABLE_VPP_FILTER_AUTOLEVELS && param->autolevels != defaultPrm->autolevels) {
+        tmp.str(tstring());
+        if (!param->autolevels.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->autolevels.enable || save_disabled_prm) {
+            constexpr int precision = std::numeric_limits<double>::max_digits10;
+            ADD_BOOL(_T("autolevel"), autolevels.autolevel);
+            ADD_BOOL(_T("autogamma"), autolevels.autogamma);
+            ADD_FLOAT(_T("gamma"), autolevels.gamma, precision);
+            ADD_FLOAT(_T("midpoint"), autolevels.midpoint, precision);
+            ADD_FLOAT(_T("gammax"), autolevels.gammax, precision);
+            ADD_FLOAT(_T("gammin"), autolevels.gammin, precision);
+            ADD_NUM(_T("radius"), autolevels.radius);
+            ADD_NUM(_T("scene_thresh"), autolevels.scene_thresh);
+            ADD_NUM(_T("sc2_thresh"), autolevels.sc2_thresh);
+            ADD_FLOAT(_T("sc2_perc"), autolevels.sc2_perc, precision);
+            ADD_FLOAT(_T("ignore_low"), autolevels.ignore_low, precision);
+            ADD_FLOAT(_T("ignore_high"), autolevels.ignore_high, precision);
+            ADD_NUM(_T("border"), autolevels.border);
+            ADD_NUM(_T("border_l"), autolevels.border_l);
+            ADD_NUM(_T("border_r"), autolevels.border_r);
+            ADD_NUM(_T("border_t"), autolevels.border_t);
+            ADD_NUM(_T("border_b"), autolevels.border_b);
+            ADD_NUM(_T("min_range"), autolevels.min_range);
+            ADD_NUM(_T("input_low"), autolevels.input_low);
+            ADD_NUM(_T("input_high"), autolevels.input_high);
+            ADD_NUM(_T("output_low"), autolevels.output_low);
+            ADD_NUM(_T("output_high"), autolevels.output_high);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-autolevels ") << tmp.str().substr(1);
+        } else if (param->autolevels.enable) {
+            cmd << _T(" --vpp-autolevels");
+        }
+    }
     if (param->stab != defaultPrm->stab) {
         tmp.str(tstring());
         if (!param->stab.enable && save_disabled_prm) {
@@ -17941,6 +18101,51 @@ tstring gen_cmd_help_vpp() {
         FILTER_DEFAULT_DEFLICKER_SCENE_THRESHOLD, FILTER_DEFAULT_DEFLICKER_FRAMES,
         FILTER_DEFAULT_DEFLICKER_PREDICTOR ? _T("true") : _T("false"),
         FILTER_DEFAULT_DEFLICKER_CHROMA ? _T("true") : _T("false"));
+#endif
+#if ENABLE_VPP_FILTER_AUTOLEVELS
+    str += strsprintf(_T("\n")
+        _T("  [color] Color adjustment\n")
+        _T("   --vpp-autolevels [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     adjust YUV levels using scene-aware luma statistics.\n")
+        _T("    params\n")
+        _T("      enable=<bool>             enable the filter (default: true)\n")
+        _T("      autolevel=<bool>           expand input levels (default: %s)\n")
+        _T("      autogamma=<bool>           estimate gamma from mean luma (default: %s)\n")
+        _T("      gamma=<float>             manual gamma > 0 (default: %.1f)\n")
+        _T("      midpoint=<float>          autogamma target, 0 < midpoint < 1 (default: %.1f)\n")
+        _T("      gammax=<float>            maximum autogamma (default: %.1f, range: 1.0..10.0)\n")
+        _T("      gammin=<float>            minimum autogamma (default: derived, range: 0.1..1.0)\n")
+        _T("                                if omitted, use 1/gammax\n")
+        _T("      radius=<int>              neighboring frames on each side (default: %d, range: 0..)\n")
+        _T("      scene_thresh=<int>        scene change threshold (default: %d, range: 0..255)\n")
+        _T("      sc2_thresh=<int>          pixel difference threshold (default: %d, range: 0..256)\n")
+        _T("                                256 disables the second scene change test\n")
+        _T("      sc2_perc=<float>          changed pixel threshold [%%], 0 <= value < 100 (default: %.2f)\n")
+        _T("      ignore=<float>            fraction to trim at each end (default: %.9f, range: 0..0.45)\n")
+        _T("      ignore_low=<float>        override dark-end trimming (default: %.9f, range: 0..0.45)\n")
+        _T("      ignore_high=<float>       override bright-end trimming (default: %.9f, range: 0..0.45)\n")
+        _T("      border=<int>              exclude border pixels from statistics (default: %d, range: 0..)\n")
+        _T("      border_l=<int>            left border, at least border (default: %d, range: 0..)\n")
+        _T("      border_r=<int>            right border, at least border (default: %d, range: 0..)\n")
+        _T("      border_t=<int>            top border, at least border (default: %d, range: 0..)\n")
+        _T("      border_b=<int>            bottom border, at least border (default: %d, range: 0..)\n")
+        _T("      min_range=<int>           fade protection, 0 disables (default: %d, range: 64..128)\n")
+        _T("      input_low=<int>           low input level, -1 for auto (default: %d, range: 0..255)\n")
+        _T("      input_high=<int>          high input level, -1 for auto (default: %d, range: 0..255)\n")
+        _T("      output_low=<int>          low output level, -1 for limited 16 or full 0 (default: %d, range: 0..255)\n")
+        _T("      output_high=<int>         high output level, -1 for limited 235 or full 255 (default: %d, range: 0..255)\n"),
+        FILTER_DEFAULT_AUTOLEVELS_AUTOLEVEL ? _T("true") : _T("false"),
+        FILTER_DEFAULT_AUTOLEVELS_AUTOGAMMA ? _T("true") : _T("false"),
+        FILTER_DEFAULT_AUTOLEVELS_GAMMA, FILTER_DEFAULT_AUTOLEVELS_MIDPOINT,
+        FILTER_DEFAULT_AUTOLEVELS_GAMMAX, FILTER_DEFAULT_AUTOLEVELS_RADIUS,
+        FILTER_DEFAULT_AUTOLEVELS_SCENE_THRESH, FILTER_DEFAULT_AUTOLEVELS_SC2_THRESH,
+        FILTER_DEFAULT_AUTOLEVELS_SC2_PERC, FILTER_DEFAULT_AUTOLEVELS_IGNORE,
+        FILTER_DEFAULT_AUTOLEVELS_IGNORE, FILTER_DEFAULT_AUTOLEVELS_IGNORE,
+        FILTER_DEFAULT_AUTOLEVELS_BORDER, FILTER_DEFAULT_AUTOLEVELS_BORDER,
+        FILTER_DEFAULT_AUTOLEVELS_BORDER, FILTER_DEFAULT_AUTOLEVELS_BORDER,
+        FILTER_DEFAULT_AUTOLEVELS_BORDER, FILTER_DEFAULT_AUTOLEVELS_MIN_RANGE,
+        FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO,
+        FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO);
 #endif
 #if ENABLE_VPP_FILTER_STAB
     str += strsprintf(_T("\n")

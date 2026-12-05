@@ -101,6 +101,7 @@ static const int RGY_AUDIO_QUALITY_DEFAULT = 0;
 #define ENABLE_VPP_FILTER_CHROMASHIFT  (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_DEBLOCK      (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_DEFLICKER    (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_AUTOLEVELS   (ENCODER_QSV || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_STAB         (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_COLORFIX     (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_DEHALO       (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
@@ -270,6 +271,8 @@ enum class VppType : int {
     CL_FRUC,
 
     CL_PAD,
+
+    CL_AUTOLEVELS,
 
     CL_MAX,
 };
@@ -682,6 +685,21 @@ static const float FILTER_DEFAULT_DEFLICKER_SCENE_THRESHOLD = 2.0f;
 static const int   FILTER_DEFAULT_DEFLICKER_FRAMES = 30;
 static const bool  FILTER_DEFAULT_DEFLICKER_PREDICTOR = true;
 static const bool  FILTER_DEFAULT_DEFLICKER_CHROMA = false;
+
+static const bool   FILTER_DEFAULT_AUTOLEVELS_AUTOLEVEL = true;
+static const bool   FILTER_DEFAULT_AUTOLEVELS_AUTOGAMMA = false;
+static const double FILTER_DEFAULT_AUTOLEVELS_GAMMA = 1.0;
+static const double FILTER_DEFAULT_AUTOLEVELS_MIDPOINT = 0.5;
+static const double FILTER_DEFAULT_AUTOLEVELS_GAMMAX = 1.5;
+static const double FILTER_DEFAULT_AUTOLEVELS_GAMMIN = -1.0;
+static const int    FILTER_DEFAULT_AUTOLEVELS_RADIUS = 7;
+static const int    FILTER_DEFAULT_AUTOLEVELS_SCENE_THRESH = 20;
+static const int    FILTER_DEFAULT_AUTOLEVELS_SC2_THRESH = 12;
+static const double FILTER_DEFAULT_AUTOLEVELS_SC2_PERC = 33.33;
+static const double FILTER_DEFAULT_AUTOLEVELS_IGNORE = 1.0 / 512.0;
+static const int    FILTER_DEFAULT_AUTOLEVELS_BORDER = 0;
+static const int    FILTER_DEFAULT_AUTOLEVELS_MIN_RANGE = 100;
+static const int    FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO = -1;
 static const float FILTER_DEFAULT_STAB_STRENGTH = 1.0f;
 static const float FILTER_DEFAULT_STAB_DAMPING = 0.9f;
 static const float FILTER_DEFAULT_STAB_TRUST_THRESHOLD = 0.3f;
@@ -3235,6 +3253,37 @@ struct VppDeflicker {
     tstring print() const;
 };
 
+struct VppAutoLevels {
+    bool enable;
+    bool autolevel;
+    bool autogamma;
+    double gamma;
+    double midpoint;
+    double gammax;
+    double gammin;
+    int radius;
+    int scene_thresh;
+    int sc2_thresh;
+    double sc2_perc;
+    double ignore_low;
+    double ignore_high;
+    int border;
+    int border_l;
+    int border_r;
+    int border_t;
+    int border_b;
+    int min_range;
+    int input_low;
+    int input_high;
+    int output_low;
+    int output_high;
+
+    VppAutoLevels();
+    bool operator==(const VppAutoLevels &x) const;
+    bool operator!=(const VppAutoLevels &x) const;
+    tstring print() const;
+};
+
 struct VppStab {
     bool  enable;
     float strength;
@@ -4103,6 +4152,7 @@ struct RGYParamVpp {
     VppChromaShift chromashift;
     VppDeblock deblock;
     VppDeflicker deflicker;
+    VppAutoLevels autolevels;
     VppStab stab;
     VppColorFix colorfix;
     VppDehalo dehalo;

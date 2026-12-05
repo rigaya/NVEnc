@@ -253,6 +253,7 @@
   - [--vpp-chromashift \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-chromashift-param1value1param2value2)
   - [--vpp-deblock \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-deblock-param1value1param2value2)
   - [--vpp-deflicker \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-deflicker-param1value1param2value2)
+  - [--vpp-autolevels \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-autolevels-param1value1param2value2)
   - [--vpp-stab \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-stab-param1value1param2value2)
   - [--vpp-colorfix \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-colorfix-param1value1param2value2)
   - [--vpp-dehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-dehalo-param1value1param2value2)
@@ -1938,6 +1939,7 @@ Vpp filters will be applied in fixed order, regardless of the order in the comma
 - [--vpp-chromashift](#--vpp-chromashift-param1value1param2value2)
 - [--vpp-deblock](#--vpp-deblock-param1value1param2value2)
 - [--vpp-deflicker](#--vpp-deflicker-param1value1param2value2)
+- [--vpp-autolevels](#--vpp-autolevels-param1value1param2value2)
 - [--vpp-stab](#--vpp-stab-param1value1param2value2)
 - [--vpp-colorfix](#--vpp-colorfix-param1value1param2value2)
 - [--vpp-dehalo](#--vpp-dehalo-param1value1param2value2)
@@ -3640,6 +3642,39 @@ Temporal filter to stabilize frame-to-frame brightness flicker statistically.
   --vpp-deflicker
   --vpp-deflicker strength=0.8,damping=0.9,frames=60,predictor=false,chroma=true
   ```
+
+### --vpp-autolevels [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
+Adjusts YUV levels using luma statistics from neighboring frames in the same scene. The filter also adjusts chroma gain. It runs after `--vpp-deflicker`.
+
+| Parameter | Default | Description |
+|:--|:--|:--|
+| autolevel | true | Estimate input levels from the luma histogram. With false, the full sample range is used unless input levels are specified. |
+| autogamma | false | Estimate gamma from mean luma. |
+| gamma | 1.0 | Manual gamma (> 0), used when autogamma is false. |
+| midpoint | 0.5 | Autogamma target, strictly between 0 and 1. |
+| gammin, gammax | 1/gammax, 1.5 | Bounds on automatic gamma. Valid ranges are 0.1–1.0 and 1.0–10.0, respectively. |
+| radius | 7 | Number of frames on each side of the current frame used for statistics. Set to 0 to use only the current frame. |
+| scene_thresh | 20 | First scene change threshold (0–255). |
+| sc2_thresh | 12 | Pixel difference threshold for the second scene change test (0–256). A value of 256 disables this test. |
+| sc2_perc | 33.33 | Required percentage of changed pixels for the second test (0 ≤ value < 100). |
+| ignore | 1/512 | Fraction of pixels to trim from each end of the histogram (0–0.45). |
+| ignore_low, ignore_high | ignore | Override trimming for the dark or bright end, respectively. |
+| border, border_l, border_r, border_t, border_b | 0 | Border widths in pixels excluded from statistics. Each side uses the larger of `border` and its own value. |
+| min_range | 100 | Reduce correction during fades when the current frame's luma range falls below this value. Set to 0 to disable or specify 64–128. |
+| input_low, input_high | auto | Override input levels using 0–255. With both specified, the low level must be below the high level. |
+| output_low, output_high | auto | Override output levels using 0–255. Defaults are 16/235 for limited range and 0/255 for full range. |
+
+Input and output levels and scene change thresholds are specified in 8-bit units. The filter scales the values for the input bit depth. Use `-1` to select automatic input or output levels explicitly. The filter uses the input color range. If it is unspecified, an explicit `--colorrange full` or `--colorrange limited` sets the filter range.
+
+- Examples
+
+  ```
+  --vpp-autolevels
+  --vpp-autolevels radius=1,border=8,ignore_high=0.01
+  --vpp-autolevels autolevel=false,autogamma=true,gammax=10
+  ```
+
+The filter is based on the behavior of AutoLevels by Theodor Anschütz, Jim Battle, and StainlessS.
 
 ### --vpp-stab [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
 CUDA camera-shake stabilizer that estimates frame-to-frame translation from the luma plane using phase correlation and warps the frame to compensate.
