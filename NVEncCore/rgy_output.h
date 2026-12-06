@@ -308,17 +308,32 @@ struct RGYOutputRawPEExtHeader {
 static_assert(std::is_trivially_copyable<RGYOutputRawPEExtHeader>::value);
 
 static const size_t RGY_PE_EXT_HEADER_DATA_NORMAL_BUF_SIZE = 32 * 1024;
- 
+
+// RGYOutput に渡す、エンコーダの挙動に由来する補正パラメータ。
+// 映像ストリーム自身を記述する VideoInfo とは性質が異なるので分けて扱う。
+struct RGYOutputEncoderPrm {
+    // VA-API HEVC は SPS を符号化ブロックの境界まで拡張して出力するため、
+    // 出力解像度へ戻す conformance window を BSF で後付けする。
+    bool hevcConformanceWindow = false;
+    // mesa radeonsi の VA-API H.264 encoder は、色記述+SAR が入った SPS の
+    // packed header 解析で無限ループするため、SPS の色記述・SAR を
+    // エンコーダに設定していない (RGYEncoderVA::init)。
+    // h264_metadata BSF で出力側へ後付けする。
+    bool deferSpsVuiToBsf = false;
+};
+
 class RGYOutput {
 public:
     RGYOutput();
     virtual ~RGYOutput();
 
-    RGY_ERR Init(const TCHAR *strFileName, const VideoInfo *videoOutputInfo, const void *prm, shared_ptr<RGYLog> log, shared_ptr<EncodeStatus> encSatusInfo) {
+    RGY_ERR Init(const TCHAR *strFileName, const VideoInfo *videoOutputInfo, const void *prm, shared_ptr<RGYLog> log, shared_ptr<EncodeStatus> encSatusInfo,
+        const RGYOutputEncoderPrm &encPrm = RGYOutputEncoderPrm()) {
         Close();
         m_printMes = log;
         m_encSatusInfo = encSatusInfo;
         m_outFilename = strFileName;
+        m_encPrm = encPrm;
         if (videoOutputInfo) {
             m_VideoOutputInfo = *videoOutputInfo;
         }
@@ -404,6 +419,8 @@ protected:
     tstring     m_strWriterName;
     tstring     m_strOutputInfo;
     VideoInfo   m_VideoOutputInfo;
+    // エンコーダの挙動に由来する補正 (conformance window / SPS VUI の BSF 後付け)
+    RGYOutputEncoderPrm m_encPrm;
     std::shared_ptr<RGYLog> m_printMes;  //ログ出力
     std::unique_ptr<char, malloc_deleter>            m_outputBuffer;
     std::unique_ptr<uint8_t, aligned_malloc_deleter> m_readBuffer;
@@ -483,6 +500,7 @@ RGY_ERR initWriters(
     const VideoInfo *input,
     const RGYParamControl *ctrl,
     const VideoInfo outputVideoInfo,
+    const RGYOutputEncoderPrm &encPrm,
     const sTrimParam &trimParam,
     const rgy_rational<int> outputTimebase,
 #if ENABLE_AVSW_READER

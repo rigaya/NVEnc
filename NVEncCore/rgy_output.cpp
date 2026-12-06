@@ -311,7 +311,7 @@ RGY_ERR RGYOutput::InitVideoBsf([[maybe_unused]] const VideoInfo *videoOutputInf
         }
         AVDictionary *bsfPrm = nullptr;
         std::unique_ptr<AVDictionary*, decltype(&av_dict_free)> bsfPrmDictDeleter(&bsfPrm, av_dict_free);
-        if (ENCODER_VCEENC && videoOutputInfo->codec == RGY_CODEC_HEVC && videoOutputInfo->hevcConformanceWindow) {
+        if (ENCODER_VCEENC && videoOutputInfo->codec == RGY_CODEC_HEVC && m_encPrm.hevcConformanceWindow) {
             // VA-APIが符号化ブロック境界まで拡張したSPSを、出力解像度に合わせてconformance windowで切り詰める。
             av_dict_set_int(&bsfPrm, "width", videoOutputInfo->dstWidth, 0);
             av_dict_set_int(&bsfPrm, "height", videoOutputInfo->dstHeight, 0);
@@ -321,7 +321,14 @@ RGY_ERR RGYOutput::InitVideoBsf([[maybe_unused]] const VideoInfo *videoOutputInf
             av_dict_set(&bsfPrm, "level", tchar_to_string(level_str).c_str(), 0);
             AddMessage(RGY_LOG_DEBUG, _T("set level %s by %s filter\n"), level_str, bsf_tname.c_str());
         }
-        if ((ENCODER_NVENC || ENCODER_MPP) && videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0) {
+        // mesa radeonsi のハング回避で、VA-API H.264 は SPS の SAR を
+        // エンコーダに渡していない (RGYEncoderVA::init)。
+        // よってここでは BSF 側で SAR を後付けする。
+        // 後付け対象は SPS の aspect_ratio_info だけで、
+        // idc 表に一致すれば idc、不一致なら idc=255 + sar_width/height になる。
+        const bool setSarByBsf = (ENCODER_NVENC || ENCODER_MPP)
+            || (ENCODER_VCEENC && m_encPrm.deferSpsVuiToBsf);
+        if (setSarByBsf && videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0) {
             char sar[128];
             sprintf_s(sar, "%d/%d", videoOutputInfo->sar[0], videoOutputInfo->sar[1]);
             av_dict_set(&bsfPrm, "sample_aspect_ratio", sar, 0);
@@ -329,6 +336,12 @@ RGY_ERR RGYOutput::InitVideoBsf([[maybe_unused]] const VideoInfo *videoOutputInf
         }
         if (ENCODER_VCEENC || ENCODER_MPP) {
             // HEVCの10bitの時、エンコーダがおかしなVUIを設定することがあるのでこれを常に上書き
+            //
+            // VCEEnc の VA-API H.264 では、mesa radeonsi のハング回避のため
+            // SPS の色記述自体をエンコーダに渡していない (RGYEncoderVA::init)。
+            // このブロックが色記述・video_format・video_full_range_flag を
+            // 出力に書き込む唯一の箇所になるので、値が未指定(UNSPECIFIED等)でも
+            // 必ず BSF 側で設定する必要がある。
             const bool override_always = ENCODER_VCEENC;
             if (override_always || videoOutputInfo->vui.format != 5 /*undef*/) {
                 if (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC) {
@@ -1595,6 +1608,7 @@ RGY_ERR initWriters(
     const VideoInfo *input,
     const RGYParamControl *ctrl,
     const VideoInfo outputVideoInfo,
+    const RGYOutputEncoderPrm &encPrm,
     const sTrimParam& trimParam,
     const rgy_rational<int> outputTimebase,
 #if ENABLE_AVSW_READER
@@ -1972,7 +1986,7 @@ RGY_ERR initWriters(
             }
             vector_cat(streamList, otherSrcStreams);
         }
-        auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &writerPrm, log, pStatus);
+        auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &writerPrm, log, pStatus, encPrm);
         if (sts != RGY_ERR_NONE) {
             log->write(RGY_LOG_ERROR, RGY_LOGT_OUT, pFileWriter->GetOutputMessage());
             return sts;
@@ -1993,7 +2007,7 @@ RGY_ERR initWriters(
             param.y4mTimestamp = common->y4mTimestamp && param.bY4m;
             param.outputTimebase = outputTimebase;
             param.previewCutoff = pFileReader->previewOutputCutoff();
-            auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &param, log, pStatus);
+            auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &param, log, pStatus, encPrm);
             if (sts != RGY_ERR_NONE) {
                 log->write(RGY_LOG_ERROR, RGY_LOGT_OUT, pFileWriter->GetOutputMessage());
                 return sts;
@@ -2025,7 +2039,7 @@ RGY_ERR initWriters(
             rawPrm.outReplayFile = common->outReplayFile;
             rawPrm.outReplayCodec = common->outReplayCodec;
             rawPrm.insertHeader = insertHeader;
-            auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &rawPrm, log, pStatus);
+            auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &rawPrm, log, pStatus, encPrm);
             if (sts != RGY_ERR_NONE) {
                 log->write(RGY_LOG_ERROR, RGY_LOGT_OUT, pFileWriter->GetOutputMessage());
                 return sts;
