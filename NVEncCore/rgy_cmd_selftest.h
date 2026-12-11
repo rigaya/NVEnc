@@ -562,6 +562,9 @@ private:
         values.insert(values.end(), field.values.begin(), field.values.end());
         if (!field.low.empty()) values.push_back(field.low);
         if (!field.high.empty()) values.push_back(field.high);
+        // 0.5 が既定で端点を拒否する開区間でも、既定と違う受理値を試せるようにする。
+        values.push_back(_T("0.25"));
+        values.push_back(_T("0.75"));
         const auto& generic = genericValues();
         values.insert(values.end(), generic.begin(), generic.end());
         for (const auto& value : values) {
