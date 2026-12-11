@@ -624,15 +624,17 @@ RGY_ERR RGYOutput::InsertMetadata(RGYBitstream *bitstream, std::vector<std::uniq
 
         bitstream->setSize(0);
         bitstream->setOffset(0);
-        if (!header_check) {
-            for (auto& metadata : metadataList) {
-                if (!metadata->written && metadata->pos == RGYOutputInsertMetadataPosition::Prefix) {
-                    bitstream->append(metadata->mdata.data(), metadata->mdata.size());
-                    metadata->written = true;
+        for (int i = 0; i < (int)nal_list.size(); i++) {
+            // ヘッダーがない場合は、AUDの後 (AUDがない場合は先頭) に挿入する
+            // AUDより前に挿入すると、前のアクセスユニットに属することになってしまう
+            if (!header_check && nal_list[i].type != NALU_HEVC_AUD) {
+                for (auto& metadata : metadataList) {
+                    if (!metadata->written && metadata->pos == RGYOutputInsertMetadataPosition::Prefix) {
+                        bitstream->append(metadata->mdata.data(), metadata->mdata.size());
+                        metadata->written = true;
+                    }
                 }
             }
-        }
-        for (int i = 0; i < (int)nal_list.size(); i++) {
             bitstream->append(nal_list[i].ptr, nal_list[i].size);
             if (nal_list[i].type == NALU_HEVC_VPS || nal_list[i].type == NALU_HEVC_SPS || nal_list[i].type == NALU_HEVC_PPS) {
                 if (i + 1 < (int)nal_list.size()
