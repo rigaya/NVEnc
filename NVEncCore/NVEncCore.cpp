@@ -955,10 +955,14 @@ RGY_ERR NVEncCore::InitOutput(InEncodeVideoParam *inputParams, NV_ENC_BUFFER_FOR
 
     // RGYOutputEncoderPrm はエンコーダの癖に由来する補正(VA-API の HEVC conformance
     // window、H.264 SPS の色記述・SAR の BSF 後付け)を伝えるもの。NVEnc には該当する
-    // backend が無いので既定値のまま。
+    // backend が無いので、フィルタによる回転の有無のみ設定する。
+    RGYOutputEncoderPrm encPrm;
+    // pixels are rotated or transposed by --vpp-rotate / --vpp-transform
+    encPrm.videoPixelsRotated = inputParams->vpp.transform.enable
+        && (inputParams->vpp.transform.transpose || (inputParams->vpp.transform.flipX && inputParams->vpp.transform.flipY));
     if (auto sts = initWriters(m_pFileWriter, m_pFileWriterListAudio, m_pFileReader, m_AudioReaders,
         &inputParams->common, &inputParams->input, &inputParams->ctrl, outputVideoInfo,
-        RGYOutputEncoderPrm(),
+        encPrm,
         m_trimParam, m_outputTimebase, m_Chapters, m_hdrseiOut.get(), m_hdr10plus.get(), m_dovirpu.get(), m_encTimestamp.get(),
         false, false, false, rgy_csp_has_alpha(inputParams->outputCsp), inputParams->alphaChannelMode,
         muxerCmdline, m_poolPkt.get(), m_poolFrame.get(), m_pStatus, m_pPerfMonitor, m_pLog); sts != RGY_ERR_NONE) {

@@ -2829,6 +2829,8 @@ decombによるインタレ解除を行う。
 
 動画を回転させる。 90, 180, 270 度の回転のみに対応。
 
+このオプションまたは[--vpp-transform](#--vpp-transform-param1value1param2value2)で動画を回転・転置した場合、画素は既に回転されているため、入力の回転(display matrix)メタデータは出力にコピーされない。
+
 
 ### --vpp-transform [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
 

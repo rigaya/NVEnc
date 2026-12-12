@@ -2860,6 +2860,8 @@ Decomb 反交错滤镜。
 ### --vpp-rotate &lt;int&gt;   
 旋转视频。可以旋转90、180、270度。
 
+使用此选项或 [--vpp-transform](#--vpp-transform-param1value1param2value2) 旋转或转置视频时,由于像素已被旋转,输入的旋转(display matrix)元数据不会复制到输出。
+
 ### --vpp-transform [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...   
 
 **参数**
