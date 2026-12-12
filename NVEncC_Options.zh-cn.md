@@ -130,6 +130,7 @@
     - [--atc-sei \<string\> or \<int\> \[HEVC only\]](#--atc-sei-string-or-int-hevc-only)
     - [--dhdr10-info \<string\> \[HEVC, AV1\]](#--dhdr10-info-string-hevc-av1)
     - [--dhdr10-info copy \[HEVC, AV1\]](#--dhdr10-info-copy-hevc-av1)
+    - [--dhdr10-gen](#--dhdr10-gen)
     - [--dolby-vision-profile \<string\> \[HEVC, AV1\]](#--dolby-vision-profile-string-hevc-av1)
     - [--dolby-vision-rpu \<string\> \[HEVC, AV1\]](#--dolby-vision-rpu-string-hevc-av1)
     - [--dolby-vision-rpu copy \[HEVC, AV1\]](#--dolby-vision-rpu-copy-hevc-av1)
@@ -1089,6 +1090,9 @@ hevc:  main, high
 使用 avhw 读取文件时，需要使用时间戳对帧进行排序，因此无法取得时间戳的raw ES等输入文件无法使用。
 
 这种情况下请使用 avsw 读取文件。
+
+### --dhdr10-gen
+从编码器输入的每一帧计算 HDR10+ Profile A 元数据，并插入 HEVC 或 AV1 输出。需要 PQ、BT.2020 非恒定亮度 10 位 P010 或 YUV444 CUDA 输出。增加一帧缓冲，不生成中间文件。不可与 `--dhdr10-info` 同时使用。
 
 ### --dolby-vision-profile &lt;string&gt; [HEVC, AV1]
 按指定的 Dolby Vision profile 输出文件。建议与 [--dolby-vision-rpu](#--dolby-vision-rpu-string-hevc-av1) 一起使用。

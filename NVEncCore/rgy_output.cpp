@@ -1698,7 +1698,7 @@ RGY_ERR initWriters(
         writerPrm.attachments             = common->attachmentSource;
         writerPrm.hdrMetadataIn           = hdrMetadataIn;
         writerPrm.hdr10plus               = hdr10plus;
-        writerPrm.hdr10plusMetadataCopy   = common->hdr10plusMetadataCopy;
+        writerPrm.hdr10plusMetadataCopy   = common->hdr10plusMetadataCopy || common->hdr10plusGen;
         writerPrm.doviRpu                 = doviRpu;
         writerPrm.doviRpuMetadataCopy     = common->doviRpuMetadataCopy;
         writerPrm.doviProfile             = common->doviProfile;
@@ -2024,7 +2024,7 @@ RGY_ERR initWriters(
             rawPrm.codecId = outputVideoInfo.codec;
             rawPrm.hdrMetadataIn = hdrMetadataIn;
             rawPrm.hdr10plus = hdr10plus;
-            rawPrm.hdr10plusMetadataCopy = common->hdr10plusMetadataCopy;
+            rawPrm.hdr10plusMetadataCopy = common->hdr10plusMetadataCopy || common->hdr10plusGen;
             rawPrm.doviProfile = common->doviProfile;
             rawPrm.doviRpu = doviRpu;
             rawPrm.doviRpuMetadataCopy = common->doviRpuMetadataCopy;

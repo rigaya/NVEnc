@@ -271,6 +271,7 @@ enum class VppType : int {
     CL_FRUC,
 
     CL_PAD,
+    CL_HDR10PLUS_GEN,
 
     CL_AUTOLEVELS,
 
@@ -4405,6 +4406,7 @@ struct RGYParamCommon {
     CspTransfer atcSei;
     bool hdr10plusMetadataCopy;
     tstring dynamicHdr10plusJson;
+    bool hdr10plusGen;
     bool doviRpuMetadataCopy;
     tstring doviRpuFile;
     RGYDOVIRpuConvertParam doviRpuParams;

@@ -125,6 +125,7 @@
   - [--atc-sei \<string\> or \<int\> \[HEVCのみ\]](#--atc-sei-string-or-int-hevcのみ)
   - [--dhdr10-info \<string\> \[HEVC, AV1\]](#--dhdr10-info-string-hevc-av1)
   - [--dhdr10-info copy \[HEVC, AV1\]](#--dhdr10-info-copy-hevc-av1)
+  - [--dhdr10-gen](#--dhdr10-gen)
   - [--dolby-vision-profile \<string\> \[HEVC, AV1\]](#--dolby-vision-profile-string-hevc-av1)
   - [--dolby-vision-rpu \<string\> \[HEVC, AV1\]](#--dolby-vision-rpu-string-hevc-av1)
   - [--dolby-vision-rpu copy \[HEVC, AV1\]](#--dolby-vision-rpu-copy-hevc-av1)
@@ -1043,6 +1044,9 @@ Alternative transfer characteristics SEI の設定。下記文字列または整
 HDR10+のメタデータを入力ファイルからそのままコピーします。
 avhw読み込みでは、フレームの並び替えにタイムスタンプを使用するため、タイムスタンプの取得できないraw ESのような入力ファイルでは使用できません。
 こうした場合には、avsw読み込みを使用してください。 
+
+### --dhdr10-gen
+エンコーダ入力の各フレームを計測して、HDR10+ Profile AのメタデータをHEVCまたはAV1出力へ付与する。PQ・BT.2020非定輝度の10bit P010またはYUV444 CUDA出力が必要。1フレーム分のバッファを使用し、中間ファイルは出力しない。`--dhdr10-info`との併用は不可。
 
 ### --dolby-vision-profile &lt;string&gt; [HEVC, AV1]
 指定されたdolby visionプロファイルを適用します。[--dolby-vision-rpu](#--dolby-vision-rpu-string)との併用が推奨です。

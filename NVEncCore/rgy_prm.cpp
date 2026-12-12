@@ -159,7 +159,8 @@ static const auto VPPTYPE_TO_STR = make_array<std::pair<VppType, tstring>>(
     std::make_pair(VppType::CL_DEBAND,               _T("deband")),
     std::make_pair(VppType::CL_LIBPLACEBO_DEBAND,    _T("libplacebo-deband")),
     std::make_pair(VppType::CL_FRUC,                 _T("fruc")),
-    std::make_pair(VppType::CL_PAD,                  _T("pad"))
+    std::make_pair(VppType::CL_PAD,                  _T("pad")),
+    std::make_pair(VppType::CL_HDR10PLUS_GEN,        _T("hdr10plus-gen"))
 );
 MAP_PAIR_0_1(vppfilter, type, VppType, str, tstring, VPPTYPE_TO_STR, VppType::VPP_NONE, _T("none"));
 
@@ -4611,6 +4612,7 @@ RGYParamCommon::RGYParamCommon() :
     atcSei(RGY_TRANSFER_UNKNOWN),
     hdr10plusMetadataCopy(false),
     dynamicHdr10plusJson(),
+    hdr10plusGen(false),
     doviRpuMetadataCopy(false),
     doviRpuFile(),
     doviRpuParams(),

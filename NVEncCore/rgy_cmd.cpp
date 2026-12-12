@@ -12755,6 +12755,10 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         }
         return 0;
     }
+    if (IS_OPTION("dhdr10-gen")) {
+        common->hdr10plusGen = true;
+        return 0;
+    }
     if (IS_OPTION("dhdr10-info")) {
         i++;
         if (strInput[i] == tstring(_T("copy"))) {
@@ -16480,6 +16484,9 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
     OPT_STR(_T("--max-cll"), maxCll);
     OPT_STR(_T("--master-display"), masterDisplay);
     OPT_LST(_T("--atc-sei"), atcSei, list_transfer);
+    if (param->hdr10plusGen) {
+        cmd << _T(" --dhdr10-gen");
+    }
     if (param->hdr10plusMetadataCopy) {
         cmd << _T("--dhdr10-info copy");
     } else {
@@ -16843,7 +16850,8 @@ tstring gen_cmd_help_common() {
     str += print_list_options(_T("--atc-sei <string> or <int>"), list_transfer, 1);
     str += strsprintf(
         _T("   --dhdr10-info <string>       apply dynamic HDR10+ metadata from json file.\n")
-        _T("   --dhdr10-info copy           Copy dynamic HDR10+ metadata from input file.\n"));
+        _T("   --dhdr10-info copy           Copy dynamic HDR10+ metadata from input file.\n")
+        _T("   --dhdr10-gen                 Generate per-frame HDR10+ metadata for PQ HEVC/AV1 output.\n"));
 #if ENABLE_DOVI_METADATA_OPTIONS
     str += print_list_options(_T("--dolby-vision-profile <int>"), list_dovi_profile, 0);
     str += strsprintf(
