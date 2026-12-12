@@ -2780,6 +2780,8 @@ select one frame per specified frames and create output.
 
 Rotate video. 90, 180, 270 degrees is allowed.
 
+The rotation (display matrix) metadata of the input is not copied to the output when the video is rotated or transposed by this option or by [--vpp-transform](#--vpp-transform-param1value1param2value2), as the pixels are already rotated.
+
 ### --vpp-transform [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
 
 - **Parameters**

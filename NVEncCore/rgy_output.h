@@ -320,6 +320,9 @@ struct RGYOutputEncoderPrm {
     // エンコーダに設定していない (RGYEncoderVA::init)。
     // h264_metadata BSF で出力側へ後付けする。
     bool deferSpsVuiToBsf = false;
+    // The filters rotated or transposed the video pixels.
+    // The input display matrix must not be copied then, or players rotate twice.
+    bool videoPixelsRotated = false;
 };
 
 class RGYOutput {

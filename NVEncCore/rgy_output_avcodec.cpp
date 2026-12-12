@@ -1166,7 +1166,10 @@ RGY_ERR RGYOutputAvcodec::InitVideo(const VideoInfo *videoOutputInfo, const Avco
         m_Mux.video.streamOut->disposition = prm->videoInputStream->disposition;
         size_t side_data_size = 0;
         auto side_data_rotation = AVStreamGetSideData<int>(prm->videoInputStream, AV_PKT_DATA_DISPLAYMATRIX, side_data_size);
-        if (side_data_rotation) {
+        if (side_data_rotation && m_encPrm.videoPixelsRotated) {
+            AddMessage(RGY_LOG_DEBUG, _T("skip copying rotation %d from input, as video was rotated by filter\n"), (int)av_display_rotation_get(side_data_rotation.get()));
+            side_data_rotation.reset();
+        } else if (side_data_rotation) {
             auto rotation = av_display_rotation_get(side_data_rotation.get());
             int err = AVStreamAddSideData(m_Mux.video.streamOut, AV_PKT_DATA_DISPLAYMATRIX, side_data_rotation, side_data_size);
             if (err < 0) {
