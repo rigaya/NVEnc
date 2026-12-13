@@ -156,6 +156,7 @@
   - [--video-streamid \<int\>](#--video-streamid-int)
   - [--video-tag \<string\>](#--video-tag-string)
   - [--video-metadata \<string\> or \<string\>=\<string\>](#--video-metadata-string-or-stringstring)
+  - [--video-disp-rotation \<auto\|clear\|int\>](#--video-disp-rotation-autoclearint)
   - [--avcodec-prms \<string\>](#--avcodec-prms-string)
   - [--audio-copy \[\<int/string\>\[,\<int/string\>\]...\]](#--audio-copy-intstringintstring)
   - [--audio-codec \[\[\<int/string\>?\]\<string\>\[:\<string\>=\<string\>\[,\<string\>=\<string\>\]...\]...\]](#--audio-codec-intstringstringstringstringstringstring)
@@ -1278,6 +1279,15 @@ Set metadata for video track.
   Example3: set metadata
   --video-metadata 1?title="video title" --video-metadata 1?language=jpn
   ```
+
+### --video-disp-rotation &lt;auto|clear|int&gt;
+Set output display rotation in containers that support a display matrix, such as MP4/MOV. This does not rotate pixels.
+
+- `auto` (default): inherit the input display matrix as-is.
+- `clear`: do not copy the input display matrix.
+- Integer: replace the input display matrix with the specified angle, in degrees counter-clockwise for positive values.
+
+Example: `--vpp-rotate 90 --video-disp-rotation clear` rotates the pixels without carrying over the input display rotation.
 
 ### --avcodec-prms &lt;string&gt;
 Set parameters for avcodec video encoder in key=value format, separated by commas.

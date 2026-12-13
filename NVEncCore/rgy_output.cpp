@@ -1708,6 +1708,7 @@ RGY_ERR initWriters(
         writerPrm.vidTimestamp            = vidTimestamp;
         writerPrm.videoCodecTag           = common->videoCodecTag;
         writerPrm.videoMetadata           = common->videoMetadata;
+        writerPrm.videoDispRotation       = common->videoDispRotation;
         writerPrm.formatMetadata          = common->formatMetadata;
         writerPrm.muxerCmdline            = muxerCmdline;
         writerPrm.afs                     = isAfs;

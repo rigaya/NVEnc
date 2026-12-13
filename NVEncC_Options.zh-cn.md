@@ -158,6 +158,7 @@
     - [--video-streamid \<int\>](#--video-streamid-int)
     - [--video-tag  \<string\>](#--video-tag--string)
     - [--video-metadata \<string\> or \<string\>=\<string\>](#--video-metadata-string-or-stringstring)
+  - [--video-disp-rotation \<auto\|clear\|int\>](#--video-disp-rotation-autoclearint)
     - [--avcodec-prms \<string\>](#--avcodec-prms-string)
     - [--audio-copy \[\<int/string\>\[,\<int/string\>\]...\]](#--audio-copy-intstringintstring)
     - [--audio-codec \[\[\<int/string\>?\]\<string\>\[:\<string\>=\<string\>\[,\<string\>=\<string\>\]...\]...\]](#--audio-codec-intstringstringstringstringstringstring)
@@ -1334,6 +1335,15 @@ avhw/avsw 会跳到附近的关键帧，因此速度快但不精确。avi/avs/vp
 例3: 设定metadata
 --video-metadata 1?title="video title" --video-metadata 1?language=jpn
  ```
+
+### --video-disp-rotation &lt;auto|clear|int&gt;
+设置 MP4/MOV 等支持显示矩阵的容器中的输出显示旋转，不旋转像素。
+
+- `auto`（默认）：原样继承输入的显示矩阵。
+- `clear`：不复制输入的显示矩阵。
+- 整数：用指定角度的显示矩阵替换输入的显示矩阵，单位为度，正值表示逆时针。
+
+示例：`--vpp-rotate 90 --video-disp-rotation clear` 旋转像素，不继承输入的显示旋转。
 
 ### --avcodec-prms &lt;string&gt;
 以 key=value 格式（逗号分隔）设置 avcodec 视频编码器的参数。

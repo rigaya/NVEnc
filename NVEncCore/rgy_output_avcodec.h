@@ -427,6 +427,7 @@ struct AvcodecWriterPrm {
     std::string                  videoCodecTag;           //動画タグ
     tstring                      avcodec_videnc_prms;    //avcodec映像エンコーダパラメータ
     std::vector<tstring>         videoMetadata;           //動画のmetadata
+    std::optional<int>           videoDispRotation;       //表示回転行列の設定
     std::vector<tstring>         formatMetadata;          //formatのmetadata
     tstring                      muxerCmdline;            //encoding_toolに追記するコマンドライン
     bool                         afs;                     //入力が自動フィールドシフト
@@ -481,6 +482,7 @@ struct AvcodecWriterPrm {
         videoCodecTag(),
         avcodec_videnc_prms(),
         videoMetadata(),
+        videoDispRotation(),
         formatMetadata(),
         muxerCmdline(),
         afs(false),

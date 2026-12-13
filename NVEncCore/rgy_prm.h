@@ -4394,6 +4394,9 @@ struct RGYParamInput {
     ~RGYParamInput();
 };
 
+// 角度は360で剰余を取るため、360はclear専用の値とする。
+static constexpr int RGY_VIDEO_DISP_ROTATION_CLEAR = 360;
+
 struct RGYParamCommon {
     tstring inputFilename;        //入力ファイル名
     tstring outputFilename;       //出力ファイル名
@@ -4415,6 +4418,7 @@ struct RGYParamCommon {
     std::string videoCodecTag;
     tstring avcodec_videnc_prms;
     std::vector<tstring> videoMetadata;
+    std::optional<int> videoDispRotation; // 未指定は入力の表示回転行列を引き継ぐ。
     std::vector<tstring> formatMetadata;
     float seekRatio;               //指定された秒数分先頭を飛ばす
     double seekSec;              //指定された秒数分先頭を飛ばす
