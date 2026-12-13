@@ -2019,8 +2019,8 @@ RGY_ERR RGYOutputAvcodec::InitAudio(AVMuxAudio *muxAudio, AVOutputStreamPrm *inp
         muxAudio->streamOut->codecpar->codec_tag = codectag;
 
 #if AV_CHANNEL_LAYOUT_STRUCT_AVAIL
-        // The mov/mp4 muxer rejects PCM with an unspecified channel layout when writing the trailer,
-        // which leaves a file without streams. Use the default layout for mono/stereo, otherwise stop here.
+        // mov/mp4 muxerはトレーラー書き出し時にチャンネルレイアウト未指定のPCMを拒否する。
+        // その結果、ストリームのないファイルが残るため、モノラル/ステレオには既定のレイアウトを設定し、それ以外はここでエラーにする。
         if (auto& chLayout = muxAudio->streamOut->codecpar->ch_layout; channelLayoutOrderUnspec(&chLayout) && chLayout.nb_channels > 0) {
             const int nbChannels = chLayout.nb_channels;
             const auto codecName = avcodec_get_name(muxAudio->streamOut->codecpar->codec_id);
