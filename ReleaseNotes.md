@@ -1,5 +1,18 @@
 # NVEnc Release Notes
 
+## 9.44
+
+- Add [--video-disp-rotation](./NVEncC_Options.en.md#--video-disp-rotation-autoclearint) to set display rotation metadata without rotating pixels. ( #825 )
+- Add [--dhdr10-gen](./NVEncC_Options.en.md#--dhdr10-gen) to measure each frame and insert HDR10+ metadata. ( #821 )
+- Add [--vpp-autolevels](./NVEncC_Options.en.md#--vpp-autolevels-param1value1param2value2) to adjust levels and gamma from nearby-frame luminance statistics.
+- Add BT.2020 NCL 10-bit HLG input support to [--vpp-nvvfx-framegen](./NVEncC_Options.en.md#--vpp-nvvfx-framegen-param1value1param2value2). ( #818 )
+- Fix HDR10+ metadata being attached to the previous access unit when used with [--aud](./NVEncC_Options.en.md#--aud-h264hevc). ( #819 )
+- Fix [--dynamic-rc](./NVEncC_Options.en.md#--dynamic-rc-intintintintparam1value1param2value2) zones being dropped when passed to parallel chunks.
+- Fix [--vpp-fft3d](./NVEncC_Options.en.md#--vpp-fft3d-param1value1param2value2) turning clipped highlights black. ( #823 ) by @Talla
+- Fix [--vpp-fft3d](./NVEncC_Options.en.md#--vpp-fft3d-param1value1param2value2) allocating FFT buffers several times too tall. ( #822 ) by @Talla
+- Fix [--audio-copy](./NVEncC_Options.en.md#--audio-copy-intstringintstring) of PCM with an unspecified channel layout to mp4/mov producing a file with no streams. ( #826 ) by @Talla
+- Fix [--trim](./NVEncC_Options.en.md#--trim-intintintintintint) starting too early with [--avsw](./NVEncC_Options.en.md#--avsw-string) on streams with open-GOP leading frames. ( #824 ) by @Talla
+
 ## 9.43
 
 - Fix NVVFX Frame Generation incorrectly identifies high-bit-depth SDR buffers as HDR. ( #817 )
