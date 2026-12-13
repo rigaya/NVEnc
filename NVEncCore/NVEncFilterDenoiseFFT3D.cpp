@@ -237,7 +237,7 @@ RGY_ERR NVEncFilterDenoiseFFT3D::init(shared_ptr<NVEncFilterParam> pParam, share
             return RGY_ERR_UNSUPPORTED;
         }
 
-        // The width is in bytes (complexSize per bin); the kernels only index blockGlobalHeight rows.
+        // 幅はバイト単位（1ビンあたりcomplexSizeバイト）。カーネルが参照する行数はblockGlobalHeight。
         if ((sts = m_bufFFT.alloc(blockGlobalWidth * complexSize, blockGlobalHeight, fft_csp, fft3d_bt_frames(prm->fft3d))) != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to allocate memory for FFT: %s.\n"), get_err_mes(sts));
             return sts;
