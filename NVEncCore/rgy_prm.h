@@ -2602,6 +2602,7 @@ struct VppNnedi {
     VppNnediNSize nsize;
     int nns;
     VppNnediQuality quality;
+    VppFpPrecision precision;
     int prescreen;
     VppNnediErrorType errortype;
     int clamp;

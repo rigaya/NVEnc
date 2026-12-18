@@ -741,6 +741,16 @@ static int parse_one_nnedi_param(VppNnedi& nnedi, const tstring& param_arg, cons
         return 0;
     }
     if (param_arg == _T("prec")) {
+#if ENCODER_NVENC
+        if (allowFieldPlanes) {
+            int value = 0;
+            if (!get_list_value(list_vpp_fp_prec, param_val.c_str(), &value)) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" prec="), param_val, list_vpp_fp_prec);
+                return 1;
+            }
+            nnedi.precision = (VppFpPrecision)value;
+        }
+#endif
         return 0;
     }
     if (param_arg == _T("clamp")) {
@@ -14406,6 +14416,7 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             ADD_LST(_T("nsize"), nnedi.nsize, list_vpp_nnedi_nsize);
             ADD_LST(_T("nns"), nnedi.nns, list_vpp_nnedi_nns);
             ADD_LST(_T("quality"), nnedi.quality, list_vpp_nnedi_quality);
+            ADD_LST(_T("prec"), nnedi.precision, list_vpp_fp_prec);
             ADD_NUM(_T("prescreen"), nnedi.prescreen);
             ADD_LST(_T("errortype"), nnedi.errortype, list_vpp_nnedi_error_type);
             ADD_NUM(_T("clamp"), nnedi.clamp);
@@ -17395,8 +17406,10 @@ tstring gen_cmd_help_vpp() {
     str += _T("      prescreen=<int>             Prescreening mode; modes 0 and 1 are unsupported. (default: 2, range: 2..4)\n");
     str += _T("      errortype=<string>          Network error metric. (default: abs)\n");
     str += rgy_cmd_help_values(list_vpp_nnedi_error_type);
-    str += _T("      prec=<string>               Accepted for compatibility and ignored.\n");
     str += _T("      clamp=<int>                 Output clamping mode. (default: 1, range: 0..4)\n");
+#if ENCODER_NVENC
+    str += _T("      prec=<string>               fp32 (default), auto or fp16 (Tensor Core, SM80+, 8-bit, fast).\n");
+#endif
     str += _T("      double_height=<bool>        Double height; supported with field=auto, top or bottom. (default: false)\n");
     str += _T("      weightfile=<path>           Weights file; Windows searches nnedi3_weights.bin, Linux uses embedded weights.\n");
 #endif

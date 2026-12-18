@@ -3707,6 +3707,7 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         param->nnedi.nsize = inputParam->vpp.nnedi.nsize;
         param->nnedi.nns = inputParam->vpp.nnedi.nns;
         param->nnedi.quality = inputParam->vpp.nnedi.quality;
+        param->nnedi.precision = inputParam->vpp.nnedi.precision;
         param->nnedi.prescreen = inputParam->vpp.nnedi.prescreen;
         param->nnedi.errortype = inputParam->vpp.nnedi.errortype;
         param->nnedi.clamp = inputParam->vpp.nnedi.clamp;

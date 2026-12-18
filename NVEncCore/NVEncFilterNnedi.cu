@@ -35,7 +35,10 @@
 #include <cmath>
 #include <fstream>
 
-RGY_ERR launchNVEncNnediPredictorU8Fast(RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
+bool nnediTensorAvailable();
+RGY_ERR nnediUploadTensorWeights(CUMemBuf *dst, const RGYFilterNnediTransformedWeights& weights);
+
+RGY_ERR launchNVEncNnediPredictorU8Fast(bool useTensor, RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
     const CUMemBuf *predictorWeightBuf, CUMemBuf *workNNBuf, CUMemBuf *numBlocksBuf,
     int dstOffset, int refEvalOffset, int width4, int height, int valMin, int valMax,
     int nsize, int nns, cudaStream_t stream);
@@ -531,6 +534,7 @@ bool RGYNnediParam::operator==(const RGYNnediParam& x) const {
         && nsize == x.nsize
         && nns == x.nns
         && quality == x.quality
+        && precision == x.precision
         && prescreen == x.prescreen
         && errortype == x.errortype
         && clamp == x.clamp
@@ -545,12 +549,13 @@ bool RGYNnediParam::operator!=(const RGYNnediParam& x) const {
 tstring RGYNnediParam::print() const {
     const auto nsizeIndex = (int)nsize;
     return strsprintf(
-        _T("nnedi: field %s, nsize %s, nns %d, quality %s\n")
+        _T("nnedi: field %s, nsize %s, nns %d, quality %s, prec %s\n")
         _T("                         prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
         get_cx_desc(list_vpp_nnedi_field, field),
         nnedi_nsize_name(nsizeIndex),
         nns,
         get_cx_desc(list_vpp_nnedi_quality, quality),
+        get_cx_desc(list_vpp_fp_prec, precision),
         prescreen,
         get_cx_desc(list_vpp_nnedi_error_type, errortype),
         clamp,
@@ -797,7 +802,14 @@ RGY_ERR NVEncFilterNnedi::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<R
         m_pathThrough &= ~FILTER_PATHTHROUGH_TIMESTAMP;
     }
 
-    setFilterInfo(prm->nnedi.print());
+    const auto& nn = prm->nnedi;
+    m_useTensor = nn.precision != VPP_FP_PRECISION_FP32 && bitDepth == 8
+        && nn.quality == VPP_NNEDI_QUALITY_FAST && nnediTensorAvailable();
+    if (!m_useTensor && nn.precision == VPP_FP_PRECISION_FP16) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires SM80+ code and GPU, 8-bit, quality=fast.\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
+    setFilterInfo(nn.print() + (m_useTensor ? _T(" [Tensor Core]") : _T(" [FP32]")));
 
     const int outputSlots = topology.frameMultiplier;
     err = AllocFrameBuf(prm->frameOut, outputSlots);
@@ -843,7 +855,8 @@ RGY_ERR NVEncFilterNnedi::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<R
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate NNEDI predictor weights buffer.\n"));
         return err;
     }
-    err = cudaCheckNnedi(cudaMemcpy(m_predictorWeightBuf->ptr, m_transformedWeights.predictorFp32.data(), m_predictorWeightBuf->nSize, cudaMemcpyHostToDevice));
+    err = m_useTensor ? nnediUploadTensorWeights(m_predictorWeightBuf.get(), m_transformedWeights)
+        : cudaCheckNnedi(cudaMemcpy(m_predictorWeightBuf->ptr, m_transformedWeights.predictorFp32.data(), m_predictorWeightBuf->nSize, cudaMemcpyHostToDevice));
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy NNEDI predictor weights buffer.\n"));
         return err;
@@ -1048,7 +1061,7 @@ RGY_ERR NVEncFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFram
         } else {
             switch (prm->nnedi.quality) {
             case VPP_NNEDI_QUALITY_FAST:
-                err = launchNVEncNnediPredictorU8Fast(dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
+                err = launchNVEncNnediPredictorU8Fast(m_useTensor, dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
                 break;
             case VPP_NNEDI_QUALITY_SLOW:
                 err = launchNVEncNnediPredictorU8Slow(dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);

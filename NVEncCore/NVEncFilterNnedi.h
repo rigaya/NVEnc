@@ -45,6 +45,7 @@ struct RGYNnediParam {
     VppNnediNSize nsize;
     int nns;
     VppNnediQuality quality;
+    VppFpPrecision precision = VPP_FP_PRECISION_FP32;
     int prescreen;
     VppNnediErrorType errortype;
     int clamp;
@@ -114,6 +115,7 @@ protected:
     RGYFilterNnediTransformedWeights m_transformedWeights;
     std::vector<std::unique_ptr<CUFrameBuf>> m_refBuf;
     std::unique_ptr<CUMemBuf> m_prescreenerWeightBuf;
+    bool m_useTensor = false;
     std::unique_ptr<CUMemBuf> m_predictorWeightBuf;
     std::vector<std::unique_ptr<CUMemBuf>> m_workNNBuf;
     std::vector<std::unique_ptr<CUMemBuf>> m_numBlocksBuf;
