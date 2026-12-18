@@ -76,7 +76,8 @@ template<int X, int Y, int COLS>
 static __global__ void kernel_nnedi_tensor(
     uint8_t *dst, int dstPitch, const uint8_t *ref, int refPitch,
     const uint8_t *masks, const int *counts, const uint2 *packed, int neurons, int passes, int lo, int hi) {
-#if __CUDA_ARCH__ >= 800
+// m16n8k8にはCUDA 10.2で導入されたPTX ISA 6.5が必要。
+#if __CUDA_ARCH__ >= 750 && CUDART_VERSION >= 10020
     constexpr int K = X * Y;
     static_assert(K % 16 == 0, "MMAの近傍サイズは16の倍数が必要");
     const int stride = K * neurons / 2 + 2 * neurons;
@@ -154,11 +155,24 @@ static __global__ void kernel_nnedi_tensor(
                     #pragma unroll
                     for (int n = 0; n < COLS; n++) {
                         const auto b = weights[(k * (neurons / 4) + col + n) * 32 + lane];
+#if __CUDA_ARCH__ >= 800
                         asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                             : "+f"(c[n][0]), "+f"(c[n][1]), "+f"(c[n][2]), "+f"(c[n][3])
                             : "r"(a[row][t]), "r"(a[row+8][t]), "r"(a[row][t+4]), "r"(a[row+8][t+4]),
                               "r"(b.x), "r"(b.y));
+#else
+                        // TuringではK方向を8要素ずつに分け、前半の累積値を後半に引き継ぐ。
+                        // Aの上下8行は同じ列を参照し、後半だけhalf2で4列進める。
+                        asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                            : "+f"(c[n][0]), "+f"(c[n][1]), "+f"(c[n][2]), "+f"(c[n][3])
+                            : "r"(a[row][t]), "r"(a[row+8][t]), "r"(b.x));
+                        asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                            : "+f"(c[n][0]), "+f"(c[n][1]), "+f"(c[n][2]), "+f"(c[n][3])
+                            : "r"(a[row][t+4]), "r"(a[row+8][t+4]), "r"(b.y));
+#endif
                     }
                 }
                 #pragma unroll
@@ -221,8 +235,12 @@ static auto nnediTensorKernel(int nsize) -> decltype(&kernel_nnedi_tensor<32, 4,
 }
 
 bool nnediTensorAvailable() {
+#if CUDART_VERSION >= 10020
     cudaFuncAttributes attr = {};
-    return cudaFuncGetAttributes(&attr, kernel_nnedi_tensor<32, 4, 8>) == cudaSuccess && attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
+    return cudaFuncGetAttributes(&attr, kernel_nnedi_tensor<32, 4, 8>) == cudaSuccess && attr.binaryVersion >= 75 && attr.ptxVersion >= 75;
+#else
+    return false;
+#endif
 }
 
 RGY_ERR launchNVEncNnediPredictorTensor(VppNnediQuality quality, RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,

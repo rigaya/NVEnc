@@ -809,7 +809,7 @@ RGY_ERR NVEncFilterNnedi::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<R
     const auto& nn = prm->nnedi;
     m_useTensor = nn.precision != VPP_FP_PRECISION_FP32 && bitDepth == 8 && nnediTensorAvailable();
     if (!m_useTensor && nn.precision == VPP_FP_PRECISION_FP16) {
-        AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires SM80+ code and GPU, 8-bit input.\n"));
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires SM75+ code and GPU, 8-bit input.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
     setFilterInfo(nn.print() + (m_useTensor ? _T(" [Tensor Core]") : _T(" [FP32]")));
