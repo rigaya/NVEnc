@@ -38,7 +38,11 @@
 bool nnediTensorAvailable();
 RGY_ERR nnediUploadTensorWeights(CUMemBuf *dst, const RGYFilterNnediTransformedWeights& weights);
 
-RGY_ERR launchNVEncNnediPredictorU8Fast(bool useTensor, RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
+RGY_ERR launchNVEncNnediPredictorTensor(VppNnediQuality quality, RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
+    const CUMemBuf *predictorWeightBuf, CUMemBuf *workNNBuf, CUMemBuf *numBlocksBuf,
+    int dstOffset, int refEvalOffset, int width4, int height, int valMin, int valMax,
+    int nsize, int nns, cudaStream_t stream);
+RGY_ERR launchNVEncNnediPredictorU8Fast(RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
     const CUMemBuf *predictorWeightBuf, CUMemBuf *workNNBuf, CUMemBuf *numBlocksBuf,
     int dstOffset, int refEvalOffset, int width4, int height, int valMin, int valMax,
     int nsize, int nns, cudaStream_t stream);
@@ -803,10 +807,9 @@ RGY_ERR NVEncFilterNnedi::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<R
     }
 
     const auto& nn = prm->nnedi;
-    m_useTensor = nn.precision != VPP_FP_PRECISION_FP32 && bitDepth == 8
-        && nn.quality == VPP_NNEDI_QUALITY_FAST && nnediTensorAvailable();
+    m_useTensor = nn.precision != VPP_FP_PRECISION_FP32 && bitDepth == 8 && nnediTensorAvailable();
     if (!m_useTensor && nn.precision == VPP_FP_PRECISION_FP16) {
-        AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires SM80+ code and GPU, 8-bit, quality=fast.\n"));
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires SM80+ code and GPU, 8-bit input.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
     setFilterInfo(nn.print() + (m_useTensor ? _T(" [Tensor Core]") : _T(" [FP32]")));
@@ -1046,7 +1049,9 @@ RGY_ERR NVEncFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFram
         const auto valueRange = nnediPlaneValueRange(prm->nnedi.clamp, pInputFrame->csp, (RGY_PLANE)iplane, RGY_CSP_BIT_DEPTH[pInputFrame->csp]);
 
         RGY_ERR err = RGY_ERR_INVALID_PARAM;
-        if (RGY_CSP_BIT_DEPTH[pInputFrame->csp] > 8) {
+        if (m_useTensor) {
+            err = launchNVEncNnediPredictorTensor(prm->nnedi.quality, dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
+        } else if (RGY_CSP_BIT_DEPTH[pInputFrame->csp] > 8) {
             switch (prm->nnedi.quality) {
             case VPP_NNEDI_QUALITY_FAST:
                 err = launchNVEncNnediPredictorU16Fast(dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
@@ -1061,7 +1066,7 @@ RGY_ERR NVEncFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFram
         } else {
             switch (prm->nnedi.quality) {
             case VPP_NNEDI_QUALITY_FAST:
-                err = launchNVEncNnediPredictorU8Fast(m_useTensor, dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
+                err = launchNVEncNnediPredictorU8Fast(dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
                 break;
             case VPP_NNEDI_QUALITY_SLOW:
                 err = launchNVEncNnediPredictorU8Slow(dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);

@@ -17408,7 +17408,7 @@ tstring gen_cmd_help_vpp() {
     str += rgy_cmd_help_values(list_vpp_nnedi_error_type);
     str += _T("      clamp=<int>                 Output clamping mode. (default: 1, range: 0..4)\n");
 #if ENCODER_NVENC
-    str += _T("      prec=<string>               fp32 (default), auto or fp16 (Tensor Core, SM80+, 8-bit, fast).\n");
+    str += _T("      prec=<string>               fp32 (default), auto or fp16 (Tensor Core, SM80+, 8-bit, fast/slow).\n");
 #endif
     str += _T("      double_height=<bool>        Double height; supported with field=auto, top or bottom. (default: false)\n");
     str += _T("      weightfile=<path>           Weights file; Windows searches nnedi3_weights.bin, Linux uses embedded weights.\n");
