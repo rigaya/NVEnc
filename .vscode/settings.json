@@ -110,5 +110,6 @@
         "__node_handle": "cpp",
         "__memory": "cpp",
         "__mutex_base": "cpp"
-    }
+    },
+    "cmake.sourceDirectory": "F:/VisualStudio2022/Projects/NVEnc/cppcodec"
 }

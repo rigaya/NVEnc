@@ -2496,6 +2496,12 @@ RFF（Reflect the Repeat Field）标记。可以解决由于 RFF 引发的 avsyn
 - quality=&lt;string&gt;
   质量模式。`fast` (默认) 或 `slow`。
 
+- prec=&lt;string&gt;
+  选择预测网络的计算精度。
+  - `auto`（默认）优先使用`fp16`，不可用时自动使用`fp32`。
+  - `fp32`使用原有的FP32实现。
+  - `fp16`使用Tensor Core进行FP16输入、FP32累加的乘加运算。要求滤镜输入为8位，GPU为SM75或更高版本，且程序使用CUDA 10.2或更高版本编译并支持该功能。`quality=fast`和`quality=slow`均支持所有`nsize`和`nns`值。不满足条件时，显式指定`fp16`会报错。输出可能与`fp32`不同。
+
 - prescreen=&lt;int&gt;
   支持 `2/3/4`。`0/1` 尚未实现。默认: `2`。
 

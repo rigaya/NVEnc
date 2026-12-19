@@ -1271,7 +1271,7 @@ VppNnedi::VppNnedi() :
     nsize(VPP_NNEDI_NSIZE_32x4),
     nns(32),
     quality(VPP_NNEDI_QUALITY_FAST),
-    precision(VPP_FP_PRECISION_FP32),
+    precision(VPP_FP_PRECISION_AUTO),
     prescreen(2),
     errortype(VPP_NNEDI_ETYPE_ABS),
     doubleHeight(false),

@@ -524,6 +524,7 @@ RGYNnediParam::RGYNnediParam() :
     nsize(VPP_NNEDI_NSIZE_16x6),
     nns(32),
     quality(VPP_NNEDI_QUALITY_FAST),
+    precision(VPP_FP_PRECISION_AUTO),
     prescreen(2),
     errortype(VPP_NNEDI_ETYPE_ABS),
     doubleHeight(false),

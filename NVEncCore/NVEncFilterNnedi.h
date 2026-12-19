@@ -45,7 +45,7 @@ struct RGYNnediParam {
     VppNnediNSize nsize;
     int nns;
     VppNnediQuality quality;
-    VppFpPrecision precision = VPP_FP_PRECISION_FP32;
+    VppFpPrecision precision;
     int prescreen;
     VppNnediErrorType errortype;
     int clamp;

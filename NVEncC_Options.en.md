@@ -2432,6 +2432,11 @@ nnedi deinterlacer.
     Neuron count. `16`, `32` (default), `64`, `128`, `256`.
   - quality=&lt;string&gt;  
     Quality mode. `fast` (default) or `slow`.
+  - prec=&lt;string&gt;  
+    Select the precision of the prediction network.
+    - `auto` (default) uses `fp16` when available and falls back to `fp32` otherwise.
+    - `fp32` uses the original FP32 implementation.
+    - `fp16` uses Tensor Cores with FP16 inputs and FP32 accumulation. It requires 8-bit filter input, an SM75 or newer GPU and a compatible build using CUDA 10.2 or later. Both `quality=fast` and `quality=slow` support all `nsize` and `nns` values. Explicitly selecting `fp16` when unavailable results in an error. Output may differ from `fp32`.
   - prescreen=&lt;int&gt;  
     Supported values: `2/3/4`. `0/1` are not implemented. Default: `2`.
   - errortype=&lt;string&gt;  
