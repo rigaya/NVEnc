@@ -258,6 +258,7 @@
   - [--vpp-dehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-dehalo-param1value1param2value2)
   - [--vpp-finedehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-finedehalo-param1value1param2value2)
   - [--vpp-hqdering \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-hqdering-param1value1param2value2)
+  - [--vpp-mosquitonr \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-mosquitonr-param1value1param2value2)
   - [--vpp-edgelevel \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-edgelevel-param1value1param2value2)
   - [--vpp-msharpen \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-msharpen-param1value1param2value2)
   - [--vpp-cas \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-cas-param1value1param2value2)
@@ -1959,6 +1960,7 @@ vppフィルタの適用順は固定で、コマンドラインの順序によ�
 - [--vpp-dehalo](#--vpp-dehalo-param1value1param2value2)
 - [--vpp-finedehalo](#--vpp-finedehalo-param1value1param2value2)
 - [--vpp-hqdering](#--vpp-hqdering-param1value1param2value2)
+- [--vpp-mosquitonr](#--vpp-mosquitonr-param1value1param2value2)
 - [--vpp-edgelevel](#--vpp-edgelevel-param1value1param2value2)
 - [--vpp-cas](#--vpp-cas-param1value1param2value2)
 - [--vpp-detailsharpen](#--vpp-detailsharpen-param1value1param2value2)
@@ -3912,6 +3914,23 @@ DCTリンギング低減フィルタ。デフォルトでは輝度に補正を�
   ```
   --vpp-hqdering
   --vpp-hqdering mrad=2,mthr=12,sigma=2.0,protect=true,edge=scharr
+  ```
+
+### --vpp-mosquitonr [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
+輪郭の周囲に生じるモスキートノイズを抑える。画素ごとに周囲との画素値の差が小さい方向を選び、その方向に沿って平滑化する。既定では輝度だけを処理し、色差はそのまま出力する。
+
+- **パラメータ**
+  - `strength=<int>` (既定値16、0～32) 平滑化の強さ。0では入力をそのまま出力する。
+  - `restore=<int>` (既定値128、0～128) 原画の低周波成分を戻す割合は指定値を128で割った値になる。0では平滑化のみを行い、128では低周波成分をすべて原画から取る。
+  - `radius=<int>` (既定値2、1または2) 方向を調べる範囲。1では3×3、2では5×5の画素を使う。
+  - `chroma=<bool>` (既定値off) onでは色差にも同じ設定を適用する。方向は各プレーンで個別に選ぶ。
+
+処理するプレーンは幅・高さともに4画素以上必要。4:2:0で色差も処理する場合は、映像の幅・高さともに8画素以上必要となる。
+
+- 使用例
+  ```
+  --vpp-mosquitonr
+  --vpp-mosquitonr strength=24,restore=64,radius=1,chroma=on
   ```
 
 ### --vpp-edgelevel [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...

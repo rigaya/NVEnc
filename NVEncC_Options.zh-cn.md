@@ -263,6 +263,7 @@
     - [--vpp-dehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-dehalo-param1value1param2value2)
     - [--vpp-finedehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-finedehalo-param1value1param2value2)
     - [--vpp-hqdering \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-hqdering-param1value1param2value2)
+    - [--vpp-mosquitonr \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-mosquitonr-param1value1param2value2)
     - [--vpp-edgelevel \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-edgelevel-param1value1param2value2)
     - [--vpp-msharpen \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-msharpen-param1value1param2value2)
     - [--vpp-cas \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-cas-param1value1param2value2)
@@ -2019,6 +2020,7 @@ vpp过滤器的应用顺序是固定的，与命令行的顺序无关，将按�
 - [--vpp-dehalo](#--vpp-dehalo-param1value1param2value2)
 - [--vpp-finedehalo](#--vpp-finedehalo-param1value1param2value2)
 - [--vpp-hqdering](#--vpp-hqdering-param1value1param2value2)
+- [--vpp-mosquitonr](#--vpp-mosquitonr-param1value1param2value2)
 - [--vpp-edgelevel](#--vpp-edgelevel-param1value1param2value2)
 - [--vpp-cas](#--vpp-cas-param1value1param2value2)
 - [--vpp-detailsharpen](#--vpp-detailsharpen-param1value1param2value2)
@@ -3933,6 +3935,23 @@ DCT 振铃（ringing）抑制滤镜。默认对亮度进行处理。
   ```
   --vpp-hqdering
   --vpp-hqdering mrad=2,mthr=12,sigma=2.0,protect=true,edge=scharr
+  ```
+
+### --vpp-mosquitonr [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
+沿变化最小的方向对每个像素进行平滑，抑制轮廓周围的 mosquito noise。默认只处理亮度，色差原样输出。
+
+- **参数**
+  - `strength=<int>`（默认 16，范围 0–32）平滑强度。设为 0 时原样输出输入。
+  - `restore=<int>`（默认 128，范围 0–128）还原原始低频成分的比例，以 1/128 为单位。0 表示只做平滑，128 表示低频系数全部取自原图。
+  - `radius=<int>`（默认 2，取 1 或 2）方向搜索的范围，分别使用 3×3 或 5×5 邻域。
+  - `chroma=<bool>`（默认 off）设为 on 时对色差应用相同设置，方向由各平面独立选取。
+
+被处理的平面宽高至少需要 4 像素。若对 4:2:0 视频同时处理色差，画面宽高至少需要 8 像素。
+
+- 示例
+  ```
+  --vpp-mosquitonr
+  --vpp-mosquitonr strength=24,restore=64,radius=1,chroma=on
   ```
 
 ### --vpp-edgelevel [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...

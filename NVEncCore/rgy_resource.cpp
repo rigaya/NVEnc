@@ -161,6 +161,7 @@ _BINARY_VPP_FILTER_FILE(rgy_filter_finedehalo_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_hqdering_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_guidedfilter_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_clahe_cl);
+_BINARY_VPP_FILTER_FILE(rgy_filter_mosquitonr_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_dehaze_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_warpsharp_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_vinverse_cl);
@@ -297,6 +298,7 @@ static const RGYResourceData RGY_RESOURCE_DATA[] = {
     { _T("EXE_DATA"), _T("RGY_FILTER_HQDERING_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_hqdering_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_GUIDEDFILTER_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_guidedfilter_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_CLAHE_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_clahe_cl) },
+    { _T("EXE_DATA"), _T("RGY_FILTER_MOSQUITONR_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_mosquitonr_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_DEHAZE_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_dehaze_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_WARPSHARP_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_warpsharp_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_VINVERSE_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_vinverse_cl) },

@@ -9081,6 +9081,45 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         return 0;
     }
+    if (IS_OPTION("vpp-mosquitonr") && ENABLE_VPP_FILTER_MOSQUITONR) {
+        auto& settings = vpp->mosquitonr;
+        settings.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        const auto paramList = std::vector<std::string>{ "enable", "strength", "restore", "radius", "chroma" };
+        for (const auto& param : split(strInput[++i], _T(","))) {
+            const auto pos = param.find_first_of(_T("="));
+            if (pos == tstring::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            const auto key = tolowercase(param.substr(0, pos));
+            const auto value = param.substr(pos + 1);
+            if (key == _T("enable") || key == _T("chroma")) {
+                if (!cmd_string_to_bool(key == _T("enable") ? &settings.enable : &settings.chroma, value)) {
+                    continue;
+                }
+            } else if (key == _T("strength") || key == _T("restore") || key == _T("radius")) {
+                try {
+                    size_t parsed = 0;
+                    auto& target = key == _T("strength") ? settings.strength : key == _T("restore") ? settings.restore : settings.radius;
+                    target = std::stoi(value, &parsed);
+                    if (parsed == value.size() && settings.valid()) {
+                        continue;
+                    }
+                } catch (const std::exception&) {
+                    // 数値に変換できない場合も範囲外と同じ書式で報告する。
+                }
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, key, paramList);
+                return 1;
+            }
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + key + _T("="), value);
+            return 1;
+        }
+        return 0;
+    }
     if (IS_OPTION("vpp-dehaze") && ENABLE_VPP_FILTER_DEHAZE) {
         vpp->dehaze.enable = true;
         if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
@@ -15702,6 +15741,23 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             cmd << _T(" --vpp-clahe");
         }
     }
+    if (param->mosquitonr != defaultPrm->mosquitonr) {
+        tmp.str(tstring());
+        if (!param->mosquitonr.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->mosquitonr.enable || save_disabled_prm) {
+            ADD_NUM(_T("strength"), mosquitonr.strength);
+            ADD_NUM(_T("restore"), mosquitonr.restore);
+            ADD_NUM(_T("radius"), mosquitonr.radius);
+            ADD_BOOL(_T("chroma"), mosquitonr.chroma);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-mosquitonr ") << tmp.str().substr(1);
+        } else if (param->mosquitonr.enable) {
+            cmd << _T(" --vpp-mosquitonr");
+        }
+    }
     if (param->dehaze != defaultPrm->dehaze) {
         tmp.str(tstring());
         if (!param->dehaze.enable && save_disabled_prm) {
@@ -18356,6 +18412,19 @@ tstring gen_cmd_help_vpp() {
         _T("      atm_light=<float>         atmospheric light (default: %.2f, range: 0.1..1.0)\n"),
         FILTER_DEFAULT_DEHAZE_PATCH_RADIUS, FILTER_DEFAULT_DEHAZE_OMEGA,
         FILTER_DEFAULT_DEHAZE_T_FLOOR, FILTER_DEFAULT_DEHAZE_ATM_LIGHT);
+#endif
+#if ENABLE_VPP_FILTER_MOSQUITONR
+    str += strsprintf(_T("\n")
+        _T("  [denoise] Denoise\n")
+        _T("   --vpp-mosquitonr [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     Reduce mosquito noise around edges.\n")
+        _T("    params\n")
+        _T("      enable=<bool>             enable filter (default: on)\n")
+        _T("      strength=<int>            smoothing strength (default: %d, range: 0..32)\n")
+        _T("      restore=<int>             low-frequency restoration (default: %d, range: 0..128)\n")
+        _T("      radius=<int>              direction search radius (default: %d, range: 1..2)\n")
+        _T("      chroma=<bool>             also process chroma (default: off)\n"),
+        FILTER_DEFAULT_MOSQUITONR_STRENGTH, FILTER_DEFAULT_MOSQUITONR_RESTORE, FILTER_DEFAULT_MOSQUITONR_RADIUS);
 #endif
 #if ENABLE_VPP_FILTER_HQDERING
     str += strsprintf(_T("\n")

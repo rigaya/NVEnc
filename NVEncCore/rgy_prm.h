@@ -109,6 +109,7 @@ static const int RGY_AUDIO_QUALITY_DEFAULT = 0;
 #define ENABLE_VPP_FILTER_HQDERING     (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_GUIDEDFILTER (ENCODER_QSV || ENCODER_NVENC)
 #define ENABLE_VPP_FILTER_CLAHE        (ENCODER_QSV || ENCODER_NVENC)
+#define ENABLE_VPP_FILTER_MOSQUITONR   (ENCODER_NVENC)
 #define ENABLE_VPP_FILTER_DEHAZE       (ENCODER_QSV || ENCODER_NVENC)
 #define ENABLE_VPP_FILTER_WARPSHARP    (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_DETAILSHARPEN (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
@@ -249,6 +250,7 @@ enum class VppType : int {
     CL_DEHALO,
     CL_FINEDEHALO,
     CL_HQDERING,
+    CL_MOSQUITONR,
     CL_GUIDEDFILTER,
     CL_CLAHE,
     CL_DEHAZE,
@@ -632,6 +634,15 @@ static const float FILTER_DEFAULT_GUIDEDFILTER_EPS = 0.01f;
 static const int   FILTER_DEFAULT_CLAHE_TILES_X = 8;
 static const int   FILTER_DEFAULT_CLAHE_TILES_Y = 8;
 static const float FILTER_DEFAULT_CLAHE_SLOPE = 3.0f;
+
+static const int   FILTER_DEFAULT_MOSQUITONR_STRENGTH = 16;
+static const int   FILTER_DEFAULT_MOSQUITONR_RESTORE = 128;
+static const int   FILTER_DEFAULT_MOSQUITONR_RADIUS = 2;
+// 各パラメータの受理範囲。範囲外は丸めずにエラーにする。
+static const int   FILTER_MOSQUITONR_STRENGTH_MAX = 32;
+static const int   FILTER_MOSQUITONR_RESTORE_MAX = 128;
+static const int   FILTER_MOSQUITONR_RADIUS_MIN = 1;
+static const int   FILTER_MOSQUITONR_RADIUS_MAX = 2;
 
 static const int   FILTER_DEFAULT_DEHAZE_PATCH_RADIUS = 7;
 static const float FILTER_DEFAULT_DEHAZE_OMEGA = 0.95f;
@@ -4077,6 +4088,21 @@ struct VppClahe {
     tstring print() const;
 };
 
+// 輪郭周辺のモスキートノイズを、変化の小さい方向に沿った平滑化と低域の復元で抑える。
+struct VppMosquitoNR {
+    bool enable;
+    int strength;
+    int restore;
+    int radius;
+    bool chroma;
+
+    VppMosquitoNR();
+    bool operator==(const VppMosquitoNR& x) const;
+    bool operator!=(const VppMosquitoNR& x) const;
+    bool valid() const;
+    tstring print() const;
+};
+
 // dark channel priorによる輝度プレーンの霧除去。
 struct VppDehaze {
     bool enable;
@@ -4160,6 +4186,7 @@ struct RGYParamVpp {
     VppDehalo dehalo;
     VppFineDehalo finedehalo;
     VppDering dering;
+    VppMosquitoNR mosquitonr;
     VppGuidedfilter guidedfilter;
     VppClahe clahe;
     VppDehaze dehaze;

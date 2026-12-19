@@ -1127,6 +1127,7 @@ cuda_sources = files(
   'NVEncCore/NVEncFilterDehalo.cu',
   'NVEncCore/NVEncFilterFineDehalo.cu',
   'NVEncCore/NVEncFilterHQDering.cu',
+  'NVEncCore/NVEncFilterMosquitoNR.cu',
   'NVEncCore/NVEncFilterMsharpen.cu',
   'NVEncCore/NVEncFilterCas.cu',
   'NVEncCore/NVEncFilterMaa.cu',

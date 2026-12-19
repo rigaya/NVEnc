@@ -261,6 +261,7 @@
   - [--vpp-dehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-dehalo-param1value1param2value2)
   - [--vpp-finedehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-finedehalo-param1value1param2value2)
   - [--vpp-hqdering \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-hqdering-param1value1param2value2)
+  - [--vpp-mosquitonr \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-mosquitonr-param1value1param2value2)
   - [--vpp-edgelevel \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-edgelevel-param1value1param2value2)
   - [--vpp-msharpen \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-msharpen-param1value1param2value2)
   - [--vpp-cas \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-cas-param1value1param2value2)
@@ -1959,6 +1960,7 @@ Vpp filters will be applied in fixed order, regardless of the order in the comma
 - [--vpp-dehalo](#--vpp-dehalo-param1value1param2value2)
 - [--vpp-finedehalo](#--vpp-finedehalo-param1value1param2value2)
 - [--vpp-hqdering](#--vpp-hqdering-param1value1param2value2)
+- [--vpp-mosquitonr](#--vpp-mosquitonr-param1value1param2value2)
 - [--vpp-edgelevel](#--vpp-edgelevel-param1value1param2value2)
 - [--vpp-cas](#--vpp-cas-param1value1param2value2)
 - [--vpp-detailsharpen](#--vpp-detailsharpen-param1value1param2value2)
@@ -3849,6 +3851,23 @@ DCT ringing reduction filter. Applies correction to luma by default.
   ```
   --vpp-hqdering
   --vpp-hqdering mrad=2,mthr=12,sigma=2.0,protect=true,edge=scharr
+  ```
+
+### --vpp-mosquitonr [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
+Reduces mosquito noise around edges by smoothing each pixel along the direction with the least variation. By default, the filter processes luma and passes chroma through unchanged.
+
+- **Parameters**
+  - `strength=<int>` (default 16, range 0–32) Controls smoothing strength. Set to 0 to pass the input through unchanged.
+  - `restore=<int>` (default 128, range 0–128) Sets the fraction of original low-frequency content to restore, in units of 1/128. At 0, only smoothing is applied. At 128, all low-frequency coefficients come from the original image.
+  - `radius=<int>` (default 2, either 1 or 2) Selects a 3×3 or 5×5 neighborhood, respectively, for the direction search.
+  - `chroma=<bool>` (default off) Set to on to apply the same settings to chroma. Each plane selects directions independently.
+
+Each processed plane must be at least 4×4 pixels. For 4:2:0 video with chroma processing enabled, the minimum frame size is 8×8 pixels.
+
+- examples
+  ```
+  --vpp-mosquitonr
+  --vpp-mosquitonr strength=24,restore=64,radius=1,chroma=on
   ```
 
 ### --vpp-edgelevel [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...

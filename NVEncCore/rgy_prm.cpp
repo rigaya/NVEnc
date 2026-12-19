@@ -144,6 +144,7 @@ static const auto VPPTYPE_TO_STR = make_array<std::pair<VppType, tstring>>(
     std::make_pair(VppType::CL_DEHALO,               _T("dehalo")),
     std::make_pair(VppType::CL_FINEDEHALO,           _T("finedehalo")),
     std::make_pair(VppType::CL_HQDERING,             _T("hqdering")),
+    std::make_pair(VppType::CL_MOSQUITONR,           _T("mosquitonr")),
     std::make_pair(VppType::CL_GUIDEDFILTER,         _T("guidedfilter")),
     std::make_pair(VppType::CL_CLAHE,                _T("clahe")),
     std::make_pair(VppType::CL_DEHAZE,               _T("dehaze")),
@@ -3573,6 +3574,37 @@ tstring VppClahe::print() const {
     return strsprintf(_T("clahe: tiles %dx%d, slope %.2f"), tiles_x, tiles_y, slope);
 }
 
+VppMosquitoNR::VppMosquitoNR() :
+    enable(false),
+    strength(FILTER_DEFAULT_MOSQUITONR_STRENGTH),
+    restore(FILTER_DEFAULT_MOSQUITONR_RESTORE),
+    radius(FILTER_DEFAULT_MOSQUITONR_RADIUS),
+    chroma(false) {
+}
+
+bool VppMosquitoNR::operator==(const VppMosquitoNR& x) const {
+    return enable == x.enable
+        && strength == x.strength
+        && restore == x.restore
+        && radius == x.radius
+        && chroma == x.chroma;
+}
+
+bool VppMosquitoNR::operator!=(const VppMosquitoNR& x) const {
+    return !(*this == x);
+}
+
+bool VppMosquitoNR::valid() const {
+    return 0 <= strength && strength <= FILTER_MOSQUITONR_STRENGTH_MAX
+        && 0 <= restore && restore <= FILTER_MOSQUITONR_RESTORE_MAX
+        && FILTER_MOSQUITONR_RADIUS_MIN <= radius && radius <= FILTER_MOSQUITONR_RADIUS_MAX;
+}
+
+tstring VppMosquitoNR::print() const {
+    return strsprintf(_T("mosquitonr: strength %d, restore %d, radius %d, chroma %s"),
+        strength, restore, radius, chroma ? _T("on") : _T("off"));
+}
+
 VppDehaze::VppDehaze() :
     enable(false),
     patch_radius(FILTER_DEFAULT_DEHAZE_PATCH_RADIUS),
@@ -4241,6 +4273,7 @@ RGYParamVpp::RGYParamVpp() :
     dehalo(),
     finedehalo(),
     dering(),
+    mosquitonr(),
     edgelevel(),
     msharpen(),
     warpsharp(),
@@ -4328,6 +4361,7 @@ bool RGYParamVpp::operator==(const RGYParamVpp& x) const {
         && dehalo == x.dehalo
         && finedehalo == x.finedehalo
         && dering == x.dering
+        && mosquitonr == x.mosquitonr
         && guidedfilter == x.guidedfilter
         && clahe == x.clahe
         && dehaze == x.dehaze

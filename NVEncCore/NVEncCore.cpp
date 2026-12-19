@@ -124,6 +124,7 @@
 #include "NVEncFilterDehalo.h"
 #include "NVEncFilterFineDehalo.h"
 #include "NVEncFilterHQDering.h"
+#include "NVEncFilterMosquitoNR.h"
 #include "NVEncFilterMsharpen.h"
 #include "NVEncFilterCas.h"
 #include "NVEncFilterWarpsharp.h"
@@ -3124,6 +3125,7 @@ std::vector<VppType> NVEncCore::CreateVppFilterOrder(const InEncodeVideoParam *i
     if (inputParam->vpp.dehalo.enable)     filterPipeline.push_back(VppType::CL_DEHALO);
     if (inputParam->vpp.finedehalo.enable) filterPipeline.push_back(VppType::CL_FINEDEHALO);
     if (inputParam->vpp.dering.enable)     filterPipeline.push_back(VppType::CL_HQDERING);
+    if (inputParam->vpp.mosquitonr.enable) filterPipeline.push_back(VppType::CL_MOSQUITONR);
     if (inputParam->vpp.msharpen.enable)   filterPipeline.push_back(VppType::CL_MSHARPEN);
     if (inputParam->vpp.cas.enable)        filterPipeline.push_back(VppType::CL_CAS);
     if (inputParam->vpp.warpsharp.enable)  filterPipeline.push_back(VppType::CL_WARPSHARP);
@@ -5140,6 +5142,26 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         unique_ptr<NVEncFilter> filter(new NVEncFilterHQDering());
         shared_ptr<NVEncFilterParamHQDering> param(new NVEncFilterParamHQDering());
         param->dering = inputParam->vpp.dering;
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
+        auto sts = filter->init(param, m_pLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        cufilters.push_back(std::move(filter));
+        m_pLastFilterParam = std::dynamic_pointer_cast<NVEncFilterParam>(param);
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
+        return RGY_ERR_NONE;
+    }
+    //mosquitonr
+    if (vppType == VppType::CL_MOSQUITONR) {
+        unique_ptr<NVEncFilter> filter(new NVEncFilterMosquitoNR());
+        shared_ptr<NVEncFilterParamMosquitoNR> param(new NVEncFilterParamMosquitoNR());
+        param->mosquitonr = inputParam->vpp.mosquitonr;
         param->frameIn = inputFrame;
         param->frameOut = inputFrame;
         param->baseFps = m_encFps;
