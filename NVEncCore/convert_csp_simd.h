@@ -1410,12 +1410,13 @@ void convert_yuv444_high_to_y410_simd(void** dst, const void** src, int width, i
             __m128i pixV1 = _mm_loadu_si128((const __m128i*)(src_v_ptr + 8));
 
             if (in_bit_depth > out_bit_depth) {
-                pixY0 = _mm_srli_epi16(_mm_add_epi16(pixY0, xrsftAdd), in_bit_depth - out_bit_depth);
-                pixY1 = _mm_srli_epi16(_mm_add_epi16(pixY1, xrsftAdd), in_bit_depth - out_bit_depth);
-                pixU0 = _mm_srli_epi16(_mm_add_epi16(pixU0, xrsftAdd), in_bit_depth - out_bit_depth);
-                pixU1 = _mm_srli_epi16(_mm_add_epi16(pixU1, xrsftAdd), in_bit_depth - out_bit_depth);
-                pixV0 = _mm_srli_epi16(_mm_add_epi16(pixV0, xrsftAdd), in_bit_depth - out_bit_depth);
-                pixV1 = _mm_srli_epi16(_mm_add_epi16(pixV1, xrsftAdd), in_bit_depth - out_bit_depth);
+                // 入力が上限付近のとき丸め用の加算が16bitで桁あふれしないよう、飽和加算にする。
+                pixY0 = _mm_srli_epi16(_mm_adds_epu16(pixY0, xrsftAdd), in_bit_depth - out_bit_depth);
+                pixY1 = _mm_srli_epi16(_mm_adds_epu16(pixY1, xrsftAdd), in_bit_depth - out_bit_depth);
+                pixU0 = _mm_srli_epi16(_mm_adds_epu16(pixU0, xrsftAdd), in_bit_depth - out_bit_depth);
+                pixU1 = _mm_srli_epi16(_mm_adds_epu16(pixU1, xrsftAdd), in_bit_depth - out_bit_depth);
+                pixV0 = _mm_srli_epi16(_mm_adds_epu16(pixV0, xrsftAdd), in_bit_depth - out_bit_depth);
+                pixV1 = _mm_srli_epi16(_mm_adds_epu16(pixV1, xrsftAdd), in_bit_depth - out_bit_depth);
             }
             pixY0 = _mm_min_epu16_simd(pixY0, _mm_set1_epi16((1<<out_bit_depth)-1));
             pixY1 = _mm_min_epu16_simd(pixY1, _mm_set1_epi16((1<<out_bit_depth)-1));

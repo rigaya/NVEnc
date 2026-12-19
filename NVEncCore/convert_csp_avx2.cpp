@@ -756,8 +756,9 @@ void RGY_FORCEINLINE copy_y_plane(void *dst, int dst_y_pitch_byte, const void*sr
                     y1 = _mm256_slli_epi16(y1, conv_bit_depth_lsft_<out_bit_depth, in_bit_depth, 0>());
                 } else if (out_bit_depth < in_bit_depth) {
                     const __m256i rsftAdd = _mm256_set1_epi16((short)conv_bit_depth_rsft_add_<out_bit_depth, in_bit_depth, 0>());
-                    y0 = _mm256_add_epi16(y0, rsftAdd);
-                    y1 = _mm256_add_epi16(y1, rsftAdd);
+                    // 入力が上限付近(例: 16bitで65504以上)のとき、丸め用の加算が16bitで桁あふれして0付近に戻るので、飽和加算にする。
+                    y0 = _mm256_adds_epu16(y0, rsftAdd);
+                    y1 = _mm256_adds_epu16(y1, rsftAdd);
                     y0 = _mm256_srli_epi16(y0, conv_bit_depth_rsft_<out_bit_depth, in_bit_depth, 0>());
                     y1 = _mm256_srli_epi16(y1, conv_bit_depth_rsft_<out_bit_depth, in_bit_depth, 0>());
                 }
@@ -1032,6 +1033,12 @@ void RGY_FORCEINLINE convert_yuv444_to_nv12_p_avx2_base(void** dst, const void**
                     u01 = _mm256_srli_epi32(u01, conv_bit_depth_rsft_<out_bit_depth, in_bit_depth, shift_offset>());
                     v00 = _mm256_srli_epi32(v00, conv_bit_depth_rsft_<out_bit_depth, in_bit_depth, shift_offset>());
                     v01 = _mm256_srli_epi32(v01, conv_bit_depth_rsft_<out_bit_depth, in_bit_depth, shift_offset>());
+                    // 2行の和を丸めて右シフトすると、両行とも上限付近のとき (1 << out_bit_depth) になり得るので上限で抑える。
+                    const __m256i maxValue = _mm256_set1_epi32((1 << out_bit_depth) - 1);
+                    u00 = _mm256_min_epi32(u00, maxValue);
+                    u01 = _mm256_min_epi32(u01, maxValue);
+                    v00 = _mm256_min_epi32(v00, maxValue);
+                    v01 = _mm256_min_epi32(v01, maxValue);
                     u00 = _mm256_packus_epi32(u00, u01); // 30 - 24 | 14 -  8 | 22 - 16 | 6 - 0
                     v00 = _mm256_packus_epi32(v00, v01); // 30 - 24 | 14 -  8 | 22 - 16 | 6 - 0
                     u0 = _mm256_permute4x64_epi64(u00, _MM_SHUFFLE(3, 1, 2, 0));
@@ -1095,6 +1102,12 @@ void RGY_FORCEINLINE convert_yuv444_to_nv12_p_avx2_base(void** dst, const void**
                         u01 = _mm256_srli_epi32(u01, conv_bit_depth_rsft_<out_bit_depth, in_bit_depth, shift_offset>());
                         v00 = _mm256_srli_epi32(v00, conv_bit_depth_rsft_<out_bit_depth, in_bit_depth, shift_offset>());
                         v01 = _mm256_srli_epi32(v01, conv_bit_depth_rsft_<out_bit_depth, in_bit_depth, shift_offset>());
+                        // 2行の和を丸めて右シフトすると、両行とも上限付近のとき (1 << out_bit_depth) になり得るので上限で抑える。
+                        const __m256i maxValue = _mm256_set1_epi32((1 << out_bit_depth) - 1);
+                        u00 = _mm256_min_epi32(u00, maxValue);
+                        u01 = _mm256_min_epi32(u01, maxValue);
+                        v00 = _mm256_min_epi32(v00, maxValue);
+                        v01 = _mm256_min_epi32(v01, maxValue);
                     }
                     u00 = _mm256_packus_epi32(u00, u01); // 30 - 24 | 14 -  8 | 22 - 16 | 6 - 0
                     v00 = _mm256_packus_epi32(v00, v01); // 30 - 24 | 14 -  8 | 22 - 16 | 6 - 0
@@ -1442,12 +1455,13 @@ void convert_yuv444_high_to_y410_avx2(void** dst, const void** src, int width, i
             __m256i pixV1 = _mm256_loadu_si256((const __m256i*)(src_v_ptr + 16)); // 31 - 16
 
             if (in_bit_depth > out_bit_depth) {
-                pixY0 = _mm256_srli_epi16(_mm256_add_epi16(pixY0, xrsftAdd), in_bit_depth - out_bit_depth);
-                pixY1 = _mm256_srli_epi16(_mm256_add_epi16(pixY1, xrsftAdd), in_bit_depth - out_bit_depth);
-                pixU0 = _mm256_srli_epi16(_mm256_add_epi16(pixU0, xrsftAdd), in_bit_depth - out_bit_depth);
-                pixU1 = _mm256_srli_epi16(_mm256_add_epi16(pixU1, xrsftAdd), in_bit_depth - out_bit_depth);
-                pixV0 = _mm256_srli_epi16(_mm256_add_epi16(pixV0, xrsftAdd), in_bit_depth - out_bit_depth);
-                pixV1 = _mm256_srli_epi16(_mm256_add_epi16(pixV1, xrsftAdd), in_bit_depth - out_bit_depth);
+                // 入力が上限付近のとき丸め用の加算が16bitで桁あふれしないよう、飽和加算にする。
+                pixY0 = _mm256_srli_epi16(_mm256_adds_epu16(pixY0, xrsftAdd), in_bit_depth - out_bit_depth);
+                pixY1 = _mm256_srli_epi16(_mm256_adds_epu16(pixY1, xrsftAdd), in_bit_depth - out_bit_depth);
+                pixU0 = _mm256_srli_epi16(_mm256_adds_epu16(pixU0, xrsftAdd), in_bit_depth - out_bit_depth);
+                pixU1 = _mm256_srli_epi16(_mm256_adds_epu16(pixU1, xrsftAdd), in_bit_depth - out_bit_depth);
+                pixV0 = _mm256_srli_epi16(_mm256_adds_epu16(pixV0, xrsftAdd), in_bit_depth - out_bit_depth);
+                pixV1 = _mm256_srli_epi16(_mm256_adds_epu16(pixV1, xrsftAdd), in_bit_depth - out_bit_depth);
             }
             pixY0 = _mm256_min_epu16(pixY0, _mm256_set1_epi16((1<<out_bit_depth)-1));
             pixY1 = _mm256_min_epu16(pixY1, _mm256_set1_epi16((1<<out_bit_depth)-1));
