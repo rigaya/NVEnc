@@ -2643,6 +2643,72 @@ RGY_ERR run_kfm_ucf_source_crop_noise_limit_plane(RGYFrameInfo *dst, const RGYFr
     return run_kfm_ucf_source_crop_noise_limit(dst, src, noise, srcXOffset, srcYOffset, srcYStep, nmin, range, stream);
 }
 
+// 等倍の単一チャンネルでは左右4列を含む128列を協調処理する。
+// 等倍＋微小なクロップ補正の9タップ窓は1列につき最大1列進むので、120列の出力に必要な入力は最大128列。
+// 8行で水平係数を共有し、内側は4行の垂直積和を12画素から元の順で計算して整数に丸める。
+__global__ void kernel_kfm_ucf_preprocess_planar(
+    uint8_t *dstA, const int dstPitchA, const uint8_t *srcA, const int srcPitchA,
+    const int width, const int height, const int srcXOffset, const int srcYOffset, const int srcYStep,
+    const int *offsetV, const float *coeffV, const int *offsetH, const float *coeffH,
+    const int nmin, const int range, uint8_t *dstB, const int dstPitchB, const uint8_t *srcB, const int srcPitchB) {
+    auto *dst = blockIdx.z == 0 ? dstA : dstB;
+    const auto *src = blockIdx.z == 0 ? srcA : srcB;
+    const int dstPitch = blockIdx.z == 0 ? dstPitchA : dstPitchB;
+    const int srcPitch = blockIdx.z == 0 ? srcPitchA : srcPitchB;
+    const int lane = threadIdx.x;
+    const int baseX = blockIdx.x * 120;
+    const int x = baseX + lane;
+    const int y = (blockIdx.y * 2 + threadIdx.y) * 4;
+    const int origin = offsetH[baseX];
+    const int sx = min(origin + lane, width - 1) + srcXOffset;
+    __shared__ float tile[2][4][128];
+    auto& vertical = tile[threadIdx.y];
+    __shared__ float weights[120 * 9];
+    for (int i = threadIdx.y * 128 + lane; i < min(120, width - baseX) * 9; i += 256) {
+        weights[i] = coeffH[baseX * 9 + i];
+    }
+    const int begin = offsetV[min(y, height - 1)];
+    if (y + 3 < height && offsetV[y + 3] == begin + 3) {
+        float samples[12];
+        #pragma unroll
+        for (int i = 0; i < 12; i++) samples[i] = float(src[((begin + i) * srcYStep + srcYOffset) * srcPitch + sx]);
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 9; i++) sum += samples[r + i] * coeffV[(y + r) * 9 + i];
+            vertical[r][lane] = float(int(clamp(sum, 0.0f, 255.0f) + 0.5f));
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int row = min(y + r, height - 1);
+            const int begin = offsetV[row];
+            float sum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 9; i++) {
+                sum += float(src[((begin + i) * srcYStep + srcYOffset) * srcPitch + sx]) * coeffV[row * 9 + i];
+            }
+            vertical[r][lane] = float(int(clamp(sum, 0.0f, 255.0f) + 0.5f));
+        }
+    }
+    __syncthreads();
+    if (lane >= 120 || x >= width) return;
+    const int start = offsetH[x] - origin;
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        if (y + r < height) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 9; i++) sum += vertical[r][start + i] * weights[lane * 9 + i];
+            const int noise = int(clamp(sum, 0.0f, 255.0f) + 0.5f);
+            const int original = src[((y + r) * srcYStep + srcYOffset) * srcPitch + x + srcXOffset];
+            const int value = (original - noise + 256) >> 1;
+            dst[(y + r) * dstPitch + x] = (uint8_t)kfm_ucf_limiter(value, 128, 255, nmin, range);
+        }
+    }
+}
+
 // V段の整数丸めをタイル内で済ませ、H段とnoise limitまで中間画像を作らず実行する。
 // 左右8画素の余裕は端で片側へ寄る9 tapとUVインターリーブにも対応する。
 // 1スレッドが横4画素を担当し、V段の整数丸めを共有タイルへ保存する。
@@ -2915,7 +2981,12 @@ RGY_ERR run_kfm_ucf_preprocess(RGYFrameInfo *dst, const RGYFrameInfo *src, int s
     const int dstPitchB = dstPair ? dstPair->pitch[0] : 0;
     const int srcPitchB = srcPair ? srcPair->pitch[0] : 0;
     const int bitDepth = RGY_CSP_BIT_DEPTH[dst->csp];
-    if (bitDepth <= 8) {
+    if (bitDepth == 8 && channels == 1 && dst->width >= 9 && dst->height >= 9) {
+        const dim3 planarGrid(divCeil(dst->width, 120), divCeil(dst->height, 8), grid.z);
+        kernel_kfm_ucf_preprocess_planar<<<planarGrid, dim3(128, 2), 0, stream>>>(dst->ptr[0], dst->pitch[0], src->ptr[0], src->pitch[0],
+            dst->width, dst->height, srcXOffset, srcYOffset, srcYStep, offsetV, coeffV, offsetH, coeffH,
+            nmin, range, dstB, dstPitchB, srcB, srcPitchB);
+    } else if (bitDepth <= 8) {
         if (channels == 2) {
             kernel_kfm_ucf_preprocess<uint8_t, 2><<<grid, block, 0, stream>>>((uint8_t *)dst->ptr[0], dst->pitch[0], (const uint8_t *)src->ptr[0], src->pitch[0], dst->width, dst->height, srcXOffset, srcYOffset, srcYStep, offsetV, coeffV, offsetH, coeffH, nmin, range, bitDepth, dstB, dstPitchB, srcB, srcPitchB);
         } else {
