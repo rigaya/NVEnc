@@ -37,6 +37,53 @@
 static const int KFM_PAD_BLOCK_X = 32;
 static const int KFM_PAD_BLOCK_Y = 8;
 
+// 16byte整列のYV12ではUとVを横に並べた仮想行とし、3プレーンを1回で転送する。
+struct KfmCopyPlanes {
+    uint8_t *ptr[3];
+    int pitch[3];
+};
+
+__global__ void kernel_kfm_copy_frame(KfmCopyPlanes dst, KfmCopyPlanes src, int width16, int height) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width16 || y >= height + height / 2) return;
+    const auto copy = [&](int plane, int column, int row) {
+        ((uint4 *)(dst.ptr[plane] + row * dst.pitch[plane]))[column] =
+            ((const uint4 *)(src.ptr[plane] + row * src.pitch[plane]))[column];
+    };
+    if (y < height) {
+        copy(0, x, y);
+    } else if (x < width16 / 2) {
+        copy(1, x, y - height);
+    } else {
+        copy(2, x - width16 / 2, y - height);
+    }
+}
+
+RGY_ERR run_kfm_copy_frame(RGYFrameInfo *dst, const RGYFrameInfo *src, cudaStream_t stream) {
+    if (dst->csp != RGY_CSP_YV12 || src->csp != dst->csp || dst->width != src->width || dst->height != src->height
+        || dst->mem_type != RGY_MEM_TYPE_GPU || src->mem_type != RGY_MEM_TYPE_GPU || dst->singleAlloc || src->singleAlloc
+        || (dst->width & 31) || (dst->height & 1)) {
+        return copyFrameAsync(dst, src, stream);
+    }
+    KfmCopyPlanes in, out;
+    for (int i = 0; i < 3; i++) {
+        const int width = dst->width >> (i > 0);
+        if (!dst->ptr[i] || !src->ptr[i] || dst->pitch[i] < width || src->pitch[i] < width
+            || (((uintptr_t)dst->ptr[i] | (uintptr_t)src->ptr[i] | dst->pitch[i] | src->pitch[i]) & 15)) {
+            return copyFrameAsync(dst, src, stream);
+        }
+        in.ptr[i] = src->ptr[i];
+        in.pitch[i] = src->pitch[i];
+        out.ptr[i] = dst->ptr[i];
+        out.pitch[i] = dst->pitch[i];
+    }
+    const dim3 block(32, 8);
+    const dim3 grid(divCeil(dst->width / 16, block.x), divCeil(dst->height * 3 / 2, block.y));
+    kernel_kfm_copy_frame<<<grid, block, 0, stream>>>(out, in, dst->width / 16, dst->height);
+    return err_to_rgy(cudaGetLastError());
+}
+
 __device__ int kfm_mirror_index(const int pos, const int size) {
     if (pos < 0) {
         return -pos - 1;

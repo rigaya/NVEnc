@@ -325,7 +325,7 @@ static RGY_ERR kfmCopyFrame(RGYFrameInfo *dst, const RGYFrameInfo *src, const vo
     cudaStream_t stream, const std::vector<RGYCudaEvent>& waits, RGYCudaEvent *event) {
     auto sts = kfmWaitEvents(stream, waits);
     if (sts != RGY_ERR_NONE) return sts;
-    sts = copyFrameAsync(dst, src, stream);
+    sts = run_kfm_copy_frame(dst, src, stream);
     return sts == RGY_ERR_NONE ? kfmRecordEvent(stream, event) : sts;
 }
 
@@ -1711,7 +1711,7 @@ RGY_ERR NVEncFilterKfm::cacheSourceFrame(const RGYFrameInfo *frame, cudaStream_t
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    sts = copyFrameAsync(&entry.frame->frame, frame, stream);
+    sts = run_kfm_copy_frame(&entry.frame->frame, frame, stream);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to cache KFM source frame: %s.\n"), get_err_mes(sts));
         return sts;
@@ -6402,7 +6402,7 @@ RGY_ERR NVEncFilterKfm::emitOutputFrame(RGYFrameInfo *pFrame, RGYFrameInfo **ppO
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
-        sts = copyFrameAsync(outputFrame, emitFrame, stream);
+        sts = run_kfm_copy_frame(outputFrame, emitFrame, stream);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM output frame: %s.\n"), get_err_mes(sts));
             return sts;
@@ -6474,7 +6474,7 @@ RGY_ERR NVEncFilterKfm::queueVfrOutputFrame(const RGYFrameInfo *pFrame, cudaStre
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    sts = copyFrameAsync(pendingFrame, pFrame, stream);
+    sts = run_kfm_copy_frame(pendingFrame, pFrame, stream);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR delayed output frame: %s.\n"), get_err_mes(sts));
         return sts;
@@ -6605,7 +6605,7 @@ RGY_ERR NVEncFilterKfm::processMainRtgmcOutputs(const NVEncFilterParamKfm& prm, 
                 if (directSts != RGY_ERR_NONE) {
                     return directSts;
                 }
-                directSts = copyFrameAsync(out, &sourceFrame, stream);
+                directSts = run_kfm_copy_frame(out, &sourceFrame, stream);
                 if (directSts != RGY_ERR_NONE) {
                     return directSts;
                 }
@@ -7840,7 +7840,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
             if (copySts != RGY_ERR_NONE) {
                 return copySts;
             }
-            copySts = copyFrameAsync(dst, src, stream);
+            copySts = run_kfm_copy_frame(dst, src, stream);
             if (copySts != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR %s frame: %s.\n"), label, get_err_mes(copySts));
                 return copySts;
@@ -8724,7 +8724,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
             if (holdSts != RGY_ERR_NONE) {
                 return holdSts;
             }
-            holdSts = copyFrameAsync(out, holdFrame, stream);
+            holdSts = run_kfm_copy_frame(out, holdFrame, stream);
             if (holdSts != RGY_ERR_NONE) {
                 return holdSts;
             }
@@ -9142,7 +9142,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                         if (copySts != RGY_ERR_NONE) {
                             return copySts;
                         }
-                        copySts = copyFrameAsync(ucfOut, ucf24.frame, stream);
+                        copySts = run_kfm_copy_frame(ucfOut, ucf24.frame, stream);
                         if (copySts != RGY_ERR_NONE) {
                             AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM UCF24 frame: %s.\n"), get_err_mes(copySts));
                             return copySts;
@@ -9312,7 +9312,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
         ppOutputFrames[0] = &pOutFrame->frame;
     }
     *pOutputFrameNum = 1;
-    sts = copyFrameAsync(ppOutputFrames[0], pInputFrame, stream);
+    sts = run_kfm_copy_frame(ppOutputFrames[0], pInputFrame, stream);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy input frame: %s.\n"), get_err_mes(sts));
         return sts;
