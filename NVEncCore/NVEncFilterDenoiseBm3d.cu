@@ -450,7 +450,7 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
         for (int i = 0; i < 8; i++) {
             if (wiener) {
                 const float b2 = guideCoeff[i] * guideCoeff[i];
-                const float w = b2 / (b2 + sigmaSq);
+                const float w = b2 * (1.0f / (b2 + sigmaSq));
                 sum += w * w;
                 coeff[i] *= w;
             } else if (fabsf(coeff[i]) <= 2.7f * sigmaScaled) {
