@@ -146,9 +146,7 @@ RGY_ERR run_kfm_switch_flag_extend_h_min(uint8_t *dst, int dstPitch, const RGYFr
     int width, int height, int offsetX, int offsetY, cudaStream_t stream);
 RGY_ERR run_kfm_switch_flag_extend_v_min(RGYFrameInfo *dst, const uint8_t *src, int srcPitch,
     int width, int height, int offsetX, int offsetY, cudaStream_t stream);
-RGY_ERR run_kfm_contains_combe_init(uint32_t *count, cudaStream_t stream);
-RGY_ERR run_kfm_contains_combe_count(const RGYFrameInfo *mask, uint32_t *count, int threshold, cudaStream_t stream);
-RGY_ERR run_kfm_contains_combe_mark(RGYFrameInfo *dst, const uint32_t *count, cudaStream_t stream);
+RGY_ERR run_kfm_contains_combe(const RGYFrameInfo *mask, RGYFrameInfo *dst, uint32_t *count, cudaStream_t stream);
 RGY_ERR run_kfm_combe_mask_resize_bilinear_min_plane(RGYFrameInfo *dst, const RGYFrameInfo *flag,
     int srcStep, int srcOffset, int scaleX, int shiftX, int scaleY, int shiftY,
     int innerWidth, int innerHeight, cudaStream_t stream);

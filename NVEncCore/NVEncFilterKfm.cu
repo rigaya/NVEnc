@@ -1354,35 +1354,57 @@ __global__ void kernel_kfm_switch_flag_extend_v_min(
     dst[py * dstPitch + px] = v;
 }
 
-__global__ void kernel_kfm_contains_combe_init(uint32_t *count) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        count[0] = 0;
+// 縮小済みの切替マスクは1ブロックで集計し、件数と有無を同時に書き出す。
+__global__ void __launch_bounds__(1024) kernel_kfm_contains_combe(const uint8_t *mask, int pitch, int width, int height,
+    uint32_t *count, uint8_t *dst) {
+    const int tid = threadIdx.y * 64 + threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    unsigned sum = 0;
+    // 閾値128以上の画素は最上位ビットが立つ。整列時は16画素ずつまとめて読み込む。
+    constexpr unsigned high = 0x80808080u;
+    const int x0 = (tid % 16) * 16;
+    if ((((uintptr_t)mask | pitch) & 15) == 0) {
+        for (int x = x0; x < width; x += 256) {
+            for (int y = 6 + tid / 16; y < height - 6; y += 64) {
+                const auto *p = mask + y * pitch + x;
+                if (x + 15 < width) {
+                    const auto v = *(const uint4 *)p;
+                    sum += __popc(v.x & high) + __popc(v.y & high) + __popc(v.z & high) + __popc(v.w & high);
+                } else {
+                    const int n = width - x;
+                    #pragma unroll
+                    for (int i = 0; i < 3; i++) {
+                        if (4 * i + 3 < n) sum += __popc(((const uint32_t *)p)[i] & high);
+                    }
+                    for (int i = n & ~3; i < n; i++) sum += p[i] >> 7;
+                }
+            }
+        }
+    } else {
+        for (int x = threadIdx.x; x < width; x += 64) {
+            for (int y = 6 + threadIdx.y; y < height - 6; y += 16) sum += mask[y * pitch + x] >> 7;
+        }
     }
-}
-
-__global__ void kernel_kfm_contains_combe_count(
-    const uint8_t *mask,
-    const int maskPitch,
-    uint32_t *count,
-    const int width,
-    const int height,
-    const int threshold) {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= width || y >= height) return;
-    if (y >= 6 && y < height - 6 && (int)mask[y * maskPitch + x] >= threshold) {
-        atomicAdd(count, 1u);
+    __shared__ unsigned partial[32];
+    const auto reduce = [](unsigned value) {
+#if __CUDA_ARCH__ >= 800
+        return __reduce_add_sync(0xffffffffu, value);
+#else
+        for (int step = 16; step > 0; step >>= 1) value += __shfl_down_sync(0xffffffffu, value, step);
+        return value;
+#endif
+    };
+    sum = reduce(sum);
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        sum = reduce(partial[lane]);
+        if (lane == 0) {
+            *count = sum;
+            for (int i = 0; i < 4; i++) dst[i] = sum ? 255 : 0;
+        }
     }
-}
-
-__global__ void kernel_kfm_contains_combe_mark(
-    uint8_t *dst,
-    const int dstPitch,
-    const uint32_t *count) {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= 4 || y >= 1) return;
-    dst[y * dstPitch + x] = (count[0] != 0) ? 255 : 0;
 }
 
 template<typename Type>
@@ -1936,30 +1958,10 @@ RGY_ERR run_kfm_switch_flag_extend_v_min(RGYFrameInfo *dst, const uint8_t *src, 
     return err_to_rgy(cudaGetLastError());
 }
 
-RGY_ERR run_kfm_contains_combe_init(uint32_t *count, cudaStream_t stream) {
-    if (!count) {
-        return RGY_ERR_INVALID_CALL;
-    }
-    kernel_kfm_contains_combe_init<<<1, 1, 0, stream>>>(count);
-    return err_to_rgy(cudaGetLastError());
-}
-
-RGY_ERR run_kfm_contains_combe_count(const RGYFrameInfo *mask, uint32_t *count, int threshold, cudaStream_t stream) {
-    if (!mask || !mask->ptr[0] || !count) {
-        return RGY_ERR_INVALID_CALL;
-    }
-    const dim3 block(KFM_PAD_BLOCK_X, KFM_PAD_BLOCK_Y);
-    const dim3 grid(divCeil(mask->width, (int)block.x), divCeil(mask->height, (int)block.y));
-    kernel_kfm_contains_combe_count<<<grid, block, 0, stream>>>((const uint8_t *)mask->ptr[0], mask->pitch[0],
-        count, mask->width, mask->height, threshold);
-    return err_to_rgy(cudaGetLastError());
-}
-
-RGY_ERR run_kfm_contains_combe_mark(RGYFrameInfo *dst, const uint32_t *count, cudaStream_t stream) {
-    if (!dst || !dst->ptr[0] || !count) {
-        return RGY_ERR_INVALID_CALL;
-    }
-    kernel_kfm_contains_combe_mark<<<1, 4, 0, stream>>>((uint8_t *)dst->ptr[0], dst->pitch[0], count);
+RGY_ERR run_kfm_contains_combe(const RGYFrameInfo *mask, RGYFrameInfo *dst, uint32_t *count, cudaStream_t stream) {
+    if (!mask || !mask->ptr[0] || !dst || !dst->ptr[0] || !count) return RGY_ERR_INVALID_CALL;
+    kernel_kfm_contains_combe<<<1, dim3(64, 16), 0, stream>>>(mask->ptr[0], mask->pitch[0],
+        mask->width, mask->height, count, dst->ptr[0]);
     return err_to_rgy(cudaGetLastError());
 }
 

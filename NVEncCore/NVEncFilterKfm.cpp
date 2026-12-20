@@ -5367,28 +5367,10 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         }
         m_containsCombeCount = std::move(count);
     }
-    sts = run_kfm_contains_combe_init((uint32_t *)m_containsCombeCount->ptr, stream);
+    auto containsY = getPlane(pContainsCombeFrame, RGY_PLANE_Y);
+    sts = run_kfm_contains_combe(&switchY, &containsY, (uint32_t *)m_containsCombeCount->ptr, stream);
     if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_init: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    RGYCudaEvent initEvent;
-    sts = kfmRecordEvent(stream, &initEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = kfmWaitEvents(stream, { switchEvent, initEvent });
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = run_kfm_contains_combe_count(&switchY, (uint32_t *)m_containsCombeCount->ptr, 128, stream);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_count: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    RGYCudaEvent countEvent;
-    sts = kfmRecordEvent(stream, &countEvent);
-    if (sts != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("KFMのコーム数集計に失敗しました: %s。\n"), get_err_mes(sts));
         return sts;
     }
     auto cleanupContainsCombeReadback = [&]() {
@@ -5399,10 +5381,6 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
     };
     if (containsCombeReadback) {
         containsCombeReadback->count = 0;
-        sts = kfmWaitEvents(stream, { countEvent });
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
         // 読み戻しが未解決のバッファを避け、pinnedメモリの毎フレーム確保も避ける。
         const auto hostIt = std::find_if(m_containsCombeReadbackPool.begin(), m_containsCombeReadbackPool.end(),
             [](const std::shared_ptr<uint32_t>& buf) { return buf.use_count() == 1; });
@@ -5436,24 +5414,6 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         containsCombeReadback->submitted = true;
     }
 
-    auto containsY = getPlane(pContainsCombeFrame, RGY_PLANE_Y);
-    sts = kfmWaitEvents(stream, { countEvent });
-    if (sts != RGY_ERR_NONE) {
-        auto readSts = cleanupContainsCombeReadback();
-        if (readSts != RGY_ERR_NONE) {
-            return readSts;
-        }
-        return sts;
-    }
-    sts = run_kfm_contains_combe_mark(&containsY, (const uint32_t *)m_containsCombeCount->ptr, stream);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_mark: %s.\n"), get_err_mes(sts));
-        auto readSts = cleanupContainsCombeReadback();
-        if (readSts != RGY_ERR_NONE) {
-            return readSts;
-        }
-        return sts;
-    }
     RGYCudaEvent markEvent;
     sts = kfmRecordEvent(stream, &markEvent);
     if (sts != RGY_ERR_NONE) {
