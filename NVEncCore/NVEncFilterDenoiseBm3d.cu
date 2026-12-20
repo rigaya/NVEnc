@@ -129,34 +129,6 @@ __device__ __forceinline__ void bm3dIdct8(float v[8]) {
     v[4] = w[3] - w[4]; v[5] = w[2] - w[5]; v[6] = w[1] - w[6]; v[7] = w[0] - w[7];
 }
 
-__device__ __forceinline__ void bm3dDct2d(float block[8][8]) {
-#pragma unroll
-    for (int j = 0; j < 8; j++) bm3dDct8(block[j]);
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-        float col[8];
-#pragma unroll
-        for (int j = 0; j < 8; j++) col[j] = block[j][i];
-        bm3dDct8(col);
-#pragma unroll
-        for (int j = 0; j < 8; j++) block[j][i] = col[j] * BM3D_DCT_NORM_2D;
-    }
-}
-
-__device__ __forceinline__ void bm3dIdct2d(float block[8][8]) {
-#pragma unroll
-    for (int j = 0; j < 8; j++) bm3dIdct8(block[j]);
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-        float col[8];
-#pragma unroll
-        for (int j = 0; j < 8; j++) col[j] = block[j][i];
-        bm3dIdct8(col);
-#pragma unroll
-        for (int j = 0; j < 8; j++) block[j][i] = col[j] * BM3D_DCT_NORM_2D;
-    }
-}
-
 __device__ __forceinline__ void bm3dHaar8(float x[8], float y[8]) {
     int count = 8;
 #pragma unroll
@@ -186,13 +158,14 @@ __device__ __forceinline__ void bm3dIHaar8(float x[8], float y[8]) {
     }
 }
 
-template<typename Type, bool temporal>
-__global__ void kernelBm3dMatch(const uint8_t *src, int srcPitch,
-    const uint8_t *noisyRing, int noisyRingPitch, int noisyRingSlotStride,
-    int ringCursor, int ringRadius, int ringFilled,
+// 原画と推定画像で探索を共用する。保持数だけを8、16、32に特殊化し、
+// 任意のgroupSizeでも出力先の間隔と採用数は指定値を使う。
+template<typename Type, int capacity>
+__global__ void kernelBm3dMatch(const Type *src, int srcPitch,
+    const Type *ring, int ringPitch, int slotStride, int ringCursor, int ringRadius, int ringFilled,
     int width, int height, int refCountX, int refCountY,
     short *similarCoords, uint8_t *similarFrameIdx, uint8_t *blockCounts,
-    int blockStep, int bmRange, int groupSize, int distThreshold) {
+    int blockStep, int bmRange, int groupSize, float threshold) {
     const int rgx = blockIdx.x * blockDim.x + threadIdx.x;
     const int rgy = blockIdx.y * blockDim.y + threadIdx.y;
     if (rgx >= refCountX || rgy >= refCountY) return;
@@ -203,135 +176,232 @@ __global__ void kernelBm3dMatch(const uint8_t *src, int srcPitch,
 #pragma unroll
     for (int j = 0; j < 8; j++) {
 #pragma unroll
-        for (int i = 0; i < 8; i++) ref[j][i] = bm3dReadPixel<Type>(src, srcPitch, rx + i, ry + j, width, height);
+        for (int i = 0; i < 8; i++) {
+            ref[j][i] = bm3dReadPixel<Type>((const uint8_t *)src, srcPitch, rx + i, ry + j, width, height);
+        }
     }
-    int distances[BM3D_MAX_GROUP_SIZE_BASIC];
-    short positionsX[BM3D_MAX_GROUP_SIZE_BASIC];
-    short positionsY[BM3D_MAX_GROUP_SIZE_BASIC];
-    uint8_t positionsF[BM3D_MAX_GROUP_SIZE_BASIC];
+    float distances[capacity];
+    unsigned positions[capacity];
 #pragma unroll
-    for (int n = 0; n < BM3D_MAX_GROUP_SIZE_BASIC; n++) {
-        distances[n] = INT_MAX; positionsX[n] = 0; positionsY[n] = 0; positionsF[n] = 0;
+    for (int i = 0; i < capacity; i++) {
+        distances[i] = 1e30f;
+        positions[i] = 0;
     }
     int count = 0;
-    const int groupCap = min(groupSize, BM3D_MAX_GROUP_SIZE_BASIC);
-    const int temporalCount = temporal ? ringFilled : 0;
-    for (int back = 0; back <= temporalCount; back++) {
-        const int slot = (back > 0) ? (ringCursor + ringRadius - back) % ringRadius : 0;
-        const uint8_t *frameSrc = (back > 0) ? noisyRing + (size_t)slot * noisyRingSlotStride : src;
-        const int framePitch = (back > 0) ? noisyRingPitch : srcPitch;
+    const int first = -bmRange - (sizeof(Type) == 1 ? ((rx - bmRange) & 3) : 0);
+    for (int back = 0; back <= ringFilled; back++) {
+        const int slot = back ? (ringCursor + ringRadius - back) % ringRadius : 0;
+        const uint8_t *frame = back ? (const uint8_t *)ring + (size_t)slot * slotStride : (const uint8_t *)src;
+        const int pitch = back ? ringPitch : srcPitch;
         for (int wy = -bmRange; wy <= bmRange; wy++) {
-            for (int wx = -bmRange; wx <= bmRange; wx++) {
-                int distance = 0;
+            for (int wx = first; wx <= bmRange; wx += 4) {
+                // 隣接4候補で11画素を共有する。12bitでも閾値以下の整数SSDはfloatで正確に表現できる。
+                const int x = rx + wx;
+                float dist[4] = {};
 #pragma unroll
                 for (int j = 0; j < 8; j++) {
+                    const Type *row = (const Type *)(frame + (size_t)max(0, min(ry + wy + j, height - 1)) * pitch);
+                    float pixels[11];
+                    if (sizeof(Type) == 1 && (pitch & 3) == 0 && x >= 0 && x + 11 < width) {
+                        const unsigned *p = (const unsigned *)(row + x);
+#pragma unroll
+                        for (int i = 0; i < 11; i++) pixels[i] = (float)((p[i / 4] >> (8 * (i % 4))) & 255);
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < 11; i++) pixels[i] = (float)row[max(0, min(x + i, width - 1))];
+                    }
 #pragma unroll
                     for (int i = 0; i < 8; i++) {
-                        const float diff = ref[j][i] - bm3dReadPixel<Type>(frameSrc, framePitch, rx + wx + i, ry + wy + j, width, height);
-                        distance += (int)(diff * diff);
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            const float diff = ref[j][i] - pixels[i + c];
+                            dist[c] += diff * diff;
+                        }
                     }
                 }
-                if (distance > distThreshold) continue;
-                for (int n = 0; n < groupCap; n++) {
-                    if (distance < distances[n]) {
-                        for (int k = groupCap - 1; k > n; k--) {
-                            distances[k] = distances[k - 1]; positionsX[k] = positionsX[k - 1];
-                            positionsY[k] = positionsY[k - 1]; positionsF[k] = positionsF[k - 1];
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    const float d = dist[c];
+                    if (wx + c < -bmRange || wx + c > bmRange || d > threshold || d >= distances[capacity - 1]) continue;
+                    // 座標差は±32、履歴は最大4。同距離では探索順を保つ。
+                    const unsigned pos = (back << 14) | ((wy + 32) << 7) | (wx + c + 32);
+#pragma unroll
+                    for (int i = capacity - 1; i > 0; i--) {
+                        if (d < distances[i]) {
+                            const bool shift = d < distances[i - 1];
+                            distances[i] = shift ? distances[i - 1] : d;
+                            positions[i] = shift ? positions[i - 1] : pos;
                         }
-                        distances[n] = distance; positionsX[n] = (short)wx; positionsY[n] = (short)wy; positionsF[n] = (uint8_t)back;
-                        if (count < groupCap) count++;
-                        break;
                     }
+                    if (d < distances[0]) {
+                        distances[0] = d;
+                        positions[0] = pos;
+                    }
+                    count = min(count + 1, groupSize);
                 }
             }
         }
     }
     blockCounts[refId] = (uint8_t)count;
-    const int base = refId * groupCap * 2;
-    for (int n = 0; n < count; n++) {
-        similarCoords[base + n * 2] = positionsX[n];
-        similarCoords[base + n * 2 + 1] = positionsY[n];
-        if (temporal) similarFrameIdx[refId * groupCap + n] = positionsF[n];
+#pragma unroll
+    for (int i = 0; i < capacity; i++) {
+        if (i < count) {
+            const unsigned pos = positions[i];
+            const int idx = refId * groupSize + i;
+            similarCoords[2 * idx] = (short)((int)(pos & 127) - 32);
+            similarCoords[2 * idx + 1] = (short)((int)((pos >> 7) & 127) - 32);
+            if (similarFrameIdx) similarFrameIdx[idx] = (uint8_t)((pos >> 14) & 7);
+        }
     }
 }
 
-template<typename Type, bool temporal>
-__global__ void kernelBm3dBasic(const uint8_t *src, int srcPitch,
+// 1参照点を8×8スレッドで処理する。行、列、ブロック方向で
+// 読み出す場合も、共有メモリの同一バンクにアクセスが集中しない配置。
+__device__ __forceinline__ int bm3dTileIndex(int n, int y, int x) {
+    return n * 64 + (y ^ n) * 8 + (x ^ n);
+}
+
+// 行を変換して列に持ち替える。逆変換でも元の行→列の順を保つ。
+__device__ __forceinline__ void bm3dTransformTile(float *tile, float v[8], int n, int line, bool inverse) {
+    if (inverse) bm3dIdct8(v);
+    else bm3dDct8(v);
+#pragma unroll
+    for (int i = 0; i < 8; i++) tile[bm3dTileIndex(n, line, i)] = v[i];
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; i++) v[i] = tile[bm3dTileIndex(n, i, line)];
+    if (inverse) bm3dIdct8(v);
+    else bm3dDct8(v);
+#pragma unroll
+    for (int i = 0; i < 8; i++) v[i] *= BM3D_DCT_NORM_2D;
+    if (!inverse) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) tile[bm3dTileIndex(n, i, line)] = v[i];
+        __syncthreads();
+    }
+}
+
+// BasicとWienerの変換と散布を共用する。共有メモリは8枚単位で確保する。
+template<typename Type, bool temporal, bool wiener>
+__global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
     const uint8_t *noisyRing, int noisyRingPitch, int noisyRingSlotStride,
-    int ringCursor, int ringRadius,
-    int width, int height, int refCountX, int refCountY,
+    const float *basic, int basicPitch,
+    const float *basicRing, int basicRingPitch, int basicRingSlotStride,
+    int ringCursor, int ringRadius, int width, int height,
     const short *similarCoords, const uint8_t *similarFrameIdx, const uint8_t *blockCounts,
     float *accumulator, int accPitch, float *weightMap, int weightPitch,
-    int blockStep, int groupSize, float sigmaScaled, float tau) {
-    const int rgx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int rgy = blockIdx.y * blockDim.y + threadIdx.y;
-    if (rgx >= refCountX || rgy >= refCountY) return;
-    const int rx = rgx * blockStep;
-    const int ry = rgy * blockStep;
-    const int refId = rgy * refCountX + rgx;
-    const int groupCap = min(groupSize, BM3D_MAX_GROUP_SIZE_BASIC);
-    const int blockCount = (int)blockCounts[refId];
-    if (blockCount == 0) return;
-    float stack[BM3D_MAX_GROUP_SIZE_BASIC][8][8];
-    const int base = refId * groupCap * 2;
-    for (int n = 0; n < blockCount; n++) {
-        const int sx = (int)similarCoords[base + n * 2];
-        const int sy = (int)similarCoords[base + n * 2 + 1];
-        const int back = temporal ? (int)similarFrameIdx[refId * groupCap + n] : 0;
-        const int slot = (back > 0) ? (ringCursor + ringRadius - back) % ringRadius : 0;
-        const uint8_t *frameSrc = (back > 0) ? noisyRing + (size_t)slot * noisyRingSlotStride : src;
-        const int framePitch = (back > 0) ? noisyRingPitch : srcPitch;
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-#pragma unroll
-            for (int i = 0; i < 8; i++) stack[n][j][i] = bm3dReadPixel<Type>(frameSrc, framePitch, rx + sx + i, ry + sy + j, width, height);
-        }
-        bm3dDct2d(stack[n]);
-    }
-    int retained = 0;
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-            int left = blockCount;
-            int slabIndex = 0;
-            while (left > 0) {
-                float slab[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-                float transformed[8];
-                const int take = min(left, 8);
-                for (int n = 0; n < take; n++) slab[n] = stack[slabIndex * 8 + n][j][i];
-                bm3dHaar8(slab, transformed);
-#pragma unroll
-                for (int n = 0; n < 8; n++) {
-                    if (fabsf(transformed[n]) <= tau) transformed[n] = 0.0f; else retained++;
+    int blockStep, int groupSize, float sigmaScaled) {
+    extern __shared__ float stack[];
+    __shared__ float weights[64];
+    __shared__ float estimate[wiener ? 512 : 1];
+
+    const int rx = blockIdx.x * blockStep;
+    const int ry = blockIdx.y * blockStep;
+    const int refId = blockIdx.y * gridDim.x + blockIdx.x;
+    const int count = blockCounts[refId];
+    if (count == 0) return;
+    const int base = refId * groupSize;
+    const int line = threadIdx.x;
+    const int n = threadIdx.y;
+    const float sigmaSq = sigmaScaled * sigmaScaled;
+    float sum = 0.0f;
+
+    // Haarは8枚単位。最後の組の不足分はゼロで埋め、全員が同期に参加する。
+    for (int offset = 0; offset < count; offset += 8) {
+        float *tile = stack + offset * 64;
+        float noise[8] = { 0 };
+        float clean[8] = { 0 };
+        if (offset + n < count) {
+            const int idx = base + offset + n;
+            const int x = rx + similarCoords[2 * idx];
+            const int y = ry + similarCoords[2 * idx + 1] + line;
+            const uint8_t *input = src;
+            const float *guide = basic;
+            int pitch = srcPitch, guidePitch = basicPitch;
+            const int back = temporal ? similarFrameIdx[idx] : 0;
+            if (back > 0) {
+                const int slot = (ringCursor + ringRadius - back) % ringRadius;
+                input = noisyRing + (size_t)slot * noisyRingSlotStride;
+                pitch = noisyRingPitch;
+                if (wiener) {
+                    guide = (const float *)((const uint8_t *)basicRing + (size_t)slot * basicRingSlotStride);
+                    guidePitch = basicRingPitch;
                 }
-                bm3dIHaar8(transformed, slab);
-                for (int n = 0; n < take; n++) stack[slabIndex * 8 + n][j][i] = slab[n];
-                slabIndex++;
-                left -= 8;
             }
-        }
-    }
-    const float groupWeight = (retained >= 1) ? 1.0f / (sigmaScaled * sigmaScaled * (float)retained) : 1.0f;
-    for (int n = 0; n < blockCount; n++) {
-        bm3dIdct2d(stack[n]);
-        if (temporal && similarFrameIdx[refId * groupCap + n] != 0) continue;
-        const int sx = (int)similarCoords[base + n * 2];
-        const int sy = (int)similarCoords[base + n * 2 + 1];
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            const int py = ry + sy + j;
-            if (py < 0 || py >= height) continue;
-            float *accRow = (float *)((uint8_t *)accumulator + (size_t)py * accPitch);
-            float *weightRow = (float *)((uint8_t *)weightMap + (size_t)py * weightPitch);
 #pragma unroll
             for (int i = 0; i < 8; i++) {
-                const int px = rx + sx + i;
-                if (px < 0 || px >= width) continue;
-                const float pixelWeight = groupWeight * c_bm3dKaiser[j * 8 + i];
-                atomicAdd(&accRow[px], stack[n][j][i] * pixelWeight);
-                atomicAdd(&weightRow[px], pixelWeight);
+                noise[i] = bm3dReadPixel<Type>(input, pitch, x + i, y, width, height);
+                if (wiener) clean[i] = bm3dReadPixelF32(guide, guidePitch, x + i, y, width, height);
             }
+        }
+        bm3dTransformTile(tile, noise, n, line, false);
+        if (wiener) bm3dTransformTile(estimate, clean, n, line, false);
+
+        // 各スレッドが同一周波数の係数を8枚分受け持つ。
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            noise[i] = tile[bm3dTileIndex(i, n, line)];
+            if (wiener) clean[i] = estimate[bm3dTileIndex(i, n, line)];
+        }
+        float coeff[8], guideCoeff[8];
+        bm3dHaar8(noise, coeff);
+        if (wiener) bm3dHaar8(clean, guideCoeff);
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            if (wiener) {
+                const float b2 = guideCoeff[i] * guideCoeff[i];
+                const float w = b2 / (b2 + sigmaSq);
+                sum += w * w;
+                coeff[i] *= w;
+            } else if (fabsf(coeff[i]) <= 2.7f * sigmaScaled) {
+                coeff[i] = 0.0f;
+            } else {
+                sum += 1.0f;
+            }
+        }
+        bm3dIHaar8(coeff, noise);
+#pragma unroll
+        for (int i = 0; i < 8; i++) tile[bm3dTileIndex(i, n, line)] = noise[i];
+        // 次の組でestimateを再利用する前に全員の読み出しを終える。
+        if (wiener) __syncthreads();
+    }
+
+    // 重みは8枚ごとに分けず、全ブロックの係数から算出する。
+    weights[n * 8 + line] = sum;
+    __syncthreads();
+    if (n == 0) {
+#pragma unroll
+        for (int i = 1; i < 8; i++) sum += weights[i * 8 + line];
+        weights[line] = sum;
+    }
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) total += weights[i];
+    const float wx = (total > 1e-12f) ? 1.0f / (sigmaSq * total) : 1.0f;
+
+    for (int offset = 0; offset < count; offset += 8) {
+        float *tile = stack + offset * 64;
+        float v[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++) v[i] = tile[bm3dTileIndex(n, line, i)];
+        bm3dTransformTile(tile, v, n, line, true);
+        if (offset + n >= count) continue;
+        const int idx = base + offset + n;
+        if (temporal && similarFrameIdx[idx] != 0) continue;
+        const int x = rx + similarCoords[2 * idx] + line;
+        const int y = ry + similarCoords[2 * idx + 1];
+        if (x < 0 || x >= width) continue;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int py = y + i;
+            if (py < 0 || py >= height) continue;
+            float *accRow = (float *)((uint8_t *)accumulator + (size_t)py * accPitch);
+            float *wmapRow = (float *)((uint8_t *)weightMap + (size_t)py * weightPitch);
+            const float pixW = wx * c_bm3dKaiser[i * 8 + line];
+            atomicAdd(&accRow[x], v[i] * pixW);
+            atomicAdd(&wmapRow[x], pixW);
         }
     }
 }
@@ -347,180 +417,6 @@ __global__ void kernelBm3dNormalizeF32(float *dst, int dstPitch, const uint8_t *
     float *dstRow = (float *)((uint8_t *)dst + (size_t)y * dstPitch);
     const float weight = weightRow[x];
     dstRow[x] = (weight <= 0.0f) ? (float)((const Type *)(src + (size_t)y * srcPitch))[x] : accRow[x] / weight;
-}
-
-template<bool temporal>
-__global__ void kernelBm3dMatchBasic(const float *basic, int basicPitch,
-    const float *basicRing, int basicRingPitch, int basicRingSlotStride,
-    int ringCursor, int ringRadius, int ringFilled,
-    int width, int height, int refCountX, int refCountY,
-    short *similarCoords, uint8_t *similarFrameIdx, uint8_t *blockCounts,
-    int blockStep, int bmRange, int groupSize, float distThreshold) {
-    const int rgx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int rgy = blockIdx.y * blockDim.y + threadIdx.y;
-    if (rgx >= refCountX || rgy >= refCountY) return;
-    const int rx = rgx * blockStep;
-    const int ry = rgy * blockStep;
-    const int refId = rgy * refCountX + rgx;
-    float ref[8][8];
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-#pragma unroll
-        for (int i = 0; i < 8; i++) ref[j][i] = bm3dReadPixelF32(basic, basicPitch, rx + i, ry + j, width, height);
-    }
-    float distances[BM3D_MAX_GROUP_SIZE_WIENER];
-    short positionsX[BM3D_MAX_GROUP_SIZE_WIENER];
-    short positionsY[BM3D_MAX_GROUP_SIZE_WIENER];
-    uint8_t positionsF[BM3D_MAX_GROUP_SIZE_WIENER];
-#pragma unroll
-    for (int n = 0; n < BM3D_MAX_GROUP_SIZE_WIENER; n++) {
-        distances[n] = 1.0e30f; positionsX[n] = 0; positionsY[n] = 0; positionsF[n] = 0;
-    }
-    int count = 0;
-    const int groupCap = min(groupSize, BM3D_MAX_GROUP_SIZE_WIENER);
-    const int temporalCount = temporal ? ringFilled : 0;
-    for (int back = 0; back <= temporalCount; back++) {
-        const int slot = (back > 0) ? (ringCursor + ringRadius - back) % ringRadius : 0;
-        const float *frameSrc = (back > 0)
-            ? (const float *)((const uint8_t *)basicRing + (size_t)slot * basicRingSlotStride)
-            : basic;
-        const int framePitch = (back > 0) ? basicRingPitch : basicPitch;
-        for (int wy = -bmRange; wy <= bmRange; wy++) {
-            for (int wx = -bmRange; wx <= bmRange; wx++) {
-                float distance = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 8; j++) {
-#pragma unroll
-                    for (int i = 0; i < 8; i++) {
-                        const float diff = ref[j][i] - bm3dReadPixelF32(frameSrc, framePitch, rx + wx + i, ry + wy + j, width, height);
-                        distance += diff * diff;
-                    }
-                }
-                if (distance > distThreshold) continue;
-                for (int n = 0; n < groupCap; n++) {
-                    if (distance < distances[n]) {
-                        for (int k = groupCap - 1; k > n; k--) {
-                            distances[k] = distances[k - 1]; positionsX[k] = positionsX[k - 1];
-                            positionsY[k] = positionsY[k - 1]; positionsF[k] = positionsF[k - 1];
-                        }
-                        distances[n] = distance; positionsX[n] = (short)wx; positionsY[n] = (short)wy; positionsF[n] = (uint8_t)back;
-                        if (count < groupCap) count++;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    blockCounts[refId] = (uint8_t)count;
-    const int base = refId * groupCap * 2;
-    for (int n = 0; n < count; n++) {
-        similarCoords[base + n * 2] = positionsX[n];
-        similarCoords[base + n * 2 + 1] = positionsY[n];
-        if (temporal) similarFrameIdx[refId * groupCap + n] = positionsF[n];
-    }
-}
-
-template<typename Type, bool temporal>
-__global__ void kernelBm3dWiener(const uint8_t *src, int srcPitch,
-    const uint8_t *noisyRing, int noisyRingPitch, int noisyRingSlotStride,
-    const float *basic, int basicPitch,
-    const float *basicRing, int basicRingPitch, int basicRingSlotStride,
-    int ringCursor, int ringRadius,
-    int width, int height, int refCountX, int refCountY,
-    const short *similarCoords, const uint8_t *similarFrameIdx, const uint8_t *blockCounts,
-    float *accumulator, int accPitch, float *weightMap, int weightPitch,
-    int blockStep, int groupSize, float sigmaScaled) {
-    const int rgx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int rgy = blockIdx.y * blockDim.y + threadIdx.y;
-    if (rgx >= refCountX || rgy >= refCountY) return;
-    const int rx = rgx * blockStep;
-    const int ry = rgy * blockStep;
-    const int refId = rgy * refCountX + rgx;
-    const int groupCap = min(groupSize, BM3D_MAX_GROUP_SIZE_WIENER);
-    const int blockCount = (int)blockCounts[refId];
-    if (blockCount == 0) return;
-    float noiseStack[BM3D_MAX_GROUP_SIZE_WIENER][8][8];
-    float basicStack[BM3D_MAX_GROUP_SIZE_WIENER][8][8];
-    const int base = refId * groupCap * 2;
-    for (int n = 0; n < blockCount; n++) {
-        const int sx = (int)similarCoords[base + n * 2];
-        const int sy = (int)similarCoords[base + n * 2 + 1];
-        const int back = temporal ? (int)similarFrameIdx[refId * groupCap + n] : 0;
-        const int slot = (back > 0) ? (ringCursor + ringRadius - back) % ringRadius : 0;
-        const uint8_t *noiseSrc = (back > 0) ? noisyRing + (size_t)slot * noisyRingSlotStride : src;
-        const int noisePitch = (back > 0) ? noisyRingPitch : srcPitch;
-        const float *basicSrc = (back > 0)
-            ? (const float *)((const uint8_t *)basicRing + (size_t)slot * basicRingSlotStride)
-            : basic;
-        const int basicSrcPitch = (back > 0) ? basicRingPitch : basicPitch;
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-#pragma unroll
-            for (int i = 0; i < 8; i++) {
-                noiseStack[n][j][i] = bm3dReadPixel<Type>(noiseSrc, noisePitch, rx + sx + i, ry + sy + j, width, height);
-                basicStack[n][j][i] = bm3dReadPixelF32(basicSrc, basicSrcPitch, rx + sx + i, ry + sy + j, width, height);
-            }
-        }
-        bm3dDct2d(noiseStack[n]);
-        bm3dDct2d(basicStack[n]);
-    }
-    const float sigmaSq = sigmaScaled * sigmaScaled;
-    float sumSqrWeights = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-            int left = blockCount;
-            int slabIndex = 0;
-            while (left > 0) {
-                float noiseSlab[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-                float basicSlab[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-                float transformedNoise[8], transformedBasic[8];
-                const int take = min(left, 8);
-                for (int n = 0; n < take; n++) {
-                    noiseSlab[n] = noiseStack[slabIndex * 8 + n][j][i];
-                    basicSlab[n] = basicStack[slabIndex * 8 + n][j][i];
-                }
-                bm3dHaar8(noiseSlab, transformedNoise);
-                bm3dHaar8(basicSlab, transformedBasic);
-                float filtered[8];
-#pragma unroll
-                for (int n = 0; n < 8; n++) {
-                    const float basicSq = transformedBasic[n] * transformedBasic[n];
-                    const float weight = basicSq / (basicSq + sigmaSq);
-                    sumSqrWeights += weight * weight;
-                    filtered[n] = weight * transformedNoise[n];
-                }
-                float output[8];
-                bm3dIHaar8(filtered, output);
-                for (int n = 0; n < take; n++) noiseStack[slabIndex * 8 + n][j][i] = output[n];
-                slabIndex++;
-                left -= 8;
-            }
-        }
-    }
-    const float groupWeight = (sumSqrWeights > 1.0e-12f) ? 1.0f / (sigmaSq * sumSqrWeights) : 1.0f;
-    for (int n = 0; n < blockCount; n++) {
-        bm3dIdct2d(noiseStack[n]);
-        if (temporal && similarFrameIdx[refId * groupCap + n] != 0) continue;
-        const int sx = (int)similarCoords[base + n * 2];
-        const int sy = (int)similarCoords[base + n * 2 + 1];
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            const int py = ry + sy + j;
-            if (py < 0 || py >= height) continue;
-            float *accRow = (float *)((uint8_t *)accumulator + (size_t)py * accPitch);
-            float *weightRow = (float *)((uint8_t *)weightMap + (size_t)py * weightPitch);
-#pragma unroll
-            for (int i = 0; i < 8; i++) {
-                const int px = rx + sx + i;
-                if (px < 0 || px >= width) continue;
-                const float pixelWeight = groupWeight * c_bm3dKaiser[j * 8 + i];
-                atomicAdd(&accRow[px], noiseStack[n][j][i] * pixelWeight);
-                atomicAdd(&weightRow[px], pixelWeight);
-            }
-        }
-    }
 }
 
 template<typename Type>
@@ -557,6 +453,9 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
     const int basicSlotStride = basicRingPitch * height;
     const dim3 blockRef(8, 8);
     const dim3 gridRef(divCeil(refCountX, (int)blockRef.x), divCeil(refCountY, (int)blockRef.y));
+    const dim3 gridFilter(refCountX, refCountY);
+    const int basicSize = min(groupSize, BM3D_MAX_GROUP_SIZE_BASIC);
+    const auto stackBytes = [](int count) { return (size_t)divCeil(count, 8) * 8 * 64 * sizeof(float); };
     const dim3 blockPixel(32, 8);
     const dim3 gridPixel(divCeil(width, (int)blockPixel.x), divCeil(height, (int)blockPixel.y));
     const size_t floatBytes = (size_t)accPitch * height;
@@ -564,16 +463,19 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
     if (cudaerr != cudaSuccess) return err_to_rgy(cudaerr);
     cudaerr = cudaMemsetAsync(weightMap, 0, (size_t)weightPitch * height, stream);
     if (cudaerr != cudaSuccess) return err_to_rgy(cudaerr);
-    kernelBm3dMatch<Type, temporal><<<gridRef, blockRef, 0, stream>>>(
-        input->ptr[0], input->pitch[0], noisyRing, noisyRingPitch, noisySlotStride,
-        ringCursor, ringRadius, ringFilled, width, height, refCountX, refCountY,
-        similarCoords, similarFrameIdx, blockCounts, blockStep, bmRange, min(groupSize, BM3D_MAX_GROUP_SIZE_BASIC), distThreshold);
+    const auto match = [&](auto kernel, auto src, int pitch, auto ring, int ringPitch, int stride, int count, float threshold) {
+        kernel<<<gridRef, blockRef, 0, stream>>>(src, pitch, ring, ringPitch, stride,
+            ringCursor, ringRadius, ringFilled, width, height, refCountX, refCountY,
+            similarCoords, similarFrameIdx, blockCounts, blockStep, bmRange, count, threshold);
+    };
+    match(basicSize <= 8 ? kernelBm3dMatch<Type, 8> : kernelBm3dMatch<Type, 16>,
+        (const Type *)input->ptr[0], input->pitch[0], (const Type *)noisyRing, noisyRingPitch, noisySlotStride, basicSize, (float)distThreshold);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
-    kernelBm3dBasic<Type, temporal><<<gridRef, blockRef, 0, stream>>>(
+    kernelBm3dFilter<Type, temporal, false><<<gridFilter, blockRef, stackBytes(basicSize), stream>>>(
         input->ptr[0], input->pitch[0], noisyRing, noisyRingPitch, noisySlotStride,
-        ringCursor, ringRadius, width, height, refCountX, refCountY,
+        nullptr, 0, nullptr, 0, 0, ringCursor, ringRadius, width, height,
         similarCoords, similarFrameIdx, blockCounts, accumulator, accPitch, weightMap, weightPitch,
-        blockStep, min(groupSize, BM3D_MAX_GROUP_SIZE_BASIC), sigmaScaled, 2.7f * sigmaScaled);
+        blockStep, basicSize, sigmaScaled);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
     kernelBm3dNormalizeF32<Type><<<gridPixel, blockPixel, 0, stream>>>(
         basic, basicPitch, input->ptr[0], input->pitch[0], width, height,
@@ -581,16 +483,13 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
     if ((cudaerr = cudaMemsetAsync(accumulator, 0, floatBytes, stream)) != cudaSuccess) return err_to_rgy(cudaerr);
     if ((cudaerr = cudaMemsetAsync(weightMap, 0, (size_t)weightPitch * height, stream)) != cudaSuccess) return err_to_rgy(cudaerr);
-    kernelBm3dMatchBasic<temporal><<<gridRef, blockRef, 0, stream>>>(
-        basic, basicPitch, basicRing, basicRingPitch, basicSlotStride,
-        ringCursor, ringRadius, ringFilled, width, height, refCountX, refCountY,
-        similarCoords, similarFrameIdx, blockCounts, blockStep, bmRange, groupSize,
-        (float)distThreshold / 6.25f);
+    match(groupSize <= 8 ? kernelBm3dMatch<float, 8> : groupSize <= 16 ? kernelBm3dMatch<float, 16> : kernelBm3dMatch<float, 32>,
+        basic, basicPitch, basicRing, basicRingPitch, basicSlotStride, groupSize, (float)distThreshold / 6.25f);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
-    kernelBm3dWiener<Type, temporal><<<gridRef, blockRef, 0, stream>>>(
+    kernelBm3dFilter<Type, temporal, true><<<gridFilter, blockRef, stackBytes(groupSize), stream>>>(
         input->ptr[0], input->pitch[0], noisyRing, noisyRingPitch, noisySlotStride,
         basic, basicPitch, basicRing, basicRingPitch, basicSlotStride,
-        ringCursor, ringRadius, width, height, refCountX, refCountY,
+        ringCursor, ringRadius, width, height,
         similarCoords, similarFrameIdx, blockCounts, accumulator, accPitch, weightMap, weightPitch,
         blockStep, groupSize, sigmaScaled);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
