@@ -1149,6 +1149,52 @@ __global__ void kernel_rtgmc_retouch_limit(
     rtgmc_retouch_write_pix<Type>(dst, ix, iy, dstPitch, rtgmc_retouch_round_clamp(value, maxVal), maxVal);
 }
 
+// 32画素ブロック・半分重複・整数画素探索では、16x16画素で参照する最大4ブロックが共通になる。
+__device__ __forceinline__ int2 rtgmcRetouchCompensate16(const RGYDegrainCompensateInlineParams &p, int x, int y) {
+    __shared__ int3 motion[2][4];
+    const int bx = min((int)blockIdx.x, p.blocksX - 1);
+    const int by = min((int)blockIdx.y, p.blocksY - 1);
+    const bool prevX = bx > 0 && bx == blockIdx.x;
+    const bool prevY = by > 0 && by == blockIdx.y;
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    if (ty == 0 && tx < 8) {
+        const int dir = tx / 4, k = tx % 4;
+        const int ref = dir ? p.refDirForw : p.refDirBack;
+        // 重複しない端では主ブロックを複製し、重みを0にする。
+        const int block = (by - (prevY && (k & 2))) * p.blocksX + bx - (prevX && (k & 1));
+        const int valid = degrainReferenceIsValid(p.mv, p.sad, block, ref, p.thsad,
+            degrainRefDirectionDisabled(p.disableMask, ref), p.refs);
+        const auto mv = p.mv[degrainRefIndex(block, ref, p.refs)];
+        motion[dir][k] = valid ? make_int3(mv.dx, mv.dy, 1) : make_int3(0, 0, 0);
+    }
+    __syncthreads();
+    const int fallback = degrainPixelLoad<uint8_t>(p.cur, p.cur_pitch, p.width, p.height, x, y);
+    if (!degrainIsCoveredPixel(x, y, p.coveredWidth, p.coveredHeight)) return make_int2(fallback, fallback);
+    const float wx = prevX ? p.windowRamp[tx] : 0.0f;
+    const float wy = prevY ? p.windowRamp[16 + ty] : 0.0f;
+    const auto compensate = [&](int dir, const uint8_t *ref) {
+        const auto first = motion[dir][0];
+        const auto sample = [&](int3 m) {
+            return m.z ? degrainPixelLoadMirror<uint8_t>(ref, p.cur_pitch, p.width, p.height, x + m.x, y + m.y) : fallback;
+        };
+        bool same = true;
+        #pragma unroll
+        for (int k = 1; k < 4; k++) {
+            const auto m = motion[dir][k];
+            same &= first.x == m.x && first.y == m.y && first.z == m.z;
+        }
+        if (same) return sample(first);
+        float sum = 0.0f, weights = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const float weight = ((k & 1) ? wx : 1.0f - wx) * ((k & 2) ? wy : 1.0f - wy);
+            degrainAccumulateWeightedSampleFp32(&sum, &weights, sample(motion[dir][k]), weight);
+        }
+        return degrainFinalizeWeightedSampleFp32(sum, weights, fallback);
+    };
+    return make_int2(compensate(0, p.refBack), compensate(1, p.refForw));
+}
+
 template<typename Type>
 __global__ void kernel_rtgmc_retouch_limit_inline_comp(
     uint8_t *__restrict__ dst, const int dstPitch,
@@ -1161,6 +1207,18 @@ __global__ void kernel_rtgmc_retouch_limit_inline_comp(
 ) {
     const int ix = blockIdx.x * blockDim.x + threadIdx.x;
     const int iy = blockIdx.y * blockDim.y + threadIdx.y;
+    if constexpr (sizeof(Type) == 1) {
+        if (blockDim.x == 16) {
+            // 共有メモリへの書き込みがあるので、端の画素も同期に参加する。
+            const auto motion = rtgmcRetouchCompensate16(compParams, ix, iy);
+            if (ix >= width || iy >= height) return;
+            const int center = ref[iy * refPitch + ix];
+            const int lo = min(center, min(motion.x, motion.y)) - sovs;
+            const int hi = max(center, max(motion.x, motion.y)) + sovs;
+            dst[iy * dstPitch + ix] = (uint8_t)clamp((int)src[iy * srcPitch + ix], max(0, lo), min(maxVal, hi));
+            return;
+        }
+    }
     if (ix >= width || iy >= height) return;
 
     const float value = (float)rtgmc_retouch_read_pix<Type>(src, ix, iy, srcPitch, width, height);
@@ -2088,9 +2146,11 @@ RGY_ERR NVEncFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const 
         const auto dstPlane = getPlane(dstFrame, (RGY_PLANE)iplane);
         const auto srcPlane = getPlane(srcFrame, (RGY_PLANE)iplane);
         const auto refPlane = getPlane(refLimitFrame, (RGY_PLANE)iplane);
-        const dim3 blockSize(RTGMC_RETOUCH_BLOCK_X, RTGMC_RETOUCH_BLOCK_Y);
-        const dim3 gridSize(divCeil(dstPlane.width, blockSize.x), divCeil(dstPlane.height, blockSize.y));
         const auto &compParams = m_temporalLimitFrames.inlineCompParams[iplane];
+        const bool tile16 = bitdepth == 8 && compParams.pel == 1 && compParams.blockSize == 32
+            && compParams.step == 16 && compParams.overlap == 16 && compParams.planeScaleX == 1 && compParams.planeScaleY == 1;
+        const dim3 blockSize = tile16 ? dim3(16, 16) : dim3(RTGMC_RETOUCH_BLOCK_X, RTGMC_RETOUCH_BLOCK_Y);
+        const dim3 gridSize(divCeil(dstPlane.width, blockSize.x), divCeil(dstPlane.height, blockSize.y));
         LAUNCH_RETOUCH_TYPED(kernel_rtgmc_retouch_limit_inline_comp, gridSize, blockSize,
             (uint8_t *)dstPlane.ptr[0], dstPlane.pitch[0],
             (const uint8_t *)srcPlane.ptr[0], srcPlane.pitch[0],
