@@ -39,13 +39,20 @@ static const int RTGMC_BOB_BLOCK_X = 32;
 static const int RTGMC_BOB_BLOCK_Y = 8;
 
 template<typename Type>
-__device__ int readPix(
-    const uint8_t *__restrict__ plane, int x, int y,
-    const int pitch, const int width, const int height
-) {
-    x = clamp(x, 0, width  - 1);
-    y = clamp(y, 0, height - 1);
-    return (int)(*(const Type *)(plane + y * pitch + x * sizeof(Type)));
+struct alignas(4 * sizeof(Type)) BobPixels {
+    Type v[4];
+};
+
+template<typename Type>
+__device__ BobPixels<Type> bobRead4(const uint8_t *src, int x, int y, int pitch, int width, int height) {
+    const auto row = (const Type *)(src + clamp(y, 0, height - 1) * pitch);
+    if (x + 3 < width && ((uintptr_t)row % alignof(BobPixels<Type>)) == 0) {
+        return ((const BobPixels<Type> *)row)[x / 4];
+    }
+    BobPixels<Type> pixels;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) pixels.v[i] = row[min(x + i, width - 1)];
+    return pixels;
 }
 
 // Mitchell & Netravali, "Reconstruction Filters in Computer Graphics", SIGGRAPH 1988.
@@ -66,10 +73,10 @@ __device__ float mitchell_netravali_weight(const float x, const float b, const f
 }
 
 template<typename Type>
-__device__ int bobInterpolate(
+__device__ BobPixels<Type> bobInterpolate(
     const uint8_t *__restrict__ src, const int ix, const int iy,
     const int pitch, const int width, const int height,
-    const int preservedParity, const int phaseQuarter
+    const int preservedParity, const int phaseQuarter, const int maxVal
 ) {
     const int sourceHeight = (height + 1 - preservedParity) >> 1;
     const float cropStart = 0.25f * (float)phaseQuarter;
@@ -84,16 +91,21 @@ __device__ int bobInterpolate(
         firstTapField = 0;
     }
     float weightSum = 0.0f;
-    float interp = 0.0f;
+    float interp[4] = {};
 
     for (int tap = 0; tap < 4; tap++) {
         const int tapField = firstTapField + tap;
         const int tapY = preservedParity + tapField * 2;
         const float tapWeight = mitchell_netravali_weight((float)tapField - fieldPos, 0.0f, 0.5f);
-        interp += (float)readPix<Type>(src, ix, tapY, pitch, width, height) * tapWeight;
+        const auto pixels = bobRead4<Type>(src, ix, tapY, pitch, width, height);
+        #pragma unroll
+        for (int i = 0; i < 4; i++) interp[i] += (float)pixels.v[i] * tapWeight;
         weightSum += tapWeight;
     }
-    return (int)(interp / weightSum + 0.5f);
+    BobPixels<Type> result;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) result.v[i] = (Type)clamp((int)(interp[i] / weightSum + 0.5f), 0, maxVal);
+    return result;
 }
 
 template<typename Type>
@@ -106,17 +118,20 @@ __global__ void kernel_rtgmc_bob(
     const int preservedParity,
     const int phaseQuarter
 ) {
-    const int ix = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ix = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     const int iy = blockIdx.y * blockDim.y + threadIdx.y;
     if (ix >= width || iy >= height) return;
 
-    const int copySource = ((iy & 1) == preservedParity);
-    const int value = copySource
-        ? readPix<Type>(pSrc, ix, iy, srcPitch, width, height)
-        : bobInterpolate<Type>(pSrc, ix, iy, srcPitch, width, height, preservedParity, phaseQuarter);
-
-    Type *dstPix = (Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-    dstPix[0] = (Type)clamp(value, 0, max_val);
+    // 同じ行の4画素で補間係数を共有し、右端の端数だけ個別に書き込む。
+    auto value = ((iy & 1) == preservedParity)
+        ? bobRead4<Type>(pSrc, ix, iy, srcPitch, width, height)
+        : bobInterpolate<Type>(pSrc, ix, iy, srcPitch, width, height, preservedParity, phaseQuarter, max_val);
+    Type *row = (Type *)(pDst + iy * dstPitch);
+    if (ix + 3 < width && ((uintptr_t)row % alignof(BobPixels<Type>)) == 0) {
+        ((BobPixels<Type> *)row)[ix / 4] = value;
+    } else {
+        for (int i = 0; i < 4 && ix + i < width; i++) row[ix + i] = value.v[i];
+    }
 }
 
 tstring NVEncFilterParamRtgmcBob::print() const {
@@ -228,7 +243,7 @@ RGY_ERR NVEncFilterRtgmcBob::processFrame(RGYFrameInfo *pOutputFrame, const RGYF
         const auto srcPlane = getPlane(pInputFrame, (RGY_PLANE)iplane);
 
         const dim3 blockSize(RTGMC_BOB_BLOCK_X, RTGMC_BOB_BLOCK_Y);
-        const dim3 gridSize(divCeil(dstPlane.width, blockSize.x), divCeil(dstPlane.height, blockSize.y));
+        const dim3 gridSize(divCeil(dstPlane.width, blockSize.x * 4), divCeil(dstPlane.height, blockSize.y));
         const int bitDepth = RGY_CSP_BIT_DEPTH[pOutputFrame->csp];
         if (bitDepth <= 8) {
             kernel_rtgmc_bob<uint8_t><<<gridSize, blockSize, 0, stream>>>(
