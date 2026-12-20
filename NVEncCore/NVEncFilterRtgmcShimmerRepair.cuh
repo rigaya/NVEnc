@@ -648,10 +648,7 @@ __global__ void kernel_rtgmc_shimmer_repair_apply_staged(
 #define RTGMC_SHIMMER_REPAIR_TILE_H 16
 // work-groupは64x4。x方向はタイル幅と同じにして、各段のループで除算・剰余を使わないようにする。
 #define RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y 4
-// 中間値は元コミットと同じintで保持し、隣接スレッドが別々の32bit語へ書き込む。
-#define RTGMC_SHIMMER_REPAIR_TILE_STORE int
-// delta: 出力行の上下5行 (envelope 2 + 3x3 1 + 縦window 2)、左右1列
-#define RTGMC_SHIMMER_REPAIR_TILE_DELTA_H (RTGMC_SHIMMER_REPAIR_TILE_H + 10)
+// 最小値と最大値はそれぞれ16bitに収まるので、共有メモリでは1組を32bitで保持する。
 #define RTGMC_SHIMMER_REPAIR_TILE_DELTA_W (RTGMC_SHIMMER_REPAIR_TILE_W + 2)
 // 縦5tap min/max: 出力行の上下3行、左右1列
 #define RTGMC_SHIMMER_REPAIR_TILE_V_H (RTGMC_SHIMMER_REPAIR_TILE_H + 6)
@@ -667,11 +664,8 @@ __global__ void kernel_rtgmc_shimmer_repair_staged_tile(
     const int height,
     const int rangeHalf, const int maxVal
 ) {
-    __shared__ RTGMC_SHIMMER_REPAIR_TILE_STORE delta[RTGMC_SHIMMER_REPAIR_TILE_DELTA_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
-    __shared__ RTGMC_SHIMMER_REPAIR_TILE_STORE verticalPositive[RTGMC_SHIMMER_REPAIR_TILE_V_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
-    __shared__ RTGMC_SHIMMER_REPAIR_TILE_STORE verticalNegative[RTGMC_SHIMMER_REPAIR_TILE_V_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
-    __shared__ RTGMC_SHIMMER_REPAIR_TILE_STORE localPositive[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W];
-    __shared__ RTGMC_SHIMMER_REPAIR_TILE_STORE localNegative[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W];
+    __shared__ uint32_t vertical[RTGMC_SHIMMER_REPAIR_TILE_V_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
+    __shared__ uint32_t local[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W];
 
     const int lx = threadIdx.x;
     const int ly = threadIdx.y;
@@ -680,62 +674,51 @@ __global__ void kernel_rtgmc_shimmer_repair_staged_tile(
     const uint8_t *input = (const uint8_t *)pInput;
     const uint8_t *reference = (const uint8_t *)pReference;
 
-    // delta: logical座標 (x0-1+ix, y0-5+iy)。座標のclampはrtgmc_read_pix内で行う (3段版と同じ)。
-    for (int iy = ly; iy < RTGMC_SHIMMER_REPAIR_TILE_DELTA_H; iy += RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y) {
-        for (int ix = lx; ix < RTGMC_SHIMMER_REPAIR_TILE_DELTA_W; ix += RTGMC_SHIMMER_REPAIR_TILE_W) {
-            delta[iy][ix] = (RTGMC_SHIMMER_REPAIR_TILE_STORE)rtgmcRepairDeltaCentered<Type>(input, inputPitch, reference, referencePitch, x0 - 1 + ix, y0 - 5 + iy, width, height, rangeHalf, maxVal);
+    // 連続行の差分をレジスタに残し、窓を1行ずつ進めて縦5画素の最小値と最大値を求める。
+    const auto delta = [&](int x, int y) {
+        return rtgmcRepairDeltaCentered<Type>(input, inputPitch, reference, referencePitch, x, y, width, height, rangeHalf, maxVal);
+    };
+    constexpr int rows = (RTGMC_SHIMMER_REPAIR_TILE_V_H + RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y - 1) / RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y;
+    for (int ix = lx; ix < RTGMC_SHIMMER_REPAIR_TILE_DELTA_W; ix += RTGMC_SHIMMER_REPAIR_TILE_W) {
+        const int px = x0 - 1 + ix;
+        const int base = y0 - 5 + ly * rows;
+        int a = delta(px, base), b = delta(px, base + 1), c = delta(px, base + 2), d = delta(px, base + 3);
+        for (int iy = ly * rows; iy < min((ly + 1) * rows, RTGMC_SHIMMER_REPAIR_TILE_V_H); iy++) {
+            const int e = delta(px, y0 - 1 + iy);
+            const int positive = min(min(min(a, b), min(c, d)), e);
+            const int negative = max(max(max(a, b), max(c, d)), e);
+            vertical[iy][ix] = ((uint32_t)negative << 16) | positive;
+            a = b; b = c; c = d; d = e;
         }
     }
     __syncthreads();
 
-    // 縦5tap min/max (stage_vertical): logical行 y0-3+iy、delta行 iy..iy+4
-    for (int iy = ly; iy < RTGMC_SHIMMER_REPAIR_TILE_V_H; iy += RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y) {
-        for (int ix = lx; ix < RTGMC_SHIMMER_REPAIR_TILE_DELTA_W; ix += RTGMC_SHIMMER_REPAIR_TILE_W) {
-            int positive = maxVal;
-            int negative = 0;
-            for (int dy = 0; dy < 5; dy++) {
-                const int sample = delta[iy + dy][ix];
-                positive = min(positive, sample);
-                negative = max(negative, sample);
-            }
-            verticalPositive[iy][ix] = (RTGMC_SHIMMER_REPAIR_TILE_STORE)positive;
-            verticalNegative[iy][ix] = (RTGMC_SHIMMER_REPAIR_TILE_STORE)negative;
+    // 8bitの9画素和は最大2295なので、上下16bitをまとめて加算できる。
+    // 16bit入力では桁上がりを避けるため、加算時だけ各32bitに広げる。
+    using Sum = typename std::conditional<sizeof(Type) == 1, uint32_t, uint64_t>::type;
+    const auto expand = [](uint32_t v) -> Sum {
+        if constexpr (sizeof(Type) == 1) return v;
+        return ((uint64_t)(v >> 16) << 32) | (v & 0xffffu);
+    };
+    const auto horizontal = [&](int r) {
+        return expand(vertical[r][lx]) + expand(vertical[r][lx + 1]) + expand(vertical[r][lx + 2]);
+    };
+    constexpr int localRows = RTGMC_SHIMMER_REPAIR_TILE_L_H / RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y;
+    static_assert(localRows * RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y == RTGMC_SHIMMER_REPAIR_TILE_L_H);
+    Sum h0 = horizontal(ly * localRows), h1 = horizontal(ly * localRows + 1);
+    for (int iy = ly * localRows; iy < (ly + 1) * localRows; iy++) {
+        const Sum h2 = horizontal(iy + 2);
+        const int logicalY = y0 - 2 + iy;
+        const uint32_t center = vertical[iy + 1][lx + 1];
+        uint32_t positive = center & 0xffffu, negative = center >> 16;
+        if (x0 + lx > 0 && x0 + lx < width - 1 && logicalY > 0 && logicalY < height - 1) {
+            const Sum sum = h0 + h1 + h2;
+            constexpr int shift = sizeof(Sum) * 4;
+            positive = min(positive, ((uint32_t)(sum & ((Sum(1) << shift) - 1)) + 4u) / 9u);
+            negative = max(negative, ((uint32_t)(sum >> shift) + 4u) / 9u);
         }
-    }
-    __syncthreads();
-
-    // 3x3平均 (stage_local): logical (x0+lx, y0-2+iy)、vertical行 iy+1 / 列 lx+1 が中心。
-    // 各work-itemは連続する行を担当し、横3和を直前2行ぶんレジスタに持ち回して縦に3行足す (整数和なので順序に依らず一致)。
-    {
-        const int x = x0 + lx;
-        const int rowsPerItem = (RTGMC_SHIMMER_REPAIR_TILE_L_H + RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y - 1) / RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y;
-        const int rowBegin = ly * rowsPerItem;
-        const int rowEnd = min(rowBegin + rowsPerItem, RTGMC_SHIMMER_REPAIR_TILE_L_H);
-        const int interiorX = x > 0 && x < width - 1;
-        int hPositive0 = 0, hPositive1 = 0, hNegative0 = 0, hNegative1 = 0;
-        if (rowBegin < rowEnd) {
-            hPositive0 = verticalPositive[rowBegin][lx] + verticalPositive[rowBegin][lx + 1] + verticalPositive[rowBegin][lx + 2];
-            hNegative0 = verticalNegative[rowBegin][lx] + verticalNegative[rowBegin][lx + 1] + verticalNegative[rowBegin][lx + 2];
-            hPositive1 = verticalPositive[rowBegin + 1][lx] + verticalPositive[rowBegin + 1][lx + 1] + verticalPositive[rowBegin + 1][lx + 2];
-            hNegative1 = verticalNegative[rowBegin + 1][lx] + verticalNegative[rowBegin + 1][lx + 1] + verticalNegative[rowBegin + 1][lx + 2];
-        }
-        for (int iy = rowBegin; iy < rowEnd; iy++) {
-            const int hPositive2 = verticalPositive[iy + 2][lx] + verticalPositive[iy + 2][lx + 1] + verticalPositive[iy + 2][lx + 2];
-            const int hNegative2 = verticalNegative[iy + 2][lx] + verticalNegative[iy + 2][lx + 1] + verticalNegative[iy + 2][lx + 2];
-            const int logicalY = y0 - 2 + iy;
-            const int centerPositive = verticalPositive[iy + 1][lx + 1];
-            const int centerNegative = verticalNegative[iy + 1][lx + 1];
-            int positive = centerPositive;
-            int negative = centerNegative;
-            if (interiorX && logicalY > 0 && logicalY < height - 1) {
-                positive = min(centerPositive, (int)((unsigned int)(hPositive0 + hPositive1 + hPositive2 + 4) / 9u)); // 和は非負なので符号無し除算でも同じ値
-                negative = max(centerNegative, (int)((unsigned int)(hNegative0 + hNegative1 + hNegative2 + 4) / 9u));
-            }
-            localPositive[iy][lx] = (RTGMC_SHIMMER_REPAIR_TILE_STORE)positive;
-            localNegative[iy][lx] = (RTGMC_SHIMMER_REPAIR_TILE_STORE)negative;
-            hPositive0 = hPositive1; hPositive1 = hPositive2;
-            hNegative0 = hNegative1; hNegative1 = hNegative2;
-        }
+        local[iy][lx] = (negative << 16) | positive;
+        h0 = h1; h1 = h2;
     }
     __syncthreads();
 
@@ -749,17 +732,17 @@ __global__ void kernel_rtgmc_shimmer_repair_staged_tile(
         if (y >= height) {
             break;
         }
-        int diff = delta[iy + 5][lx + 1];
+        int diff = delta(x, y);
         if (diff >= rangeHalf + 1) {
-            int upperEnvelope = localPositive[iy][lx];
+            int upperEnvelope = (local[iy][lx] & 0xffffu);
             for (int dy = 1; dy < 5; dy++) {
-                upperEnvelope = max(upperEnvelope, (int)localPositive[iy + dy][lx]);
+                upperEnvelope = max(upperEnvelope, (int)(local[iy + dy][lx] & 0xffffu));
             }
             diff = max(upperEnvelope, rangeHalf);
         } else if (diff <= rangeHalf - 1) {
-            int lowerEnvelope = localNegative[iy][lx];
+            int lowerEnvelope = (local[iy][lx] >> 16);
             for (int dy = 1; dy < 5; dy++) {
-                lowerEnvelope = min(lowerEnvelope, (int)localNegative[iy + dy][lx]);
+                lowerEnvelope = min(lowerEnvelope, (int)(local[iy + dy][lx] >> 16));
             }
             diff = min(lowerEnvelope, rangeHalf);
         }
