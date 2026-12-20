@@ -437,6 +437,12 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::emitFieldStableSearch(const int planeIn
     const RGYFrameInfo &prev2, const RGYFrameInfo &prev, const RGYFrameInfo &cur,
     const RGYFrameInfo &next, const RGYFrameInfo &next2, const RGYFrameInfo &dst,
     const NVEncFilterParamRtgmcSearchPrefilter &prm, const uint32_t *sceneFlags, cudaStream_t stream) {
+    // refine1は後段で補正済みプレーンを参照する。refine2でもダンプ時は中間結果を残す。
+    if (prm.searchRefine == 2 && !m_searchLumaDumpEnabled
+        && !(prm.repairProfile.restoreFlags & RGY_RTGMC_REPAIR_RESTORE_ENABLED)) {
+        return launchRtgmcSearchPrefilterRepairTemporal(prev2, prev, cur, next, next2,
+            dst, RGYFrameInfo(), prm.tr0, sceneFlags, stream);
+    }
     auto sts = emitRepairFC(planeIndex, prev2, prev, cur, next, next2, prm, sceneFlags, stream);
     if (sts != RGY_ERR_NONE) return sts;
     auto &resources = m_repairPlaneResources[planeIndex];

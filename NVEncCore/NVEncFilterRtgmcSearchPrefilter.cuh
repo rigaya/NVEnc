@@ -630,6 +630,26 @@ __device__ __forceinline__ int rtgmc_search_prefilter_repair_stage_value(
     return center;
 }
 
+// 修復用の差分が不要なときは、時間方向の平滑化結果を直接出力する。
+template<typename TypePixel>
+__global__ void kernel_rtgmc_search_prefilter_temporal_direct(
+    const uint8_t *prev2, const uint8_t *prev, const uint8_t *cur,
+    const uint8_t *next, const uint8_t *next2, const int srcPitch,
+    uint8_t *dst, const int dstPitch, const int width, const int height, const int tr0, const uint32_t *sceneFlags) {
+    const int x = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+    rtgmc_search_prefilter_apply_scene_flags<-1>(prev2, prev, cur, next, next2, sceneFlags, tr0);
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        if (x + i < width) {
+            const int value = rtgmc_search_prefilter_temporal_candidate_value<TypePixel, -1>(
+                prev2, prev, cur, next, next2, srcPitch, width, height, x + i, y, tr0);
+            rtgmc_search_prefilter_pixel_store<TypePixel>(dst, dstPitch, x + i, y, value);
+        }
+    }
+}
+
 template<typename TypePixel>
 __global__ void kernel_rtgmc_search_prefilter_repair_temporal(
     const uint8_t *prev2, const uint8_t *prev, const uint8_t *cur,
@@ -1159,6 +1179,14 @@ static RGY_ERR launchRtgmcSearchPrefilterHalfResolutionUpsampleTyped(
 
 template<typename TypePixel>
 static RGY_ERR launchRtgmcSearchPrefilterRepairTemporalTyped(const RGYFrameInfo &prev2, const RGYFrameInfo &prev, const RGYFrameInfo &cur, const RGYFrameInfo &next, const RGYFrameInfo &next2, const RGYFrameInfo &tc, const RGYFrameInfo &delta, int tr0, const uint32_t *sceneFlags, cudaStream_t stream) {
+    if (!delta.ptr[0]) {
+        const dim3 block(32, 8);
+        const dim3 grid(divCeil(cur.width, 4 * block.x), divCeil(cur.height, block.y));
+        kernel_rtgmc_search_prefilter_temporal_direct<TypePixel><<<grid, block, 0, stream>>>(
+            prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0],
+            tc.ptr[0], tc.pitch[0], cur.width, cur.height, tr0, sceneFlags);
+        return err_to_rgy(cudaGetLastError());
+    }
     if (tc.pitch[0] != delta.pitch[0]) return RGY_ERR_INVALID_PARAM;
     const auto block = rtgmcSearchPrefilterBlock();
     const auto grid = rtgmcSearchPrefilterGrid(cur);
