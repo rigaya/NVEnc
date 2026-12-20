@@ -4263,12 +4263,13 @@ __device__ __forceinline__ void degrainDegrainOverlapPlaneRampFixedU8x4(
     constexpr int step = 16;
     constexpr int blockSize = 32;
     constexpr int refs = 2;
-    const int primaryX = min(x / step, blocksX - 1);
-    const int primaryY = min(y / step, blocksY - 1);
+    // 横4画素を担当する4x16スレッドで1つの重複領域を処理し、参照ブロックを統一する。
+    const int primaryX = min((int)blockIdx.x, blocksX - 1);
+    const int primaryY = min((int)blockIdx.y, blocksY - 1);
     const int localX = x - primaryX * step;
     const int localY = y - primaryY * step;
-    const bool usePrevX = primaryX > 0 && localX < step;
-    const bool usePrevY = primaryY > 0 && localY < step;
+    const bool usePrevX = primaryX > 0 && blockIdx.x < blocksX;
+    const bool usePrevY = primaryY > 0 && blockIdx.y < blocksY;
     const float wyPrev = usePrevY ? windowRamp[step + localY] : 0.0f;
     const uint32_t src = degrainLoadFourU8(cur + y * pitch + x);
 
@@ -4430,9 +4431,10 @@ static RGY_ERR launchNVEncDegrainDegrainOverlapPlaneRampImpl(
     const dim3 block(32, 8);
     const dim3 grid(divCeil(width, (int)block.x), divCeil(height, (int)block.y));
     // カーネル側のuseFourPixelsと同じ条件のときだけ、1スレッド4画素のgridにする。
-    const dim3 grid4(divCeil(width, (int)block.x * 4), grid.y);
+    const dim3 block4(4, 16);
+    const dim3 grid4(divCeil(width, (int)block4.x * 4), divCeil(height, (int)block4.y));
 #define LAUNCH_DEGRAIN_RAMP(TYPE, REFS, USE_PLAN, FIXED_LAYOUT) do { \
-    kernel_degrain_degrain_overlap_plane_ramp_cuda<TYPE, REFS, USE_PLAN, FIXED_LAYOUT><<<(FIXED_LAYOUT && sizeof(TYPE) == 1 && REFS == 2 && USE_PLAN) ? grid4 : grid, block, 0, stream>>>( \
+    kernel_degrain_degrain_overlap_plane_ramp_cuda<TYPE, REFS, USE_PLAN, FIXED_LAYOUT><<<FIXED_LAYOUT ? grid4 : grid, FIXED_LAYOUT ? block4 : block, 0, stream>>>( \
         reinterpret_cast<TYPE *>(dst), dstPitch, \
         cur, curPitch, \
         refBackward1, refForward1, \
