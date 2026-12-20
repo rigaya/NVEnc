@@ -2303,6 +2303,9 @@ static __global__ void kernel_degrain_mv_search_parallel_cuda(
         level);
 }
 
+template<typename TypePixel, int blockSize, int pel>
+static constexpr bool degrainSpatialWarp = sizeof(TypePixel) == 1 && blockSize == 32 && pel == 1;
+
 template<typename TypePixel, int blockSize, int pel, int subpelInterp>
 static __global__ void kernel_degrain_mv_spatial_refine_cuda(
     const uint8_t *sourcePlane,
@@ -2337,7 +2340,7 @@ static __global__ void kernel_degrain_mv_spatial_refine_cuda(
 
     const int blockGridX = block % blocksX;
     const int blockGridY = block / blocksX;
-    __shared__ __align__(4) TypePixel sourceBlockPixels[DEGRAIN_MOTION_SEARCH_MAX_BLOCK_SIZE * DEGRAIN_MOTION_SEARCH_MAX_BLOCK_SIZE];
+    __shared__ __align__(16) TypePixel sourceBlockPixels[DEGRAIN_MOTION_SEARCH_MAX_BLOCK_SIZE * DEGRAIN_MOTION_SEARCH_MAX_BLOCK_SIZE];
     __shared__ RGYDegrainMotionSearchContext context;
     __shared__ RGYDegrainMotionSearchCandidate candidate[5];
     __shared__ RGYDegrainMotionSearchCandidateCost candidateCosts[DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS];
@@ -2367,7 +2370,13 @@ static __global__ void kernel_degrain_mv_spatial_refine_cuda(
         return;
     }
     // 平坦ブロックは検索段階で zero MV と正しい SAD に確定済みなので、近傍 MV を使う再探索を省略する。
-    if (degrainMotionSearchSourceBlockVarianceParallel<TypePixel, blockSize>(sourceBlockPixels, candidateLaneSums, localThreadId) == 0u) {
+    uint32_t variance;
+    if constexpr (degrainSpatialWarp<TypePixel, blockSize, pel>) {
+        variance = degrainMotionSearchWarpVariance8<blockSize>(sourceBlockPixels, localThreadId);
+    } else {
+        variance = degrainMotionSearchSourceBlockVarianceParallel<TypePixel, blockSize>(sourceBlockPixels, candidateLaneSums, localThreadId);
+    }
+    if (variance == 0u) {
         if (localThreadId == 0) {
             vectorsFinal[degrainMotionSearchVecFinalIndex(finalBase, blockCount, block)] = baseVector;
         }
@@ -2410,6 +2419,43 @@ static __global__ void kernel_degrain_mv_spatial_refine_cuda(
     __syncthreads();
 
     const int candidateCount = 5;
+    if constexpr (degrainSpatialWarp<TypePixel, blockSize, pel>) {
+        // 探索と同じ1warpで候補を順に評価する。同じ位置のSADを再利用し、同点時の優先順を保つ。
+        auto best = bestCandidateCost;
+        uint32_t savedSad[candidateCount];
+        #pragma unroll
+        for (int i = 0; i < candidateCount; i++) {
+            const auto mv = candidate[i];
+            uint32_t sad = baseVector.sad_metric;
+            bool reuse = i == 0 && reusePreviousSad;
+            #pragma unroll
+            for (int k = 0; k < i; k++) {
+                if (mv.pos_x == candidate[k].pos_x && mv.pos_y == candidate[k].pos_y) {
+                    sad = savedSad[k];
+                    reuse = true;
+                }
+            }
+            if (!reuse) {
+                sad = degrainMotionSearchSgblockSad<TypePixel, blockSize, pel, subpelInterp>(
+                    sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, width, height,
+                    blockGridX, blockGridY, step, mv.pos_x, mv.pos_y, localThreadId, 32);
+            }
+            savedSad[i] = sad;
+            const uint32_t score = (i == 0) ? min(baseVector.score_primary, sad)
+                : sad + degrainMotionSearchCalcMotionCost(mv, initialSeed.pos_x, initialSeed.pos_y, &context);
+            const auto cost = degrainMotionSearchMakeCandidateCost(mv.pos_x, mv.pos_y, sad, score);
+            if (degrainMotionSearchCandidateCostPrefers(cost, best)) best = cost;
+        }
+        best = degrainMotionSearchSgblockRefine<TypePixel, blockSize, pel, subpelInterp, 8>(
+            sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, &context, best,
+            pitch, width, height, blockGridX, blockGridY, step, localThreadId, 32, newCandidateCostScale);
+        if (localThreadId == 0) {
+            // 分散0のブロックは既に返したため、確定処理では勝者のSADだけを反映する。
+            best.score_primary = best.sad_metric;
+            vectorsFinal[degrainMotionSearchVecFinalIndex(finalBase, blockCount, block)] = degrainMotionSearchCandidateCostToSavedVector(best);
+        }
+        return;
+    }
     const int candidateIsValid = candidateGroupIndex < candidateCount;
     const int firstMatchingCandidateIndex = degrainMotionSearchFindFirstMatchingCandidate(candidate, candidateGroupIndex, candidateCount);
     const int candidateNeedsEvaluation = candidateIsValid && firstMatchingCandidateIndex == candidateGroupIndex;
@@ -5071,7 +5117,7 @@ static RGY_ERR launchNVEncDegrainMotionSearchSpatialRefineFixed(
     const int blockCount, const RGYDegrainBlockLayout &layout,
     const int pad, const int motionCostScale,
     const int lowSadWeightScale, const int newCandidateCostScale, const int spatialEarlySadThreshold, cudaStream_t stream) {
-    const int block = blockSize * DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS;
+    const int block = degrainSpatialWarp<TypePixel, blockSize, pel> ? 32 : blockSize * DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS;
     const int grid = blockCount;
     kernel_degrain_mv_spatial_refine_cuda<TypePixel, blockSize, pel, subpelInterp><<<grid, block, 0, stream>>>(
         sourcePlane, referencePlane, subpelPlanes, subpelPlaneStride,
