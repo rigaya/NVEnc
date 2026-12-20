@@ -5211,15 +5211,11 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         workWaitEvents.push_back(m_switchFlagWorkEvent);
     }
 
-    auto dumpSwitchWorkFrame = [&](const char *stage, const std::unique_ptr<CUMemBuf>& work, int width, int height, int pitch, const RGYCudaEvent& waitEvent) -> RGY_ERR {
+    auto dumpSwitchWorkFrame = [&](const char *stage, const std::unique_ptr<CUMemBuf>& work, int width, int height, int pitch) -> RGY_ERR {
         if (!stageDumpRequested(maskDumpFrameIndex) || !work) {
             return RGY_ERR_NONE;
         }
-        auto sts = kfmWaitEvents(stream, { waitEvent });
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
-        sts = run_kfm_copy_u8_buffer_to_plane(&switchY, (const uint8_t *)work->ptr, pitch, width, height, stream);
+        auto sts = run_kfm_copy_u8_buffer_to_plane(&switchY, (const uint8_t *)work->ptr, pitch, width, height, stream);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_copy_u8_buffer_to_plane (%s): %s.\n"), char_to_tstring(stage).c_str(), get_err_mes(sts));
             return sts;
@@ -5253,16 +5249,6 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_combe_min: %s.\n"), get_err_mes(sts));
         return sts;
     }
-    RGYCudaEvent combeEvent;
-    sts = kfmRecordEvent(stream, &combeEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-
-    sts = kfmWaitEvents(stream, { combeEvent });
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
     sts = run_kfm_switch_flag_from_combe_min((uint8_t *)m_switchFlagWork[2]->ptr, flagPitch,
         (uint8_t *)m_switchFlagWork[3]->ptr, flagPitch,
         (const uint8_t *)m_switchFlagWork[0]->ptr, combeYPitch,
@@ -5275,76 +5261,26 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_from_combe_min: %s.\n"), get_err_mes(sts));
         return sts;
     }
-    RGYCudaEvent fromCombeEvent;
-    sts = kfmRecordEvent(stream, &fromCombeEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-from-combe-y", m_switchFlagWork[2], switchY.width, switchY.height, flagPitch, fromCombeEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-from-combe-c", m_switchFlagWork[3], switchY.width, switchY.height, flagPitch, fromCombeEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-
-    auto boxPass = [&](int dstIndex, int srcIndex, const RGYCudaEvent& waitEvent, const char *errStage, RGYCudaEvent *outEvent) -> RGY_ERR {
-        auto boxSts = kfmWaitEvents(stream, { waitEvent });
-        if (boxSts != RGY_ERR_NONE) {
-            return boxSts;
-        }
-        boxSts = run_kfm_switch_flag_box3x3_min((uint8_t *)m_switchFlagWork[dstIndex]->ptr, flagPitch,
-            (const uint8_t *)m_switchFlagWork[srcIndex]->ptr, flagPitch,
-            switchY.width, switchY.height,
-            innerWidth, innerHeight, stream);
-        if (boxSts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_box3x3_min (%s): %s.\n"), char_to_tstring(errStage).c_str(), get_err_mes(boxSts));
-            return boxSts;
-        }
-        return kfmRecordEvent(stream, outEvent);
+    // 中間処理とダンプ用のコピーは同じストリームで順に実行する。
+    const auto dumpPair = [&](int idx, const char *nameY, const char *nameC) {
+        auto err = dumpSwitchWorkFrame(nameY, m_switchFlagWork[idx], switchY.width, switchY.height, flagPitch);
+        if (err != RGY_ERR_NONE) return err;
+        return dumpSwitchWorkFrame(nameC, m_switchFlagWork[idx + 1], switchY.width, switchY.height, flagPitch);
     };
-
-    RGYCudaEvent boxY0Event;
-    sts = boxPass(0, 2, fromCombeEvent, "Y pass 0", &boxY0Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box1-y", m_switchFlagWork[0], switchY.width, switchY.height, flagPitch, boxY0Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    RGYCudaEvent boxY1Event;
-    sts = boxPass(2, 0, boxY0Event, "Y pass 1", &boxY1Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box2-y", m_switchFlagWork[2], switchY.width, switchY.height, flagPitch, boxY1Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    RGYCudaEvent boxC0Event;
-    sts = boxPass(1, 3, fromCombeEvent, "C pass 0", &boxC0Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box1-c", m_switchFlagWork[1], switchY.width, switchY.height, flagPitch, boxC0Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    RGYCudaEvent boxC1Event;
-    sts = boxPass(3, 1, boxC0Event, "C pass 1", &boxC1Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box2-c", m_switchFlagWork[3], switchY.width, switchY.height, flagPitch, boxC1Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-
-    sts = kfmWaitEvents(stream, { boxY1Event, boxC1Event });
-    if (sts != RGY_ERR_NONE) {
-        return sts;
+    sts = dumpPair(2, "switch-from-combe-y", "switch-from-combe-c");
+    if (sts != RGY_ERR_NONE) return sts;
+    for (int pass = 0; pass < 2; pass++) {
+        const int dst = pass * 2, src = 2 - dst;
+        sts = run_kfm_switch_flag_box3x3_min(
+            (uint8_t *)m_switchFlagWork[dst]->ptr, (uint8_t *)m_switchFlagWork[dst + 1]->ptr,
+            (const uint8_t *)m_switchFlagWork[src]->ptr, (const uint8_t *)m_switchFlagWork[src + 1]->ptr,
+            flagPitch, switchY.width, switchY.height, innerWidth, innerHeight, stream);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("KFM切替フラグの平滑化に失敗しました(段%d): %s。\n"), pass + 1, get_err_mes(sts));
+            return sts;
+        }
+        sts = pass == 0 ? dumpPair(dst, "switch-box1-y", "switch-box1-c") : dumpPair(dst, "switch-box2-y", "switch-box2-c");
+        if (sts != RGY_ERR_NONE) return sts;
     }
     RGYCudaEvent switchEvent;
     if (kfmUseFusedSwitchFlagBinaryExtend()) {

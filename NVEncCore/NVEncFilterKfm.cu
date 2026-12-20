@@ -1166,20 +1166,19 @@ __global__ void kernel_kfm_switch_flag_from_combe_min(
 }
 
 __global__ void kernel_kfm_switch_flag_box3x3_min(
-    uint8_t *dst,
-    const int dstPitch,
-    const uint8_t *src,
-    const int srcPitch,
+    uint8_t *dstY, uint8_t *dstC, const uint8_t *srcY, const uint8_t *srcC, const int pitch,
     const int width,
     const int height,
     const int innerWidth,
     const int innerHeight) {
+    auto *dst = blockIdx.z == 0 ? dstY : dstC;
+    const auto *src = blockIdx.z == 0 ? srcY : srcC;
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
 
     if (x < 4 || y < 2 || x >= innerWidth + 4 || y >= innerHeight + 2) {
-        dst[y * dstPitch + x] = 0;
+        dst[y * pitch + x] = 0;
         return;
     }
     int sum = 0;
@@ -1187,10 +1186,10 @@ __global__ void kernel_kfm_switch_flag_box3x3_min(
         const int sy = y + dy;
         for (int dx = -1; dx <= 1; dx++) {
             const int sx = x + dx;
-            sum += (sx < 0 || sy < 0 || sx >= width || sy >= height) ? 0 : (int)src[sy * srcPitch + sx];
+            sum += (sx < 0 || sy < 0 || sx >= width || sy >= height) ? 0 : (int)src[sy * pitch + sx];
         }
     }
-    dst[y * dstPitch + x] = (uint8_t)min(sum >> 2, 255);
+    dst[y * pitch + x] = (uint8_t)min(sum >> 2, 255);
 }
 
 __global__ void kernel_kfm_switch_flag_binary_min(
@@ -1830,14 +1829,14 @@ RGY_ERR run_kfm_switch_flag_from_combe_min(uint8_t *dstY, int dstYPitch, uint8_t
     return err_to_rgy(cudaGetLastError());
 }
 
-RGY_ERR run_kfm_switch_flag_box3x3_min(uint8_t *dst, int dstPitch, const uint8_t *src, int srcPitch,
+RGY_ERR run_kfm_switch_flag_box3x3_min(uint8_t *dstY, uint8_t *dstC, const uint8_t *srcY, const uint8_t *srcC, int pitch,
     int width, int height, int innerWidth, int innerHeight, cudaStream_t stream) {
-    if (!dst || !src) {
+    if (!dstY || !dstC || !srcY || !srcC) {
         return RGY_ERR_INVALID_CALL;
     }
     const dim3 block(KFM_PAD_BLOCK_X, KFM_PAD_BLOCK_Y);
-    const dim3 grid(divCeil(width, (int)block.x), divCeil(height, (int)block.y));
-    kernel_kfm_switch_flag_box3x3_min<<<grid, block, 0, stream>>>(dst, dstPitch, src, srcPitch, width, height, innerWidth, innerHeight);
+    const dim3 grid(divCeil(width, (int)block.x), divCeil(height, (int)block.y), 2);
+    kernel_kfm_switch_flag_box3x3_min<<<grid, block, 0, stream>>>(dstY, dstC, srcY, srcC, pitch, width, height, innerWidth, innerHeight);
     return err_to_rgy(cudaGetLastError());
 }
 

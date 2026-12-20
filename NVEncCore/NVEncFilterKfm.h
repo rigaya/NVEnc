@@ -133,7 +133,7 @@ RGY_ERR run_kfm_switch_flag_from_combe_min(uint8_t *dstY, int dstYPitch, uint8_t
     const uint8_t *combeY, int combeYPitch, const uint8_t *combeC, int combeCPitch,
     int flagWidth, int flagHeight, int innerWidth, int innerHeight,
     int combeWidth, int combeHeight, int combeCWidth, int combeCHeight, cudaStream_t stream);
-RGY_ERR run_kfm_switch_flag_box3x3_min(uint8_t *dst, int dstPitch, const uint8_t *src, int srcPitch,
+RGY_ERR run_kfm_switch_flag_box3x3_min(uint8_t *dstY, uint8_t *dstC, const uint8_t *srcY, const uint8_t *srcC, int pitch,
     int width, int height, int innerWidth, int innerHeight, cudaStream_t stream);
 RGY_ERR run_kfm_switch_flag_binary_extend_hv_min(RGYFrameInfo *dst,
     const uint8_t *srcY, int srcYPitch, const uint8_t *srcC, int srcCPitch,
