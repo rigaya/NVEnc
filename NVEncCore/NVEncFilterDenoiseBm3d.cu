@@ -55,15 +55,11 @@ static constexpr float BM3D_DCT_NORM_2D = 0.125f;
 static constexpr float BM3D_DCT_SQRT2 = 1.4142135623730950488016887242097f;
 static constexpr float BM3D_HAAR_INV_SQRT2 = 0.70710678118654752440084436210485f;
 
-__device__ __constant__ float c_bm3dKaiser[BM3D_BLOCK_SIZE * BM3D_BLOCK_SIZE] = {
-    0.1924f, 0.2989f, 0.3846f, 0.4325f, 0.4325f, 0.3846f, 0.2989f, 0.1924f,
-    0.2989f, 0.4642f, 0.5974f, 0.6717f, 0.6717f, 0.5974f, 0.4642f, 0.2989f,
-    0.3846f, 0.5974f, 0.7688f, 0.8644f, 0.8644f, 0.7688f, 0.5974f, 0.3846f,
-    0.4325f, 0.6717f, 0.8644f, 0.9718f, 0.9718f, 0.8644f, 0.6717f, 0.4325f,
-    0.4325f, 0.6717f, 0.8644f, 0.9718f, 0.9718f, 0.8644f, 0.6717f, 0.4325f,
-    0.3846f, 0.5974f, 0.7688f, 0.8644f, 0.8644f, 0.7688f, 0.5974f, 0.3846f,
-    0.2989f, 0.4642f, 0.5974f, 0.6717f, 0.6717f, 0.5974f, 0.4642f, 0.2989f,
-    0.1924f, 0.2989f, 0.3846f, 0.4325f, 0.4325f, 0.3846f, 0.2989f, 0.1924f
+__device__ __constant__ float c_bm3dKaiser[4][4] = {
+    { 0.1924f, 0.2989f, 0.3846f, 0.4325f },
+    { 0.2989f, 0.4642f, 0.5974f, 0.6717f },
+    { 0.3846f, 0.5974f, 0.7688f, 0.8644f },
+    { 0.4325f, 0.6717f, 0.8644f, 0.9718f }
 };
 
 template<typename Type>
@@ -337,20 +333,25 @@ __device__ __forceinline__ int bm3dTileIndex(int n, int y, int x) {
 }
 
 // 行を変換して列に持ち替える。逆変換でも元の行→列の順を保つ。
-__device__ __forceinline__ void bm3dTransformTile(float *tile, float v[8], int n, int line, bool inverse) {
-    if (inverse) bm3dIdct8(v);
-    else bm3dDct8(v);
+__device__ __forceinline__ void bm3dTransformTile(float *tile, float v[8], int n, int line, bool inverse, bool valid) {
+    // 同じブロックの8スレッドでvalidは共通。無効なブロックも同期には参加する。
+    if (valid) {
+        if (inverse) bm3dIdct8(v);
+        else bm3dDct8(v);
 #pragma unroll
-    for (int i = 0; i < 8; i++) tile[bm3dTileIndex(n, line, i)] = v[i];
+        for (int i = 0; i < 8; i++) tile[bm3dTileIndex(n, line, i)] = v[i];
+    }
     __syncthreads();
+    if (valid) {
 #pragma unroll
-    for (int i = 0; i < 8; i++) v[i] = tile[bm3dTileIndex(n, i, line)];
-    if (inverse) bm3dIdct8(v);
-    else bm3dDct8(v);
+        for (int i = 0; i < 8; i++) v[i] = tile[bm3dTileIndex(n, i, line)];
+        if (inverse) bm3dIdct8(v);
+        else bm3dDct8(v);
 #pragma unroll
-    for (int i = 0; i < 8; i++) v[i] *= BM3D_DCT_NORM_2D;
+        for (int i = 0; i < 8; i++) v[i] *= BM3D_DCT_NORM_2D;
+    }
     if (!inverse) {
-        // 各列は読み出したスレッド自身が上書きする。Haar方向に持ち替える直前だけ同期する。
+        // 未使用のブロックもHaarの入力になるため、呼び出し側で初期化したゼロを書き込む。
 #pragma unroll
         for (int i = 0; i < 8; i++) tile[bm3dTileIndex(n, i, line)] = v[i];
         __syncthreads();
@@ -389,7 +390,8 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
         float *tile = stack + (offset % 16) * 64;
         float noise[8] = { 0 };
         float clean[8] = { 0 };
-        if (offset + n < count) {
+        const bool valid = offset + n < count;
+        if (valid) {
             const int idx = base + offset + n;
             const int x = rx + similarCoords[2 * idx];
             const int y = ry + similarCoords[2 * idx + 1] + line;
@@ -406,20 +408,38 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
                     guidePitch = basicRingPitch;
                 }
             }
+            // 4バイト境界に揃えた3ワードからDCT用の8画素を取り出す。
+            const int left = x & ~3;
+            if (sizeof(Type) == 1 && (!wiener || temporal) && (pitch & 3) == 0 && left >= 0 && left + 11 < width) {
+                const int py = max(0, min(y, height - 1));
+                const unsigned *p = (const unsigned *)(input + (size_t)py * pitch + left);
 #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                noise[i] = bm3dReadPixel<Type>(input, pitch, x + i, y, width, height);
-                if (wiener) clean[i] = bm3dReadPixelF32(guide, guidePitch, x + i, y, width, height);
+                for (int k = 0; k < 2; k++) {
+                    const unsigned data = __funnelshift_r(p[k], p[k + 1], 8 * (x & 3));
+#pragma unroll
+                    for (int i = 0; i < 4; i++) noise[4 * k + i] = (float)((data >> (8 * i)) & 255);
+                }
+                if (wiener) {
+                    const float *row = (const float *)((const uint8_t *)guide + (size_t)py * guidePitch);
+#pragma unroll
+                    for (int i = 0; i < 8; i++) clean[i] = row[x + i];
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    noise[i] = bm3dReadPixel<Type>(input, pitch, x + i, y, width, height);
+                    if (wiener) clean[i] = bm3dReadPixelF32(guide, guidePitch, x + i, y, width, height);
+                }
             }
         }
-        bm3dTransformTile(tile, noise, n, line, false);
+        bm3dTransformTile(tile, noise, n, line, false, valid);
         // 各スレッドが同一周波数の係数を8枚分受け持つ。
 #pragma unroll
         for (int i = 0; i < 8; i++) noise[i] = tile[bm3dTileIndex(i, n, line)];
         if (wiener) {
             // 原画の係数を読み終えてから、同じタイルで推定画像を変換する。
             __syncthreads();
-            bm3dTransformTile(tile, clean, n, line, false);
+            bm3dTransformTile(tile, clean, n, line, false, valid);
 #pragma unroll
             for (int i = 0; i < 8; i++) clean[i] = tile[bm3dTileIndex(i, n, line)];
         }
@@ -465,6 +485,10 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
 #pragma unroll
     for (int i = 0; i < 8; i++) total += weights[i];
     const float wx = (total > 1e-12f) ? 1.0f / (sigmaSq * total) : 1.0f;
+    // Kaiser窓は上下左右と転置で対称。列ごとの重みは4個で足りる。
+    float window[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) window[i] = wx * c_bm3dKaiser[min(line, 7 - line)][i];
 
     for (int offset = 0; offset < count; offset += 8) {
         float *tile = stack + (offset % 16) * 64;
@@ -476,13 +500,17 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
             for (int i = 0; i < 8; i++) tile[bm3dTileIndex(i, n, line)] = (offset == 0) ? first[i] : second[i];
             __syncthreads();
         }
-        float v[8];
-#pragma unroll
-        for (int i = 0; i < 8; i++) v[i] = tile[bm3dTileIndex(n, line, i)];
-        bm3dTransformTile(tile, v, n, line, true);
-        if (offset + n >= count) continue;
         const int idx = base + offset + n;
-        if (temporal && similarFrameIdx[idx] != 0) continue;
+        bool active = offset + n < count;
+        // 過去のブロックは係数と重みにだけ寄与し、現在フレームへの散布には使わない。
+        if (temporal) active = active && similarFrameIdx[idx] == 0;
+        float v[8];
+        if (active) {
+#pragma unroll
+            for (int i = 0; i < 8; i++) v[i] = tile[bm3dTileIndex(n, line, i)];
+        }
+        bm3dTransformTile(tile, v, n, line, true, active);
+        if (!active) continue;
         const int x = rx + similarCoords[2 * idx] + line;
         const int y = ry + similarCoords[2 * idx + 1];
         if (x < 0 || x >= width) continue;
@@ -492,7 +520,7 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
             if (py < 0 || py >= height) continue;
             float *accRow = (float *)((uint8_t *)accumulator + (size_t)py * accPitch);
             float *wmapRow = (float *)((uint8_t *)weightMap + (size_t)py * weightPitch);
-            const float pixW = wx * c_bm3dKaiser[i * 8 + line];
+            const float pixW = window[min(i, 7 - i)];
             atomicAdd(&accRow[x], v[i] * pixW);
             atomicAdd(&wmapRow[x], pixW);
         }
