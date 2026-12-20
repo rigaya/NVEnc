@@ -2726,7 +2726,9 @@ RGY_ERR NVEncFilterKfm::runUcfNoisePreprocessFromSource(int sourceIndex, int par
     const bool interleavedUV = kfmCspHasInterleavedUV(pInputFrame->csp);
     const auto chromaFmt = RGY_CSP_CHROMA_FORMAT[pInputFrame->csp];
     const int fieldParity = parity & 1;
-    RGYCudaEvent prevEvent;
+    // 全プレーンを同じストリームへ投入し、入力待機と完了通知はフィールドごとに1回にする。
+    sts = kfmWaitEvents(stream, wait_events);
+    if (sts != RGY_ERR_NONE) return sts;
     for (int iplane = 0; iplane < planes; iplane++) {
         const auto planeType = (RGY_PLANE)iplane;
         auto src = getPlane(pInputFrame, planeType);
@@ -2764,13 +2766,6 @@ RGY_ERR NVEncFilterKfm::runUcfNoisePreprocessFromSource(int sourceIndex, int par
                 return sts;
             }
         }
-        const auto waitHere = (iplane == 0)
-            ? wait_events
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
-        sts = kfmWaitEvents(stream, waitHere);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
         if (progV.filterSize != 9 || progH.filterSize != 9) return RGY_ERR_UNSUPPORTED;
         RGYFrameInfo dstPair, srcPair;
         bool pairChroma = false;
@@ -2789,26 +2784,21 @@ RGY_ERR NVEncFilterKfm::runUcfNoisePreprocessFromSource(int sourceIndex, int par
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_ucf_field_crop_gaussresize_v (plane %d): %s.\n"), iplane, get_err_mes(sts));
             return sts;
         }
-        sts = kfmRecordEvent(stream, &prevEvent);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
         if (pairChroma) iplane++;
     }
+    sts = kfmRecordEvent(stream, &entry.event);
+    if (sts != RGY_ERR_NONE) return sts;
 
     copyFramePropWithoutRes(pGaussFrame, &fieldInfo);
     pGaussFrame->dataList = pInputFrame->dataList;
     kfmEraseRtgmcSearchLumaFrameData(pGaussFrame);
     writeFrameInfoDump("ucf-noise-gauss", pGaussFrame);
     sts = dumpStageFrame("ucf-noise-gauss", pGaussFrame, sourceIndex * 2 + frameIndex, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        { entry.event });
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
     writeFrameInfoDump("ucf-noise-clip", pGaussFrame);
-    if (prevEvent() != nullptr) {
-        entry.event = prevEvent;
-    }
     m_ucfNoiseCache.push_back(std::move(entry));
     while (m_ucfNoiseCache.size() > sourceCacheLimit()) {
         m_ucfNoiseCache.pop_front();
