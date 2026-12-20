@@ -184,7 +184,9 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
     const int ry = rgy * blockStep;
     const int refId = rgy * refCountX + rgx;
     constexpr bool packed = sizeof(Type) == 1;
-    constexpr int cacheRows = capacity <= 16 ? 8 : 0;
+    constexpr int candidates = packed ? 8 : 4;
+    // 上位候補の保持量が増えるほど、打ち切りまでに使う参照行を優先する。
+    constexpr int cacheRows = (packed || capacity <= 8) ? 8 : (capacity <= 16 ? 4 : 1);
     float ref[8][8];
     unsigned refWords[8][2], refSq[8];
 #pragma unroll
@@ -221,23 +223,23 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
         const uint8_t *frame = back ? (const uint8_t *)ring + (size_t)slot * slotStride : (const uint8_t *)src;
         const int pitch = back ? ringPitch : srcPitch;
         for (int wy = -bmRange; wy <= bmRange; wy++) {
-            for (int wx = first; wx <= bmRange; wx += 4) {
+            for (int wx = first; wx <= bmRange; wx += candidates) {
                 const int x = rx + wx;
-                float dist[4] = {};
+                float dist[candidates] = {};
                 if (packed) {
                     // 参照の二乗和は使い回し、候補の二乗和と内積からSSDを求める。
                     const unsigned limit = min((unsigned)threshold, positions[capacity - 1] >> 17);
-                    unsigned sum[4] = {};
+                    unsigned sum[8] = {};
 #pragma unroll
                     for (int j = 0; j < 8; j++) {
                         const uint8_t *row = frame + (size_t)max(0, min(ry + wy + j, height - 1)) * pitch;
-                        unsigned words[3] = {};
-                        if ((pitch & 3) == 0 && x >= 0 && x + 12 <= width) {
+                        unsigned words[4] = {};
+                        if ((pitch & 3) == 0 && x >= 0 && x + 16 <= width) {
 #pragma unroll
-                            for (int i = 0; i < 3; i++) words[i] = ((const unsigned *)(row + x))[i];
+                            for (int i = 0; i < 4; i++) words[i] = ((const unsigned *)(row + x))[i];
                         } else {
 #pragma unroll
-                            for (int i = 0; i < 11; i++) {
+                            for (int i = 0; i < 15; i++) {
                                 words[i / 4] |= (unsigned)row[max(0, min(x + i, width - 1))] << (8 * (i % 4));
                             }
                         }
@@ -245,14 +247,22 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
                         for (int c = 0; c < 4; c++) {
                             const unsigned p = __funnelshift_r(words[0], words[1], 8 * c);
                             const unsigned q = __funnelshift_r(words[1], words[2], 8 * c);
-                            const unsigned sq = bm3dDot(p, p, bm3dDot(q, q, refSq[j]));
-                            const unsigned prod = bm3dDot(refWords[j][0], p, bm3dDot(refWords[j][1], q, 0));
-                            sum[c] += sq - 2 * prod;
+                            const unsigned r = __funnelshift_r(words[2], words[3], 8 * c);
+                            // 4画素ずれた2候補で中央の4画素の二乗和を共有する。
+                            const unsigned mid = bm3dDot(q, q, refSq[j]);
+                            const unsigned prod0 = bm3dDot(refWords[j][0], p, bm3dDot(refWords[j][1], q, 0));
+                            const unsigned prod1 = bm3dDot(refWords[j][0], q, bm3dDot(refWords[j][1], r, 0));
+                            sum[c] += bm3dDot(p, p, mid) - 2 * prod0;
+                            sum[c + 4] += bm3dDot(r, r, mid) - 2 * prod1;
                         }
-                        if ((j == 1 || j == 4) && min(min(sum[0], sum[1]), min(sum[2], sum[3])) > limit) break;
+                        if (j == 1 || j == 4) {
+                            const unsigned lo = min(min(sum[0], sum[1]), min(sum[2], sum[3]));
+                            const unsigned hi = min(min(sum[4], sum[5]), min(sum[6], sum[7]));
+                            if (min(lo, hi) > limit) break;
+                        }
                     }
 #pragma unroll
-                    for (int c = 0; c < 4; c++) dist[c] = (float)sum[c];
+                    for (int c = 0; c < 8; c++) dist[c] = (float)sum[c];
                 } else {
                     // 部分SSDが全候補で上限を超えたら残りを省略する。
                     const float limit = fminf(threshold, distances[capacity - 1]);
@@ -276,7 +286,7 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
                     }
                 }
 #pragma unroll
-                for (int c = 0; c < 4; c++) {
+                for (int c = 0; c < candidates; c++) {
                     const float d = dist[c];
                     if (wx + c < -bmRange || wx + c > bmRange || d > threshold) continue;
                     // 下位17bitは探索順（履歴3bit、縦横各7bit）。同距離は先着優先。
@@ -359,7 +369,6 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
     int blockStep, int groupSize, float sigmaScaled) {
     extern __shared__ float stack[];
     __shared__ float weights[64];
-    __shared__ float estimate[wiener ? 512 : 1];
 
     const int rx = blockIdx.x * blockStep;
     const int ry = blockIdx.y * blockStep;
@@ -372,9 +381,12 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
     const float sigmaSq = sigmaScaled * sigmaScaled;
     float sum = 0.0f;
 
+    // 8枚ずつ2組のタイルを交互に使う。再利用までに別の組の変換で必ず同期する。
+    // 17枚以上のWienerで上書きされる組だけ、逆変換まで各スレッドで保持する。
+    float first[8], second[8];
     // Haarは8枚単位。最後の組の不足分はゼロで埋め、全員が同期に参加する。
     for (int offset = 0; offset < count; offset += 8) {
-        float *tile = stack + offset * 64;
+        float *tile = stack + (offset % 16) * 64;
         float noise[8] = { 0 };
         float clean[8] = { 0 };
         if (offset + n < count) {
@@ -401,13 +413,15 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
             }
         }
         bm3dTransformTile(tile, noise, n, line, false);
-        if (wiener) bm3dTransformTile(estimate, clean, n, line, false);
-
         // 各スレッドが同一周波数の係数を8枚分受け持つ。
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            noise[i] = tile[bm3dTileIndex(i, n, line)];
-            if (wiener) clean[i] = estimate[bm3dTileIndex(i, n, line)];
+        for (int i = 0; i < 8; i++) noise[i] = tile[bm3dTileIndex(i, n, line)];
+        if (wiener) {
+            // 原画の係数を読み終えてから、同じタイルで推定画像を変換する。
+            __syncthreads();
+            bm3dTransformTile(tile, clean, n, line, false);
+#pragma unroll
+            for (int i = 0; i < 8; i++) clean[i] = tile[bm3dTileIndex(i, n, line)];
         }
         float coeff[8], guideCoeff[8];
         bm3dHaar8(noise, coeff);
@@ -425,10 +439,17 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
                 sum += 1.0f;
             }
         }
-        // 次の組でestimateを再利用する前に、原画のbm3dTransformTile内で必ず同期する。
         bm3dIHaar8(coeff, noise);
+        if (wiener && !temporal && groupSize > 16 && offset + 16 < count) {
 #pragma unroll
-        for (int i = 0; i < 8; i++) tile[bm3dTileIndex(i, n, line)] = noise[i];
+            for (int i = 0; i < 8; i++) {
+                if (offset == 0) first[i] = noise[i];
+                else second[i] = noise[i];
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; i++) tile[bm3dTileIndex(i, n, line)] = noise[i];
+        }
     }
 
     // 重みは8枚ごとに分けず、全ブロックの係数から算出する。
@@ -446,7 +467,15 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
     const float wx = (total > 1e-12f) ? 1.0f / (sigmaSq * total) : 1.0f;
 
     for (int offset = 0; offset < count; offset += 8) {
-        float *tile = stack + offset * 64;
+        float *tile = stack + (offset % 16) * 64;
+        if (wiener && !temporal && groupSize > 16 && offset + 16 < count) {
+            // 保存分を専用タイルで逆変換する。2組目は前の列読み出し完了を待つ。
+            tile = stack + 16 * 64;
+            if (offset != 0) __syncthreads();
+#pragma unroll
+            for (int i = 0; i < 8; i++) tile[bm3dTileIndex(i, n, line)] = (offset == 0) ? first[i] : second[i];
+            __syncthreads();
+        }
         float v[8];
 #pragma unroll
         for (int i = 0; i < 8; i++) v[i] = tile[bm3dTileIndex(n, line, i)];
@@ -550,7 +579,7 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
     match(groupSize <= 8 ? kernelBm3dMatch<float, 8> : groupSize <= 16 ? kernelBm3dMatch<float, 16> : kernelBm3dMatch<float, 32>,
         basic, basicPitch, basicRing, basicRingPitch, basicSlotStride, groupSize, (float)distThreshold / 6.25f);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
-    kernelBm3dFilter<Type, temporal, true><<<gridFilter, blockRef, stackBytes(groupSize), stream>>>(
+    kernelBm3dFilter<Type, temporal, true><<<gridFilter, blockRef, stackBytes(min(groupSize, 24)), stream>>>(
         input->ptr[0], input->pitch[0], noisyRing, noisyRingPitch, noisySlotStride,
         basic, basicPitch, basicRing, basicRingPitch, basicSlotStride,
         ringCursor, ringRadius, width, height,
