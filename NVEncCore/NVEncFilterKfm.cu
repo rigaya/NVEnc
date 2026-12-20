@@ -2859,14 +2859,25 @@ __global__ void kernel_kfm_ucf_analyze_partial(
     if (x < noiseWidth4 && y < noiseHeight) {
         const int pitch4 = noisePitch / (int)sizeof(Type4);
         const int off = x + y * pitch4;
-        const int4 s0 = KfmVec4Traits<Type>::to_int4(((const Type4 *)noise0)[off]);
-        const int4 s1 = KfmVec4Traits<Type>::to_int4(((const Type4 *)noise1)[off]);
-        const int4 s2 = KfmVec4Traits<Type>::to_int4(((const Type4 *)noise2)[off]);
-        const int neutral = 1 << max(bitDepth - 1, 0);
-        sums[0] += kfm_ucf_hsum4u<Type>(kfm_i4_abs(kfm_i4_sub(s0, make_int4(neutral, neutral, neutral, neutral))));
-        sums[1] += kfm_ucf_hsum4u<Type>(kfm_i4_abs(kfm_i4_sub(s1, make_int4(neutral, neutral, neutral, neutral))));
-        sums[2] += kfm_ucf_hsum4u<Type>(kfm_i4_abs(kfm_i4_sub(s1, s0)));
-        sums[3] += kfm_ucf_hsum4u<Type>(kfm_i4_abs(kfm_i4_sub(s2, s1)));
+        if constexpr (sizeof(Type) == 1) {
+            const uint32_t s0 = ((const uint32_t *)noise0)[off];
+            const uint32_t s1 = ((const uint32_t *)noise1)[off];
+            const uint32_t s2 = ((const uint32_t *)noise2)[off];
+            const uint32_t neutral = 0x01010101u << (bitDepth - 1);
+            sums[0] += __vsadu4(s0, neutral);
+            sums[1] += __vsadu4(s1, neutral);
+            sums[2] += __vsadu4(s1, s0);
+            sums[3] += __vsadu4(s2, s1);
+        } else {
+            const int4 s0 = KfmVec4Traits<Type>::to_int4(((const Type4 *)noise0)[off]);
+            const int4 s1 = KfmVec4Traits<Type>::to_int4(((const Type4 *)noise1)[off]);
+            const int4 s2 = KfmVec4Traits<Type>::to_int4(((const Type4 *)noise2)[off]);
+            const int neutral = 1 << max(bitDepth - 1, 0);
+            sums[0] += kfm_ucf_hsum4u<Type>(kfm_i4_abs(kfm_i4_sub(s0, make_int4(neutral, neutral, neutral, neutral))));
+            sums[1] += kfm_ucf_hsum4u<Type>(kfm_i4_abs(kfm_i4_sub(s1, make_int4(neutral, neutral, neutral, neutral))));
+            sums[2] += kfm_ucf_hsum4u<Type>(kfm_i4_abs(kfm_i4_sub(s1, s0)));
+            sums[3] += kfm_ucf_hsum4u<Type>(kfm_i4_abs(kfm_i4_sub(s2, s1)));
+        }
     }
 
     if (x < diffWidth4 && y < diffHeight) {
