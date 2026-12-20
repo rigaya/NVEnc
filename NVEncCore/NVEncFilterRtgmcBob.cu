@@ -123,9 +123,17 @@ __global__ void kernel_rtgmc_bob(
     if (ix >= width || iy >= height) return;
 
     // 同じ行の4画素で補間係数を共有し、右端の端数だけ個別に書き込む。
-    auto value = ((iy & 1) == preservedParity)
-        ? bobRead4<Type>(pSrc, ix, iy, srcPitch, width, height)
-        : bobInterpolate<Type>(pSrc, ix, iy, srcPitch, width, height, preservedParity, phaseQuarter, max_val);
+    BobPixels<Type> value;
+    if ((iy & 1) == preservedParity) {
+        value = bobRead4<Type>(pSrc, ix, iy, srcPitch, width, height);
+        // 16bit格納の10/12bit入力ではコピー行にも元の上限処理を適用する。
+        if constexpr (sizeof(Type) > 1) {
+            #pragma unroll
+            for (int i = 0; i < 4; i++) value.v[i] = (Type)min((int)value.v[i], max_val);
+        }
+    } else {
+        value = bobInterpolate<Type>(pSrc, ix, iy, srcPitch, width, height, preservedParity, phaseQuarter, max_val);
+    }
     Type *row = (Type *)(pDst + iy * dstPitch);
     if (ix + 3 < width && ((uintptr_t)row % alignof(BobPixels<Type>)) == 0) {
         ((BobPixels<Type> *)row)[ix / 4] = value;
