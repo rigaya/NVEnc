@@ -466,7 +466,7 @@ protected:
     bool deriveTelecine24TimingAt(KfmSwitchTiming& timing, int n60, int total60, bool afterRff) const;
     int64_t sourceFrameDuration(const KfmCachedSource *source) const;
     struct KfmSourceSlot;
-    std::shared_ptr<CUFrameBuf> allocKfmSourceFrame(RGYFrameInfo info);
+    std::shared_ptr<CUFrameBuf> allocKfmSourceFrame(RGYFrameInfo info, uchar4 **clean);
     std::shared_ptr<KfmSourceSlot> acquireKfmSourceSlot(const RGYFrameInfo& sourceInfo);
     RGY_ERR retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slot, cudaStream_t stream);
     void collectRetiredKfmSourceSlots();
@@ -562,7 +562,7 @@ protected:
         std::shared_ptr<CUFrameBuf> paddedFrame;
         std::shared_ptr<CUFrameBuf> sourceFrame;
         RGYCudaEvent readyEvent;
-        std::unique_ptr<CUMemBuf> clean;
+        uchar4 *clean = nullptr; // paddedFrameと同じ領域に確保した判定値
         RGYCudaEvent cleanReady;
 
         KfmSourceSlot() : paddedFrame(), sourceFrame(), readyEvent() {};

@@ -1051,7 +1051,7 @@ std::shared_ptr<CUFrameBuf> NVEncFilterKfm::acquireKfmFrame(const RGYFrameInfo& 
     return frame;
 }
 
-std::shared_ptr<CUFrameBuf> NVEncFilterKfm::allocKfmSourceFrame(RGYFrameInfo info) {
+std::shared_ptr<CUFrameBuf> NVEncFilterKfm::allocKfmSourceFrame(RGYFrameInfo info, uchar4 **clean) {
     int deviceId = 0;
     int textureAlignment = 0;
     int texturePitchAlignment = 0;
@@ -1077,6 +1077,15 @@ std::shared_ptr<CUFrameBuf> NVEncFilterKfm::allocKfmSourceFrame(RGYFrameInfo inf
     }
     frameBytes = ALIGN(frameBytes, (size_t)textureAlignment);
 
+    // 判定値も入力と同じ寿命なので、フレームごとの追加確保を避ける。
+    // 一括確保が使えない場合は判定値の保存を省略し、スーパー画像を直接計算する。
+    const size_t cleanOffset = frameBytes;
+    const int height = info.height - 2 * KFM_SOURCE_VPAD;
+    if (clean && info.csp == RGY_CSP_YV12 && info.width >= 16 && height >= 16 && !(info.width & 7) && !(height & 7)) {
+        const size_t sizeY = (size_t)(info.width >> 2) * (height >> 2);
+        frameBytes = ALIGN(frameBytes + sizeY * 3 / 2 * sizeof(uchar4), (size_t)textureAlignment);
+    }
+
     // WDDMでは確保単位の端数が積み重なるため、複数フレームの全平面を同じ領域に詰める。
     constexpr size_t framesPerSlab = 8;
     if (!m_kfmSourceSlab || m_kfmSourceSlabUsed + frameBytes > m_kfmSourceSlab->nSize - (textureAlignment - 1)) {
@@ -1093,6 +1102,7 @@ std::shared_ptr<CUFrameBuf> NVEncFilterKfm::allocKfmSourceFrame(RGYFrameInfo inf
     for (int i = 0; i < planes; i++) {
         info.ptr[i] = base + offsets[i];
     }
+    if (clean && cleanOffset < frameBytes) *clean = reinterpret_cast<uchar4 *>(base + cleanOffset);
     m_kfmSourceSlabUsed += frameBytes;
     return std::shared_ptr<CUFrameBuf>(new CUFrameBuf(info), [slab = m_kfmSourceSlab](CUFrameBuf *frame) {
         frame->releasePtr();
@@ -1120,7 +1130,11 @@ std::shared_ptr<NVEncFilterKfm::KfmSourceSlot> NVEncFilterKfm::acquireKfmSourceS
 
     auto paddedInfo = sourceInfo;
     paddedInfo.height += KFM_SOURCE_VPAD * 2;
-    auto paddedFrame = allocKfmSourceFrame(paddedInfo);
+    auto slot = std::make_shared<KfmSourceSlot>();
+    const auto prm = std::dynamic_pointer_cast<NVEncFilterParamKfm>(m_param);
+    const bool cacheClean = prm && (prm->kfm.mode == VppKfmMode::VFR || prm->kfm.mode == VppKfmMode::P24)
+        && prm->kfm.timing != VppKfmTiming::Strict && kfmUseFusedCleanSuper();
+    auto paddedFrame = allocKfmSourceFrame(paddedInfo, cacheClean ? &slot->clean : nullptr);
     if (!paddedFrame) {
         return nullptr;
     }
@@ -1152,7 +1166,6 @@ std::shared_ptr<NVEncFilterKfm::KfmSourceSlot> NVEncFilterKfm::acquireKfmSourceS
             delete frame;
         });
 
-    auto slot = std::make_shared<KfmSourceSlot>();
     slot->paddedFrame = paddedFrame;
     slot->sourceFrame = sourceFrame;
     return slot;
@@ -4629,8 +4642,8 @@ RGY_ERR NVEncFilterKfm::renderCleanSuperFields(RGYFrameInfo *pOutputFrame, int f
         if (first != last) waits.push_back(last->cleanReady);
         auto sts = kfmWaitEvents(stream, waits);
         if (sts != RGY_ERR_NONE) return sts;
-        sts = run_kfm_clean_super_cached(pOutputFrame, (const uchar4 *)first->clean->ptr,
-            firstSuperField == lastSuperField ? nullptr : (const uchar4 *)last->clean->ptr, firstSuperField & 1, stream);
+        sts = run_kfm_clean_super_cached(pOutputFrame, first->clean,
+            firstSuperField == lastSuperField ? nullptr : last->clean, firstSuperField & 1, stream);
         if (sts != RGY_ERR_NONE) return sts;
         sts = kfmRecordEvent(stream, &prevEvent);
         if (sts != RGY_ERR_NONE) return sts;
@@ -7020,8 +7033,6 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
         return sts;
     }
     std::array<KfmSourceSlot *, KFM_FMCOUNT_PAIRS> written = {};
-    // 保持数が無制限のモードでは追加メモリも際限なく増えるので保存しない。
-    const bool cacheClean = kfmUseFusedCleanSuper() && sourceCacheLimit() != std::numeric_limits<size_t>::max();
     for (int pair = firstPair; pair < KFM_FMCOUNT_PAIRS; pair++) {
         const auto csp = src[pair + 1]->frame->frame.csp;
         const bool interleavedUV = kfmCspHasInterleavedUV(csp);
@@ -7033,14 +7044,9 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
         auto *slot = center.slot.get();
         uchar4 *clean = nullptr;
         // 前後がクランプされず、色差も4画素単位で処理できる場合だけ保存する。
-        if (cacheClean && slot && !slot->cleanReady() && csp == RGY_CSP_YV12
-            && frame.width >= 16 && frame.height >= 16 && !(frame.width & 7) && !(frame.height & 7)
+        if (slot && slot->clean && !slot->cleanReady()
             && src[pair]->sourceIndex == center.sourceIndex - 1 && src[pair + 2]->sourceIndex == center.sourceIndex + 1) {
-            if (!slot->clean) {
-                auto buf = std::make_unique<CUMemBuf>(sizeY * 3 / 2 * sizeof(uchar4), "KFM clean");
-                if (buf->alloc() == RGY_ERR_NONE) slot->clean = std::move(buf);
-            }
-            if (slot->clean) clean = (uchar4 *)slot->clean->ptr;
+            clean = slot->clean;
         }
         for (int iplane = 0; iplane < targetPlanes; iplane++) {
             const bool interleavedChroma = interleavedUV && iplane > 0;
