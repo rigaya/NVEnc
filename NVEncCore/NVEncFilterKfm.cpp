@@ -7030,7 +7030,19 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
         return sts;
     }
 
-    for (int pair = pending.reusePrevious ? 4 : 0; pair < KFM_FMCOUNT_PAIRS; pair++) {
+    // 連続する組は入力2枚を共有する。全プレーンを同じストリームで処理するので入力ごとに1度だけ待つ。
+    const int firstPair = pending.reusePrevious ? 4 : 0;
+    std::vector<RGYCudaEvent> countWaitEvents;
+    for (int i = firstPair; i < KFM_FMCOUNT_SOURCE_FRAMES; i++) {
+        if (src[i]->event() != nullptr) {
+            countWaitEvents.push_back(src[i]->event);
+        }
+    }
+    sts = kfmWaitEvents(stream, countWaitEvents);
+    if (sts != RGY_ERR_NONE) {
+        return sts;
+    }
+    for (int pair = firstPair; pair < KFM_FMCOUNT_PAIRS; pair++) {
         const auto csp = src[pair + 1]->frame->frame.csp;
         const bool interleavedUV = kfmCspHasInterleavedUV(csp);
         const int targetPlanes = (RGY_CSP_PLANES[csp] >= 3) ? 3 : (interleavedUV ? 3 : 1);
@@ -7056,21 +7068,6 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
             const int gridHeight = prevSrc0.height >> 2;
             if (gridWidth < 2 || gridHeight < 2) {
                 continue;
-            }
-
-            std::vector<RGYCudaEvent> countWaitEvents;
-            if (src[pair + 0]->event() != nullptr) {
-                countWaitEvents.push_back(src[pair + 0]->event);
-            }
-            if (src[pair + 1]->event() != nullptr) {
-                countWaitEvents.push_back(src[pair + 1]->event);
-            }
-            if (src[pair + 2]->event() != nullptr) {
-                countWaitEvents.push_back(src[pair + 2]->event);
-            }
-            sts = kfmWaitEvents(stream, countWaitEvents);
-            if (sts != RGY_ERR_NONE) {
-                return sts;
             }
 
             const bool chroma = iplane > 0;
