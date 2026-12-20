@@ -2141,6 +2141,11 @@ RGY_ERR NVEncFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const 
 
         for (size_t inode = 0; inode < plan.nodes.size(); inode++) {
             const auto &node = plan.nodes[inode];
+            // 最終段だけ出力先を差し替え、中間段とダンプの参照先は維持する。
+            if (inode + 1 == plan.nodes.size()) {
+                if (node.kind == RtgmcRetouchNodeKind::DetailBoost) curDst = pOutputFrame;
+                else altDst = pOutputFrame;
+            }
             switch (node.kind) {
             case RtgmcRetouchNodeKind::DetailBoost: {
             const bool mergeDetailLine = enableDetailLineMerge
@@ -2152,6 +2157,7 @@ RGY_ERR NVEncFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const 
                 && inode + 1 < plan.nodes.size()
                 && plan.nodes[inode + 1].kind == RtgmcRetouchNodeKind::EdgeNarrowCorrection;
             if (mergeDetailLine) {
+                if (inode + 2 == plan.nodes.size()) curDst = pOutputFrame;
                 auto err = launchDetailBoostEdgeNarrowFused(curDst, pInputFrame, iplane, waitHere);
                 if (err != RGY_ERR_NONE) {
                     return err;
@@ -2394,10 +2400,9 @@ RGY_ERR NVEncFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const 
             }
         }
 
-        const auto &copyWait = (curFrame == pInputFrame) ? waitHere : std::vector<RGYCudaEvent>();
-        auto err = launchCopy(pOutputFrame, curFrame, iplane, copyWait, (iplane == planes - 1) ? event : nullptr);
-        if (err != RGY_ERR_NONE) {
-            return err;
+        if (iplane == planes - 1) {
+            auto err = rtgmcRetouchRecordEvent(stream, event);
+            if (err != RGY_ERR_NONE) return err;
         }
     }
 
