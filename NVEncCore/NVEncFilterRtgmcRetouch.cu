@@ -865,33 +865,40 @@ __global__ void kernel_rtgmc_retouch_detail_boost_ref_blur_tile(
     const int x0 = blockIdx.x * RTGMC_RETOUCH_TILE_W;
     const int y0 = blockIdx.y * RTGMC_RETOUCH_TILE_H;
     const uint8_t *srcPtr = (const uint8_t *)src;
-    // detailRef[iy][ix] = detail_ref (x0-1+ix, y0-1+iy)。座標のclampは関数内で行う。
-    for (int iy = ly; iy < RTGMC_RETOUCH_TILE_H + 2; iy += RTGMC_RETOUCH_TILE_LOCAL_Y) {
-        for (int ix = lx; ix < RTGMC_RETOUCH_TILE_W + 2; ix += RTGMC_RETOUCH_TILE_W) {
-            detailRef[iy][ix] = rtgmc_retouch_detail_ref_value<Type>(srcPtr, x0 - 1 + ix, y0 - 1 + iy, srcPitch, width, height, PRECISE, maxVal);
+    // 各スレッドが連続行を担当し、縦3画素のうち上下の窓で重なる2画素を再利用する。
+    constexpr int rows = RTGMC_RETOUCH_TILE_H / RTGMC_RETOUCH_TILE_LOCAL_Y;
+    static_assert(rows * RTGMC_RETOUCH_TILE_LOCAL_Y == RTGMC_RETOUCH_TILE_H);
+    for (int ix = lx; ix < RTGMC_RETOUCH_TILE_W + 2; ix += RTGMC_RETOUCH_TILE_W) {
+        const int px = x0 - 1 + ix;
+        const int start = ly * rows;
+        const int end = start + rows + (ly == RTGMC_RETOUCH_TILE_LOCAL_Y - 1 ? 2 : 0);
+        int upper = rtgmc_retouch_read_pix<Type>(srcPtr, px, y0 - 2 + start, srcPitch, width, height);
+        int center = rtgmc_retouch_read_pix<Type>(srcPtr, px, y0 - 1 + start, srcPitch, width, height);
+        for (int iy = start; iy < end; iy++) {
+            const int lower = rtgmc_retouch_read_pix<Type>(srcPtr, px, y0 + iy, srcPitch, width, height);
+            // 中央値を除いた2画素の和は最小値と最大値の和に等しい。
+            const int value = (min(min(upper, center), lower) + max(max(upper, center), lower) + 1) >> 1;
+            detailRef[iy][ix] = PRECISE ? rtgmc_retouch_precise_clamp_value(value, center, maxVal) : value;
+            upper = center;
+            center = lower;
         }
     }
     __syncthreads();
     const int x = x0 + lx;
-    if (x >= width) {
-        return;
-    }
-    for (int iy = ly; iy < RTGMC_RETOUCH_TILE_H; iy += RTGMC_RETOUCH_TILE_LOCAL_Y) {
+    if (x >= width) return;
+    const auto horizontal = [&](int r) {
+        return detailRef[r][lx] + 2 * detailRef[r][lx + 1] + detailRef[r][lx + 2];
+    };
+    int h0 = horizontal(ly * rows), h1 = horizontal(ly * rows + 1);
+    for (int iy = ly * rows; iy < (ly + 1) * rows; iy++) {
         const int y = y0 + iy;
-        if (y >= height) {
-            break;
-        }
+        if (y >= height) break;
         const int srcPix = rtgmc_retouch_read_pix<Type>(srcPtr, x, y, srcPitch, width, height);
-        int blurPix;
-        if (x <= 0 || y <= 0 || x >= width - 1 || y >= height - 1) {
-            blurPix = detailRef[iy + 1][lx + 1];
-        } else {
-            const int sum =
-                detailRef[iy][lx] + 2 * detailRef[iy][lx + 1] + detailRef[iy][lx + 2] +
-                2 * detailRef[iy + 1][lx] + 4 * detailRef[iy + 1][lx + 1] + 2 * detailRef[iy + 1][lx + 2] +
-                detailRef[iy + 2][lx] + 2 * detailRef[iy + 2][lx + 1] + detailRef[iy + 2][lx + 2];
-            blurPix = (sum + 8) >> 4;
-        }
+        const int h2 = horizontal(iy + 2);
+        const int blurPix = (x <= 0 || y <= 0 || x >= width - 1 || y >= height - 1)
+            ? detailRef[iy + 1][lx + 1] : ((h0 + 2 * h1 + h2 + 8) >> 4);
+        h0 = h1;
+        h1 = h2;
         const float value = (float)srcPix + (float)(srcPix - blurPix) * detailGain;
         rtgmc_retouch_write_pix<Type>((uint8_t *)dst, x, y, dstPitch, rtgmc_retouch_round_clamp(value, maxVal), maxVal);
     }
