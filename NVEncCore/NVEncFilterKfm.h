@@ -61,7 +61,7 @@ public:
     virtual tstring print() const override;
 };
 
-RGY_ERR run_kfm_copy_frame(RGYFrameInfo *dst, const RGYFrameInfo *src, cudaStream_t stream);
+RGY_ERR run_kfm_copy_frame(RGYFrameInfo *dst, const RGYFrameInfo *src, cudaStream_t stream, RGYFrameInfo *padded = nullptr);
 RGY_ERR run_kfm_pad_plane(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, int vpad, cudaStream_t stream);
 RGY_ERR run_kfm_padv_inplace_plane(RGYFrameInfo *pFrame, int srcHeight, int vpad, cudaStream_t stream);
 RGY_ERR run_kfm_init_fmcount(RGYKFM::FMCount *dst, cudaStream_t stream);
@@ -384,8 +384,6 @@ protected:
     bool stageDumpRequested(int frame24Index) const;
     RGY_ERR dumpStageFrame(const char *stage, const RGYFrameInfo *frame, int frame24Index,
         cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events);
-    RGY_ERR padSourceFrame(RGYFrameInfo *pPaddedFrame, const RGYFrameInfo *pSourceFrame,
-        cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event, bool sourceInPaddedFrame = false);
     RGY_ERR cacheSourceFrame(const RGYFrameInfo *frame, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events);
     RGY_ERR runDeint60Branch(const RGYFrameInfo *frame, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, int *cachedFrames = nullptr);
     RGY_ERR drainDeint60Branch(cudaStream_t stream, int *cachedFrames = nullptr);

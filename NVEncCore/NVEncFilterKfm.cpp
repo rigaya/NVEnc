@@ -1641,47 +1641,6 @@ RGY_ERR NVEncFilterKfm::initNrFilter(const std::shared_ptr<NVEncFilterParamKfm>&
     return RGY_ERR_NONE;
 }
 
-RGY_ERR NVEncFilterKfm::padSourceFrame(RGYFrameInfo *pPaddedFrame, const RGYFrameInfo *pSourceFrame,
-    cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event, bool sourceInPaddedFrame) {
-    if (!pPaddedFrame || !pSourceFrame) {
-        return RGY_ERR_INVALID_CALL;
-    }
-    if (pPaddedFrame->csp != pSourceFrame->csp || pPaddedFrame->width != pSourceFrame->width) {
-        return RGY_ERR_INVALID_PARAM;
-    }
-
-    auto sts = kfmWaitEvents(stream, wait_events);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    const auto planes = RGY_CSP_PLANES[pPaddedFrame->csp];
-    for (int iplane = 0; iplane < planes; iplane++) {
-        auto dst = getPlane(pPaddedFrame, (RGY_PLANE)iplane);
-        const auto src = getPlane(pSourceFrame, (RGY_PLANE)iplane);
-        const int vpad = (dst.height - src.height) >> 1;
-        if (dst.width != src.width || dst.height != src.height + vpad * 2 || vpad <= 0) {
-            AddMessage(RGY_LOG_ERROR, _T("invalid KFM padded source plane size (plane %d, src %dx%d, dst %dx%d).\n"),
-                iplane, src.width, src.height, dst.width, dst.height);
-            return RGY_ERR_INVALID_PARAM;
-        }
-        sts = sourceInPaddedFrame
-            ? run_kfm_padv_inplace_plane(&dst, src.height, vpad, stream)
-            : run_kfm_pad_plane(&dst, &src, vpad, stream);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at %s (plane %d): %s.\n"), sourceInPaddedFrame ? _T("kernel_kfm_padv_inplace") : _T("kernel_kfm_pad"), iplane, get_err_mes(sts));
-            return sts;
-        }
-    }
-    sts = kfmRecordEvent(stream, event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    copyFramePropWithoutRes(pPaddedFrame, pSourceFrame);
-    kfmEraseRtgmcSearchLumaFrameData(pPaddedFrame);
-    pPaddedFrame->picstruct = RGY_PICSTRUCT_FRAME;
-    return RGY_ERR_NONE;
-}
-
 RGY_ERR NVEncFilterKfm::cacheSourceFrame(const RGYFrameInfo *frame, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events) {
     if (!frame || !frame->ptr[0]) {
         return RGY_ERR_NONE;
@@ -1711,7 +1670,7 @@ RGY_ERR NVEncFilterKfm::cacheSourceFrame(const RGYFrameInfo *frame, cudaStream_t
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    sts = run_kfm_copy_frame(&entry.frame->frame, frame, stream);
+    sts = run_kfm_copy_frame(&entry.frame->frame, frame, stream, &entry.paddedFrame->frame);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to cache KFM source frame: %s.\n"), get_err_mes(sts));
         return sts;
@@ -1730,15 +1689,9 @@ RGY_ERR NVEncFilterKfm::cacheSourceFrame(const RGYFrameInfo *frame, cudaStream_t
         return sts;
     }
 
-    auto padWaitEvents = wait_events;
-    if (cachedEntry.event() != nullptr) {
-        padWaitEvents.push_back(cachedEntry.event);
-    }
-    sts = padSourceFrame(&cachedEntry.paddedFrame->frame, &cachedEntry.frame->frame, stream, padWaitEvents, &cachedEntry.paddedEvent, true);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to pad KFM source frame: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
+    cachedEntry.paddedEvent = cachedEntry.event;
+    copyFramePropWithoutRes(&cachedEntry.paddedFrame->frame, &cachedEntry.frame->frame);
+    cachedEntry.paddedFrame->frame.picstruct = RGY_PICSTRUCT_FRAME;
     writeFrameInfoDump("source-pad", &cachedEntry.paddedFrame->frame);
 
     sts = trimSourceCache(stream);

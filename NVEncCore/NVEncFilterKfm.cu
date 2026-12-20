@@ -43,13 +43,25 @@ struct KfmCopyPlanes {
     int pitch[3];
 };
 
-__global__ void kernel_kfm_copy_frame(KfmCopyPlanes dst, KfmCopyPlanes src, int width16, int height) {
+template<bool pad>
+__global__ void kernel_kfm_copy_frame(KfmCopyPlanes dst, KfmCopyPlanes src, int width16, int height, int vpad) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width16 || y >= height + height / 2) return;
     const auto copy = [&](int plane, int column, int row) {
-        ((uint4 *)(dst.ptr[plane] + row * dst.pitch[plane]))[column] =
-            ((const uint4 *)(src.ptr[plane] + row * src.pitch[plane]))[column];
+        const auto value = ((const uint4 *)(src.ptr[plane] + row * src.pitch[plane]))[column];
+        ((uint4 *)(dst.ptr[plane] + row * dst.pitch[plane]))[column] = value;
+        if constexpr (pad) {
+            // コピー先は余白を除いたビュー。端の行だけ同じ値を親フレームの余白にも書く。
+            const int rows = height >> (plane != 0);
+            const int margin = vpad >> (plane != 0);
+            if (row < margin) {
+                ((uint4 *)(dst.ptr[plane] + (-1 - row) * dst.pitch[plane]))[column] = value;
+            }
+            if (row >= rows - margin) {
+                ((uint4 *)(dst.ptr[plane] + (2 * rows - 1 - row) * dst.pitch[plane]))[column] = value;
+            }
+        }
     };
     if (y < height) {
         copy(0, x, y);
@@ -60,18 +72,30 @@ __global__ void kernel_kfm_copy_frame(KfmCopyPlanes dst, KfmCopyPlanes src, int 
     }
 }
 
-RGY_ERR run_kfm_copy_frame(RGYFrameInfo *dst, const RGYFrameInfo *src, cudaStream_t stream) {
+RGY_ERR run_kfm_copy_frame(RGYFrameInfo *dst, const RGYFrameInfo *src, cudaStream_t stream, RGYFrameInfo *padded) {
+    const auto fallback = [&]() {
+        auto sts = copyFrameAsync(dst, src, stream);
+        if (padded && sts == RGY_ERR_NONE) {
+            for (int i = 0; i < RGY_CSP_PLANES[dst->csp]; i++) {
+                auto plane = getPlane(padded, (RGY_PLANE)i);
+                const int height = getPlane(dst, (RGY_PLANE)i).height;
+                sts = run_kfm_padv_inplace_plane(&plane, height, (plane.height - height) / 2, stream);
+                if (sts != RGY_ERR_NONE) break;
+            }
+        }
+        return sts;
+    };
     if (dst->csp != RGY_CSP_YV12 || src->csp != dst->csp || dst->width != src->width || dst->height != src->height
         || dst->mem_type != RGY_MEM_TYPE_GPU || src->mem_type != RGY_MEM_TYPE_GPU || dst->singleAlloc || src->singleAlloc
         || (dst->width & 31) || (dst->height & 1)) {
-        return copyFrameAsync(dst, src, stream);
+        return fallback();
     }
     KfmCopyPlanes in, out;
     for (int i = 0; i < 3; i++) {
         const int width = dst->width >> (i > 0);
         if (!dst->ptr[i] || !src->ptr[i] || dst->pitch[i] < width || src->pitch[i] < width
             || (((uintptr_t)dst->ptr[i] | (uintptr_t)src->ptr[i] | dst->pitch[i] | src->pitch[i]) & 15)) {
-            return copyFrameAsync(dst, src, stream);
+            return fallback();
         }
         in.ptr[i] = src->ptr[i];
         in.pitch[i] = src->pitch[i];
@@ -80,7 +104,12 @@ RGY_ERR run_kfm_copy_frame(RGYFrameInfo *dst, const RGYFrameInfo *src, cudaStrea
     }
     const dim3 block(32, 8);
     const dim3 grid(divCeil(dst->width / 16, block.x), divCeil(dst->height * 3 / 2, block.y));
-    kernel_kfm_copy_frame<<<grid, block, 0, stream>>>(out, in, dst->width / 16, dst->height);
+    if (padded) {
+        const int vpad = (padded->height - dst->height) / 2;
+        kernel_kfm_copy_frame<true><<<grid, block, 0, stream>>>(out, in, dst->width / 16, dst->height, vpad);
+    } else {
+        kernel_kfm_copy_frame<false><<<grid, block, 0, stream>>>(out, in, dst->width / 16, dst->height, 0);
+    }
     return err_to_rgy(cudaGetLastError());
 }
 
