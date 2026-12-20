@@ -1112,6 +1112,7 @@ std::shared_ptr<NVEncFilterKfm::KfmSourceSlot> NVEncFilterKfm::acquireKfmSourceS
         auto slot = std::move(*pooled);
         m_kfmSourceSlotFree.erase(pooled);
         slot->readyEvent.reset();
+        slot->cleanReady.reset();
         slot->sourceFrame->frame.dataList.clear();
         slot->paddedFrame->frame.dataList.clear();
         return slot;
@@ -4619,7 +4620,33 @@ RGY_ERR NVEncFilterKfm::renderCleanSuperFields(RGYFrameInfo *pOutputFrame, int f
 
     const bool useFusedCleanSuper = kfmUseFusedCleanSuper();
 
-    for (int iplane = 0; iplane < targetPlanes; iplane++) {
+    // 1～2フィールドの全入力が保存済みなら、3プレーンの合成を1回で済ませる。
+    const auto cached = [&](int field) -> const KfmSourceSlot * {
+        const int index = kfmFloorDiv2(field);
+        const auto *cur = sourceAt(index);
+        if (!cur || !cur->slot || !cur->slot->cleanReady() || cur->sourceIndex != index
+            || cur->frame->frame.width != pOutputFrame->width * 2 || cur->frame->frame.height != pOutputFrame->height * 4) return nullptr;
+        const auto *prev = sourceAt(index - 1);
+        const auto *next = sourceAt(index + 1);
+        return (prev && prev->sourceIndex == index - 1 && next && next->sourceIndex == index + 1) ? cur->slot.get() : nullptr;
+    };
+    const auto *first = useFusedCleanSuper && pOutputFrame->csp == RGY_CSP_YV12 && lastSuperField - firstSuperField <= 1
+        ? cached(firstSuperField) : nullptr;
+    const auto *last = first && firstSuperField != lastSuperField ? cached(lastSuperField) : first;
+    if (first && last) {
+        auto waits = wait_events;
+        waits.push_back(first->cleanReady);
+        if (first != last) waits.push_back(last->cleanReady);
+        auto sts = kfmWaitEvents(stream, waits);
+        if (sts != RGY_ERR_NONE) return sts;
+        sts = run_kfm_clean_super_cached(pOutputFrame, (const uchar4 *)first->clean->ptr,
+            firstSuperField == lastSuperField ? nullptr : (const uchar4 *)last->clean->ptr, firstSuperField & 1, stream);
+        if (sts != RGY_ERR_NONE) return sts;
+        sts = kfmRecordEvent(stream, &prevEvent);
+        if (sts != RGY_ERR_NONE) return sts;
+    }
+    const int remainingPlanes = first && last ? 0 : targetPlanes;
+    for (int iplane = 0; iplane < remainingPlanes; iplane++) {
         const bool interleavedChroma = interleavedUV && iplane > 0;
         const auto plane = interleavedChroma ? RGY_PLANE_U : (RGY_PLANE)iplane;
         auto dst = getPlane(pOutputFrame, plane);
@@ -7042,11 +7069,29 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
+    std::array<KfmSourceSlot *, KFM_FMCOUNT_PAIRS> written = {};
+    // 保持数が無制限のモードでは追加メモリも際限なく増えるので保存しない。
+    const bool cacheClean = kfmUseFusedCleanSuper() && sourceCacheLimit() != std::numeric_limits<size_t>::max();
     for (int pair = firstPair; pair < KFM_FMCOUNT_PAIRS; pair++) {
         const auto csp = src[pair + 1]->frame->frame.csp;
         const bool interleavedUV = kfmCspHasInterleavedUV(csp);
         const int targetPlanes = (RGY_CSP_PLANES[csp] >= 3) ? 3 : (interleavedUV ? 3 : 1);
         const int countParity = kfmFrameParity(&src[3]->frame->frame);
+        const auto& center = *src[pair + 1];
+        const auto& frame = center.frame->frame;
+        const size_t sizeY = (size_t)(frame.width >> 2) * (frame.height >> 2);
+        auto *slot = center.slot.get();
+        uchar4 *clean = nullptr;
+        // 前後がクランプされず、色差も4画素単位で処理できる場合だけ保存する。
+        if (cacheClean && slot && !slot->cleanReady() && csp == RGY_CSP_YV12
+            && frame.width >= 16 && frame.height >= 16 && !(frame.width & 7) && !(frame.height & 7)
+            && src[pair]->sourceIndex == center.sourceIndex - 1 && src[pair + 2]->sourceIndex == center.sourceIndex + 1) {
+            if (!slot->clean) {
+                auto buf = std::make_unique<CUMemBuf>(sizeY * 3 / 2 * sizeof(uchar4), "KFM clean");
+                if (buf->alloc() == RGY_ERR_NONE) slot->clean = std::move(buf);
+            }
+            if (slot->clean) clean = (uchar4 *)slot->clean->ptr;
+        }
         for (int iplane = 0; iplane < targetPlanes; iplane++) {
             const bool interleavedChroma = interleavedUV && iplane > 0;
             const auto plane = interleavedChroma ? RGY_PLANE_U : (RGY_PLANE)iplane;
@@ -7057,6 +7102,7 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
             const auto curSrc0 = prevSrc1;
             const auto curSrc1 = getPlane(&src[pair + 2]->frame->frame, plane);
             if (!prevSrc0.ptr[0] || !prevSrc1.ptr[0] || !curSrc1.ptr[0]) {
+                clean = nullptr;
                 continue;
             }
             if (prevSrc0.width != prevSrc1.width || prevSrc0.height != prevSrc1.height
@@ -7067,6 +7113,7 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
             const int gridWidth = (prevSrc0.width / pixelStep) >> 2;
             const int gridHeight = prevSrc0.height >> 2;
             if (gridWidth < 2 || gridHeight < 2) {
+                clean = nullptr;
                 continue;
             }
 
@@ -7085,13 +7132,13 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
                 countParity,
                 pixelStep, pixelOffset,
                 threshMove, threshShima, threshShima * 3, cleanThresh,
-                stream);
+                (clean && iplane > 0) ? clean + sizeY + (iplane - 1) * (sizeY / 4) : clean, stream);
             if (sts != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_analyze_count_cmflags_clean (pair %d, plane %d): %s.\n"), pair, iplane, get_err_mes(sts));
                 return sts;
             }
         }
-
+        if (clean) written[pair] = slot;
     }
     sts = err_to_rgy(cudaMemcpyAsync(pending.countBuf->ptrHost, pending.countBuf->ptrDevice, countBytes, cudaMemcpyDeviceToHost, stream));
     if (sts != RGY_ERR_NONE) {
@@ -7101,6 +7148,9 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
     sts = kfmRecordEvent(stream, &pending.event);
     if (sts != RGY_ERR_NONE) {
         return sts;
+    }
+    for (auto *slot : written) {
+        if (slot) slot->cleanReady = pending.event;
     }
     m_pendingFMCounts.push_back(std::move(pending));
     return RGY_ERR_NONE;

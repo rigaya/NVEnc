@@ -408,7 +408,7 @@ __global__ void kernel_kfm_analyze_count_cmflags_clean(
     const int threshM,
     const int threshS,
     const int threshLS,
-    const int cleanThresh) {
+    const int cleanThresh, uchar4 *clean) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
@@ -427,6 +427,10 @@ __global__ void kernel_kfm_analyze_count_cmflags_clean(
     vals[1] = curField1;
     if (curField0.y <= cleanThresh && vals[1].y <= cleanThresh) {
         vals[1].x = 0;
+    }
+
+    if (clean) {
+        clean[y * (width + 1) + x] = make_uchar4(vals[0].x, vals[0].y, vals[1].x, vals[1].y);
     }
 
     for (int i = 0; i < 2; ++i) {
@@ -472,7 +476,7 @@ static RGY_ERR launch_kfm_analyze_count_cmflags_clean_t(
     int threshS,
     int threshLS,
     int cleanThresh,
-    cudaStream_t stream) {
+    uchar4 *clean, cudaStream_t stream) {
     const dim3 block(KFM_PAD_BLOCK_X, KFM_PAD_BLOCK_Y);
     const dim3 grid(divCeil(width, (int)block.x), divCeil(height, (int)block.y));
     kernel_kfm_analyze_count_cmflags_clean<Type><<<grid, block, 0, stream>>>(
@@ -495,7 +499,7 @@ static RGY_ERR launch_kfm_analyze_count_cmflags_clean_t(
         threshM,
         threshS,
         threshLS,
-        cleanThresh);
+        cleanThresh, clean);
     return err_to_rgy(cudaGetLastError());
 }
 
@@ -517,16 +521,58 @@ RGY_ERR run_kfm_analyze_count_cmflags_clean(
     int threshS,
     int threshLS,
     int cleanThresh,
-    cudaStream_t stream) {
+    uchar4 *clean, cudaStream_t stream) {
     if (!dst || !prevSrc0 || !prevSrc1 || !curSrc0 || !curSrc1) {
         return RGY_ERR_INVALID_CALL;
     }
     if (RGY_CSP_BIT_DEPTH[prevSrc0->csp] > 8) {
         return launch_kfm_analyze_count_cmflags_clean_t<uint16_t>(dst, dstOffset, prevSrc0, prevSrc1, curSrc0, curSrc1, width, height,
-            prevParity, curParity, countParity, pixelStep, pixelOffset, threshM, threshS, threshLS, cleanThresh, stream);
+            prevParity, curParity, countParity, pixelStep, pixelOffset, threshM, threshS, threshLS, cleanThresh, clean, stream);
     }
     return launch_kfm_analyze_count_cmflags_clean_t<uint8_t>(dst, dstOffset, prevSrc0, prevSrc1, curSrc0, curSrc1, width, height,
-        prevParity, curParity, countParity, pixelStep, pixelOffset, threshM, threshS, threshLS, cleanThresh, stream);
+        prevParity, curParity, countParity, pixelStep, pixelOffset, threshM, threshS, threshLS, cleanThresh, clean, stream);
+}
+
+// FMCountでクリーニング済みの偶数・奇数フィールドを、そのままスーパー画像へ展開する。
+// Yの後ろにU、Vの順で格納し、先頭行と先頭列は直接計算時と同じくゼロにする。
+__global__ void kernel_kfm_clean_super_cached(KfmCopyPlanes dst, const uchar4 *first, const uchar4 *second,
+    int parity, int widthPairs, int height) {
+    const int tx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ty = blockIdx.y * blockDim.y + threadIdx.y;
+    if (tx >= widthPairs || ty >= height + height / 2) return;
+    const int plane = ty < height ? 0 : (tx < widthPairs / 2 ? 1 : 2);
+    const int x = plane == 2 ? tx - widthPairs / 2 : tx;
+    const int y = plane ? ty - height : ty;
+    const int sizeY = widthPairs * height;
+    const int base = plane ? sizeY + (plane - 1) * (sizeY / 4) : 0;
+    uchar2 v = make_uchar2(0, 0);
+    if (x && y) {
+        const int pos = base + (y - 1) * (widthPairs >> (plane != 0)) + x - 1;
+        const uchar4 a = first[pos];
+        v = parity ? make_uchar2(a.z, a.w) : make_uchar2(a.x, a.y);
+        if (second) {
+            const uchar4 b = second[pos];
+            v.x = max(v.x, parity ? b.x : b.z);
+            v.y = max(v.y, parity ? b.y : b.w);
+        }
+    }
+    auto *out = dst.ptr[plane] + y * dst.pitch[plane] + 2 * x;
+    out[0] = v.x;
+    out[1] = v.y;
+}
+
+RGY_ERR run_kfm_clean_super_cached(RGYFrameInfo *dst, const uchar4 *first, const uchar4 *second, int parity, cudaStream_t stream) {
+    KfmCopyPlanes out;
+    for (int i = 0; i < 3; i++) {
+        const auto plane = getPlane(dst, (RGY_PLANE)i);
+        if (!plane.ptr[0]) return RGY_ERR_INVALID_CALL;
+        out.ptr[i] = plane.ptr[0];
+        out.pitch[i] = plane.pitch[0];
+    }
+    const dim3 block(32, 8);
+    const dim3 grid(divCeil(dst->width / 2, 32), divCeil(dst->height * 3 / 2, 8));
+    kernel_kfm_clean_super_cached<<<grid, block, 0, stream>>>(out, first, second, parity, dst->width / 2, dst->height);
+    return err_to_rgy(cudaGetLastError());
 }
 
 __device__ int4 kfm_i4_add(const int4 a, const int4 b) {
