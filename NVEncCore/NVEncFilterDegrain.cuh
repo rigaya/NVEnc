@@ -2765,6 +2765,47 @@ static void launchDegrainLumaVariant(dim3 grid, dim3 block, cudaStream_t stream,
 #undef LAUNCH_DEGRAIN_LUMA
 }
 
+// tr0=1の時間方向平滑化と3x3の参照を融合する。warp両端のlaneは隣接画素の供給だけを行う。
+static __global__ void kernel_degrain_temporal_smooth_luma4(
+    const uint8_t *prev, const uint8_t *cur, const uint8_t *next, int srcPitch,
+    uint8_t *dst, int dstPitch, int width, int height, int tvRange) {
+    const int lane = threadIdx.x;
+    const int x = ((int)blockIdx.x * 30 + lane - 1) * 4;
+    const int y = (blockIdx.y * blockDim.y + threadIdx.y) * 4;
+    if (y >= height) return;
+    int rows[6][6];
+    #pragma unroll
+    for (int r = 0; r < 6; r++) {
+        const int offset = degrainClampInt(y + r - 1, 0, height - 1) * srcPitch + degrainClampInt(x, 0, width - 4);
+        const auto a = *(const uchar4 *)(prev + offset);
+        const auto b = *(const uchar4 *)(cur + offset);
+        const auto c = *(const uchar4 *)(next + offset);
+        rows[r][1] = (a.x + 2 * b.x + c.x + 2) >> 2;
+        rows[r][2] = (a.y + 2 * b.y + c.y + 2) >> 2;
+        rows[r][3] = (a.z + 2 * b.z + c.z + 2) >> 2;
+        rows[r][4] = (a.w + 2 * b.w + c.w + 2) >> 2;
+        const int left = __shfl_up_sync(0xffffffff, rows[r][4], 1);
+        const int right = __shfl_down_sync(0xffffffff, rows[r][1], 1);
+        rows[r][0] = x == 0 ? rows[r][1] : left;
+        rows[r][5] = x + 4 == width ? rows[r][4] : right;
+    }
+    if (lane == 0 || lane == 31 || x >= width) return;
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        if (y + r >= height) break;
+        uint8_t out[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int *a = &rows[r][i], *b = &rows[r + 1][i], *c = &rows[r + 2][i];
+            const int blur = degrainBlur3x3Weighted(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+            const int edge = degrainEdgeSoftenCross(b[0], a[1], b[1], c[1], b[2]);
+            const int value = degrainSearchRefine1Blend<uint8_t>(b[1], blur, edge, b[0], a[1], b[2], c[1]);
+            out[i] = (uint8_t)degrainAnalysisLumaToFullRange<uint8_t>(value, tvRange);
+        }
+        *(uchar4 *)(dst + (y + r) * dstPitch + x) = make_uchar4(out[0], out[1], out[2], out[3]);
+    }
+}
+
 static RGY_ERR launchNVEncDegrainTemporalSmoothLumaImpl(
     const RGYFrameInfo &prev2, const RGYFrameInfo &prev, const RGYFrameInfo &cur, const RGYFrameInfo &next, const RGYFrameInfo &next2,
     const RGYFrameInfo &dst, const int tr0, const int searchRefine, const int rep0, const int tvRange, cudaStream_t stream) {
@@ -2774,6 +2815,13 @@ static RGY_ERR launchNVEncDegrainTemporalSmoothLumaImpl(
         launchDegrainLumaVariant<uint16_t>(grid, block, stream,
             prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0], dst.ptr[0], dst.pitch[0],
             dst.width, dst.height, tr0, searchRefine, rep0, tvRange);
+    } else if (tr0 == 1 && searchRefine >= 1 && rep0 == 0
+        && (((uintptr_t)prev.ptr[0] | (uintptr_t)cur.ptr[0] | (uintptr_t)next.ptr[0] | (uintptr_t)dst.ptr[0]
+            | dst.width | cur.pitch[0] | dst.pitch[0]) & 3) == 0) {
+        const dim3 block4(32, 4);
+        const dim3 grid4(divCeil(dst.width, 30 * 4), divCeil(dst.height, block4.y * 4));
+        kernel_degrain_temporal_smooth_luma4<<<grid4, block4, 0, stream>>>(
+            prev.ptr[0], cur.ptr[0], next.ptr[0], cur.pitch[0], dst.ptr[0], dst.pitch[0], dst.width, dst.height, tvRange);
     } else {
         launchDegrainLumaVariant<uint8_t>(grid, block, stream,
             prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0], dst.ptr[0], dst.pitch[0],
