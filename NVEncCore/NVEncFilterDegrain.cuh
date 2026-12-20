@@ -2157,10 +2157,22 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
 
     const int sourceBaseX = blockGridX * kernelStep;
     const int sourceBaseY = blockGridY * kernelStep;
-    for (int i = lane; i < blockSize * blockSize; i += subgroupSize) {
-        const int x = i % blockSize;
-        const int y = i / blockSize;
-        sourceBlockPixels[i] = (TypePixel)degrainPixelLoad<TypePixel>(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX + x, sourceBaseY + y);
+    // 整列した内側のブロックは16バイト単位で転送し、端のクランプだけ画素単位で行う。
+    constexpr int rowBytes = blockSize * sizeof(TypePixel);
+    if (rowBytes % 16 == 0 && sourceBaseX + blockSize <= kernelWidth && sourceBaseY + blockSize <= kernelHeight
+        && ((uintptr_t)sourcePlane | pitch | (sourceBaseX * sizeof(TypePixel))) % 16 == 0) {
+        for (int i = lane; i < blockSize * rowBytes / 16; i += subgroupSize) {
+            const int y = i * 16 / rowBytes;
+            const int x = i * 16 % rowBytes;
+            const auto *src = sourcePlane + (sourceBaseY + y) * pitch + sourceBaseX * sizeof(TypePixel) + x;
+            reinterpret_cast<uint4 *>(sourceBlockPixels)[i] = *reinterpret_cast<const uint4 *>(src);
+        }
+    } else {
+        for (int i = lane; i < blockSize * blockSize; i += subgroupSize) {
+            const int x = i % blockSize;
+            const int y = i / blockSize;
+            sourceBlockPixels[i] = (TypePixel)degrainPixelLoad<TypePixel>(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX + x, sourceBaseY + y);
+        }
     }
     const RGYDegrainMotionSearchVector initialSeed = vectors[degrainMotionSearchVecCurrentIndex(planeBase, blockCount, block)];
     if (lane == 0) {
