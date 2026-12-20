@@ -4254,8 +4254,22 @@ RGY_ERR NVEncFilterDegrain::ensureAnalysisLumaGenerated(int targetFrame, cudaStr
     }
 
     const int firstFrame = m_analysis.analysisLumaGeneratedUntil + 1;
+    const int delta = requestedDelta();
+    const auto needsInternalLuma = [&](int frame) {
+        // このYを参照し得る全ての中心フレームに探索Yが添付済みなら、内部生成Yは使われない。
+        // 未入力の未来や保持範囲外のフレームがあるときは従来通り生成する。
+        if (frame + delta >= m_inputCount || std::max(0, frame - delta) < m_inputCount - (int)m_cacheFrames.size()) return true;
+        for (int i = std::max(0, frame - delta); i <= frame + delta; i++) {
+            if (!degrainGetAttachedSearchLuma(cacheFrame(i))) return true;
+        }
+        return false;
+    };
     auto chainedWaitEvents = wait_events;
     for (int frame = firstFrame; frame <= clampedTargetFrame; frame++) {
+        if (!needsInternalLuma(frame)) {
+            m_analysis.analysisLumaGeneratedUntil = frame;
+            continue;
+        }
         const auto err = generateAnalysisLumaFrame(frame, stream, chainedWaitEvents);
         if (err != RGY_ERR_NONE) {
             return err;
