@@ -1864,10 +1864,17 @@ static constexpr int DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE = 64;
 
 template<typename T>
 __device__ __forceinline__ T degrainMotionSearchWarpReduceAdd(T value) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffffu, value, offset);
+#if __CUDA_ARCH__ >= 800
+    if constexpr (sizeof(T) == 4) {
+        return __reduce_add_sync(0xffffffffu, value);
+    } else
+#endif
+    {
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            value += __shfl_down_sync(0xffffffffu, value, offset);
+        }
+        return __shfl_sync(0xffffffffu, value, 0);
     }
-    return __shfl_sync(0xffffffffu, value, 0);
 }
 
 template<typename TypePixel, int blockSize, int pel, int subpelInterp>
@@ -2026,6 +2033,30 @@ __device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSear
     return degrainMotionSearchCandidateCostPrefers(lowest, best) ? lowest : best;
 }
 
+// 8bitの32x32ブロックでも2乗和は最大66585600。4画素ずつ内積で集計できる。
+template<int blockSize>
+__device__ __forceinline__ uint32_t degrainMotionSearchWarpVariance8(const uint8_t *src, int lane) {
+    static_assert(blockSize <= 32 && blockSize % 4 == 0);
+    constexpr int count = blockSize * blockSize;
+    uint32_t sum = 0, sumSq = 0;
+    for (int i = lane; i < count / 4; i += 32) {
+        const uint32_t v = reinterpret_cast<const uint32_t *>(src)[i];
+#if __CUDA_ARCH__ >= 610
+        sum = __dp4a(v, 0x01010101u, sum);
+        sumSq = __dp4a(v, v, sumSq);
+#else
+        for (int j = 0; j < 4; j++) {
+            const uint32_t pixel = (v >> (8 * j)) & 255;
+            sum += pixel;
+            sumSq += pixel * pixel;
+        }
+#endif
+    }
+    sum = degrainMotionSearchWarpReduceAdd(sum);
+    sumSq = degrainMotionSearchWarpReduceAdd(sumSq);
+    return (sumSq - (sum / count) * sum) / count;
+}
+
 // finalize_candidate_cost_parallel と同じ。分散・SADはいずれも整数の総和なので集約順序に依らない。
 template<typename TypePixel, int blockSize, int pel, int subpelInterp>
 __device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSearchSgblockFinalize(
@@ -2044,18 +2075,23 @@ __device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSear
     const int subgroupSize) {
     best.score_primary = best.sad_metric;
     const int count = blockSize * blockSize;
-    unsigned long long partialSum = 0;
-    unsigned long long partialSumSq = 0;
-    for (int i = lane; i < count; i += subgroupSize) {
-        const unsigned long long value = (unsigned long long)sourceBlockPixels[i];
-        partialSum += value;
-        partialSumSq += value * value;
+    uint32_t variance;
+    if constexpr (sizeof(TypePixel) == 1) {
+        variance = degrainMotionSearchWarpVariance8<blockSize>(sourceBlockPixels, lane);
+    } else {
+        unsigned long long partialSum = 0;
+        unsigned long long partialSumSq = 0;
+        for (int i = lane; i < count; i += subgroupSize) {
+            const unsigned long long value = (unsigned long long)sourceBlockPixels[i];
+            partialSum += value;
+            partialSumSq += value * value;
+        }
+        const int64_t sum = (int64_t)degrainMotionSearchWarpReduceAdd(partialSum);
+        const int64_t sumSq = (int64_t)degrainMotionSearchWarpReduceAdd(partialSumSq);
+        const int64_t mean = sum / count;
+        const int64_t varianceNumer = sumSq - mean * sum;
+        variance = (varianceNumer <= 0) ? 0u : (uint32_t)(varianceNumer / count);
     }
-    const int64_t sum = (int64_t)degrainMotionSearchWarpReduceAdd(partialSum);
-    const int64_t sumSq = (int64_t)degrainMotionSearchWarpReduceAdd(partialSumSq);
-    const int64_t mean = sum / count;
-    const int64_t varianceNumer = sumSq - mean * sum;
-    const uint32_t variance = (varianceNumer <= 0) ? 0u : (uint32_t)(varianceNumer / count);
     const int isFlat = variance == 0u;
     if (isFlat) {
         const uint32_t sadZero = degrainMotionSearchSgblockSad<TypePixel, blockSize, pel, subpelInterp>(
