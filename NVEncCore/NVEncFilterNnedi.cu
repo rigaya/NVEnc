@@ -434,7 +434,8 @@ __global__ void kernel_nnedi_prescreen_cubic_cuda(
     const int ybase = ty + blockIdx.y * NNEDI_TILE_ROWS;
 
     __shared__ float4 prescreenWeights[NNEDI_PRE_WEIGHT_FLOAT4_COUNT];
-    __shared__ int candidateCount[NNEDI_TILE_MASK_COUNT];
+    static_assert(NNEDI_TILE_GROUPS_X == 32 && NNEDI_TILE_ROWS <= 32);
+    __shared__ int candidateCount[NNEDI_TILE_ROWS];
 
     const float4 *weights4 = (const float4 *)weights;
     for (int i = tid; i < NNEDI_PRE_WEIGHT_FLOAT4_COUNT; i += NNEDI_TILE_MASK_COUNT) {
@@ -457,16 +458,15 @@ __global__ void kernel_nnedi_prescreen_cubic_cuda(
     const int bid = blockIdx.x + blockIdx.y * gridDim.x;
     candidateMask[bid * NNEDI_TILE_MASK_COUNT + tid] = (uint8_t)mask;
 
-    candidateCount[tid] = num;
+    // 1行を1warpで集計し、行ごとの候補数だけを共有する。
+    int count = num;
+    for (int step = 16; step > 0; step >>= 1) count += __shfl_down_sync(0xffffffff, count, step);
+    if (tx == 0) candidateCount[ty] = count;
     __syncthreads();
-    for (int stride = NNEDI_TILE_MASK_COUNT >> 1; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            candidateCount[tid] += candidateCount[tid + stride];
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        numblocks[bid] = candidateCount[0];
+    if (ty == 0) {
+        count = tx < NNEDI_TILE_ROWS ? candidateCount[tx] : 0;
+        for (int step = 16; step > 0; step >>= 1) count += __shfl_down_sync(0xffffffff, count, step);
+        if (tx == 0) numblocks[bid] = count;
     }
 
     if (num < 4 && valid) {
