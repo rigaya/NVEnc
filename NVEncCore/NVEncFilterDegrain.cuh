@@ -2057,23 +2057,10 @@ __device__ __forceinline__ uint32_t degrainMotionSearchWarpVariance8(const uint8
     return (sumSq - (sum / count) * sum) / count;
 }
 
-// finalize_candidate_cost_parallel と同じ。分散・SADはいずれも整数の総和なので集約順序に依らない。
-template<typename TypePixel, int blockSize, int pel, int subpelInterp>
-__device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSearchSgblockFinalize(
-    const TypePixel *sourceBlockPixels,
-    const uint8_t *referencePlane,
-    const uint8_t *subpelPlanes,
-    const int subpelPlaneStride,
-    const int pitch,
-    const int width,
-    const int height,
-    const int blockGridX,
-    const int blockGridY,
-    const int step,
-    RGYDegrainMotionSearchCandidateCost best,
-    const int lane,
-    const int subgroupSize) {
-    best.score_primary = best.sad_metric;
+// 分散ゼロなら最終結果は必ずゼロベクトルになるため、候補の探索前に判定する。
+template<typename TypePixel, int blockSize>
+__device__ __forceinline__ bool degrainMotionSearchSgblockFlat(
+    const TypePixel *sourceBlockPixels, const int lane, const int subgroupSize) {
     const int count = blockSize * blockSize;
     uint32_t variance;
     if constexpr (sizeof(TypePixel) == 1) {
@@ -2092,17 +2079,7 @@ __device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSear
         const int64_t varianceNumer = sumSq - mean * sum;
         variance = (varianceNumer <= 0) ? 0u : (uint32_t)(varianceNumer / count);
     }
-    const int isFlat = variance == 0u;
-    if (isFlat) {
-        const uint32_t sadZero = degrainMotionSearchSgblockSad<TypePixel, blockSize, pel, subpelInterp>(
-            sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, width, height,
-            blockGridX, blockGridY, step, 0, 0, lane, subgroupSize);
-        best.pos_x = 0;
-        best.pos_y = 0;
-        best.sad_metric = sadZero;
-        best.score_primary = sadZero;
-    }
-    return best;
+    return variance == 0u;
 }
 
 // 引数はkernel_degrain_mv_search_parallelと同じ。global sizeは
@@ -2181,6 +2158,16 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
     }
     __syncwarp();
 
+    if (degrainMotionSearchSgblockFlat<TypePixel, blockSize>(sourceBlockPixels, lane, subgroupSize)) {
+        const uint32_t sadZero = degrainMotionSearchSgblockSad<TypePixel, blockSize, pel, subpelInterp>(
+            sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, kernelWidth, kernelHeight,
+            blockGridX, blockGridY, kernelStep, 0, 0, lane, subgroupSize);
+        if (lane == 0) {
+            vectors[degrainMotionSearchVecCurrentIndex(planeBase, blockCount, block)] =
+                degrainMotionSearchMakeVector(0, 0, sadZero, sadZero);
+        }
+        return;
+    }
     // 初期候補の位置とSADを保持し、重複時は最初に評価した候補のSADを再利用する。
     static_assert(DEGRAIN_MOTION_SEARCH_SEARCH_CANDIDATES == 3);
     RGYDegrainMotionSearchCandidateCost first = {};
@@ -2223,9 +2210,7 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
         sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, context, best, pitch, kernelWidth, kernelHeight,
         blockGridX, blockGridY, kernelStep, lane, subgroupSize, newCandidateCostScale);
 
-    best = degrainMotionSearchSgblockFinalize<TypePixel, blockSize, pel, subpelInterp>(
-        sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, kernelWidth, kernelHeight,
-        blockGridX, blockGridY, kernelStep, best, lane, subgroupSize);
+    best.score_primary = best.sad_metric;
     if (lane == 0) {
         vectors[degrainMotionSearchVecCurrentIndex(planeBase, blockCount, block)] =
             degrainMotionSearchCandidateCostToSavedVector(best);
