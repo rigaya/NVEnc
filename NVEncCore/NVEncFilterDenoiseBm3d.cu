@@ -278,7 +278,7 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
                                 dist[c] += diff * diff;
                             }
                         }
-                        if ((j == 0 || j == 3) && fminf(fminf(dist[0], dist[1]), fminf(dist[2], dist[3])) > limit) break;
+                        if (fminf(fminf(dist[0], dist[1]), fminf(dist[2], dist[3])) > limit) break;
                     }
                 }
 #pragma unroll
@@ -367,7 +367,7 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
     int ringCursor, int ringRadius, int width, int height,
     const short *similarCoords, const uint8_t *similarFrameIdx, const uint8_t *blockCounts,
     float *accumulator, int accPitch, float *weightMap, int weightPitch,
-    int blockStep, int groupSize, float sigmaScaled) {
+    int blockStep, int groupSize, float sigmaScaled, bool blockWeights) {
     extern __shared__ float stack[];
     __shared__ float weights[64];
 
@@ -513,44 +513,71 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
         if (!active) continue;
         const int x = rx + similarCoords[2 * idx] + line;
         const int y = ry + similarCoords[2 * idx + 1];
+        // 同じ座標のブロックは重みだけを先に集約し、窓の適用は正規化時に行う。
+        // 左端の画素が画面外でも、ブロックの一部が画面に入れば集約対象になる。
+        if (blockWeights && line == 0 && x >= -7 && x < width && y >= -7 && y < height) {
+            float *row = (float *)((uint8_t *)weightMap + (size_t)(y + 7) * weightPitch);
+            atomicAdd(&row[x + 7], wx);
+        }
         if (x < 0 || x >= width) continue;
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             const int py = y + i;
             if (py < 0 || py >= height) continue;
             float *accRow = (float *)((uint8_t *)accumulator + (size_t)py * accPitch);
-            float *wmapRow = (float *)((uint8_t *)weightMap + (size_t)py * weightPitch);
             const float pixW = window[min(i, 7 - i)];
             atomicAdd(&accRow[x], v[i] * pixW);
-            atomicAdd(&wmapRow[x], pixW);
+            if (!blockWeights) {
+                float *wmapRow = (float *)((uint8_t *)weightMap + (size_t)py * weightPitch);
+                atomicAdd(&wmapRow[x], pixW);
+            }
         }
     }
 }
 
+// 密な空間探索では負の左上座標も記録できるよう、縦横に1ブロック分の余白を取る。
+static int bm3dWeightPadding(int blockStep, int groupSize) {
+    return groupSize > BM3D_MAX_GROUP_SIZE_BASIC && blockStep <= BM3D_BLOCK_SIZE / 2 ? BM3D_BLOCK_SIZE : 0;
+}
+
+__device__ __forceinline__ float bm3dWeight(const float *map, int pitch, int x, int y, bool blockWeights) {
+    if (!blockWeights) return ((const float *)((const uint8_t *)map + (size_t)y * pitch))[x];
+    // 左上座標に7を足して保存したため、画素に寄与する8×8個の重みは(x,y)から始まる。
+    float weight = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const float *a = (const float *)((const uint8_t *)map + (size_t)(y + i) * pitch) + x;
+        const float *b = (const float *)((const uint8_t *)map + (size_t)(y + 7 - i) * pitch) + x;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            weight += c_bm3dKaiser[i][j] * ((a[j] + b[j]) + (a[7 - j] + b[7 - j]));
+        }
+    }
+    return weight;
+}
+
 template<typename Type>
 __global__ void kernelBm3dNormalizeF32(float *dst, int dstPitch, const uint8_t *src, int srcPitch,
-    int width, int height, const float *accumulator, int accPitch, const float *weightMap, int weightPitch) {
+    int width, int height, const float *accumulator, int accPitch, const float *weightMap, int weightPitch, bool blockWeights) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
     const float *accRow = (const float *)((const uint8_t *)accumulator + (size_t)y * accPitch);
-    const float *weightRow = (const float *)((const uint8_t *)weightMap + (size_t)y * weightPitch);
     float *dstRow = (float *)((uint8_t *)dst + (size_t)y * dstPitch);
-    const float weight = weightRow[x];
+    const float weight = bm3dWeight(weightMap, weightPitch, x, y, blockWeights);
     dstRow[x] = (weight <= 0.0f) ? (float)((const Type *)(src + (size_t)y * srcPitch))[x] : accRow[x] / weight;
 }
 
 template<typename Type>
 __global__ void kernelBm3dNormalize(uint8_t *dst, int dstPitch, const uint8_t *src, int srcPitch,
-    int width, int height, const float *accumulator, int accPitch, const float *weightMap, int weightPitch,
+    int width, int height, const float *accumulator, int accPitch, const float *weightMap, int weightPitch, bool blockWeights,
     float pixelMax) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
     const float *accRow = (const float *)((const uint8_t *)accumulator + (size_t)y * accPitch);
-    const float *weightRow = (const float *)((const uint8_t *)weightMap + (size_t)y * weightPitch);
     Type *dstRow = (Type *)(dst + (size_t)y * dstPitch);
-    const float weight = weightRow[x];
+    const float weight = bm3dWeight(weightMap, weightPitch, x, y, blockWeights);
     if (weight <= 0.0f) {
         dstRow[x] = ((const Type *)(src + (size_t)y * srcPitch))[x];
     } else {
@@ -579,10 +606,13 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
     const auto stackBytes = [](int count) { return (size_t)divCeil(count, 8) * 8 * 64 * sizeof(float); };
     const dim3 blockPixel(32, 8);
     const dim3 gridPixel(divCeil(width, (int)blockPixel.x), divCeil(height, (int)blockPixel.y));
+    const int weightPad = bm3dWeightPadding(blockStep, groupSize);
+    const bool blockWeights = weightPad != 0;
+    const size_t weightBytes = (size_t)weightPitch * (height + weightPad);
     const size_t floatBytes = (size_t)accPitch * height;
     auto cudaerr = cudaMemsetAsync(accumulator, 0, floatBytes, stream);
     if (cudaerr != cudaSuccess) return err_to_rgy(cudaerr);
-    cudaerr = cudaMemsetAsync(weightMap, 0, (size_t)weightPitch * height, stream);
+    cudaerr = cudaMemsetAsync(weightMap, 0, weightBytes, stream);
     if (cudaerr != cudaSuccess) return err_to_rgy(cudaerr);
     const auto match = [&](auto kernel, auto src, int pitch, auto ring, int ringPitch, int stride, int count, float threshold) {
         kernel<<<gridRef, blockRef, 0, stream>>>(src, pitch, ring, ringPitch, stride,
@@ -596,14 +626,14 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
         input->ptr[0], input->pitch[0], noisyRing, noisyRingPitch, noisySlotStride,
         nullptr, 0, nullptr, 0, 0, ringCursor, ringRadius, width, height,
         similarCoords, similarFrameIdx, blockCounts, accumulator, accPitch, weightMap, weightPitch,
-        blockStep, basicSize, sigmaScaled);
+        blockStep, basicSize, sigmaScaled, blockWeights);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
     kernelBm3dNormalizeF32<Type><<<gridPixel, blockPixel, 0, stream>>>(
         basic, basicPitch, input->ptr[0], input->pitch[0], width, height,
-        accumulator, accPitch, weightMap, weightPitch);
+        accumulator, accPitch, weightMap, weightPitch, blockWeights);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
     if ((cudaerr = cudaMemsetAsync(accumulator, 0, floatBytes, stream)) != cudaSuccess) return err_to_rgy(cudaerr);
-    if ((cudaerr = cudaMemsetAsync(weightMap, 0, (size_t)weightPitch * height, stream)) != cudaSuccess) return err_to_rgy(cudaerr);
+    if ((cudaerr = cudaMemsetAsync(weightMap, 0, weightBytes, stream)) != cudaSuccess) return err_to_rgy(cudaerr);
     match(groupSize <= 8 ? kernelBm3dMatch<float, 8> : groupSize <= 16 ? kernelBm3dMatch<float, 16> : kernelBm3dMatch<float, 32>,
         basic, basicPitch, basicRing, basicRingPitch, basicSlotStride, groupSize, (float)distThreshold / 6.25f);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
@@ -612,11 +642,11 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
         basic, basicPitch, basicRing, basicRingPitch, basicSlotStride,
         ringCursor, ringRadius, width, height,
         similarCoords, similarFrameIdx, blockCounts, accumulator, accPitch, weightMap, weightPitch,
-        blockStep, groupSize, sigmaScaled);
+        blockStep, groupSize, sigmaScaled, blockWeights);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
     kernelBm3dNormalize<Type><<<gridPixel, blockPixel, 0, stream>>>(
         output->ptr[0], output->pitch[0], input->ptr[0], input->pitch[0], width, height,
-        accumulator, accPitch, weightMap, weightPitch, (float)((1 << bitDepth) - 1));
+        accumulator, accPitch, weightMap, weightPitch, blockWeights, (float)((1 << bitDepth) - 1));
     return err_to_rgy(cudaGetLastError());
 }
 
@@ -646,12 +676,13 @@ RGY_ERR NVEncFilterDenoiseBm3d::ensureScratch(int width, int height) {
     if (!prm) return RGY_ERR_INVALID_PARAM;
     const int blockStep = std::min(prm->bm3d.block_step, BM3D_BLOCK_SIZE);
     const int groupSize = std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_WIENER);
+    const int weightPad = bm3dWeightPadding(blockStep, groupSize);
     const bool sameLayout = blockStep == m_scratchBlockStep && groupSize == m_scratchGroupSize;
     if (m_bufSimilarCoords && m_bufBlockCounts && m_bufAccumulator && m_bufWeightMap && m_bufBasicEstimate
         && (m_ringRadius == 0 || m_bufSimilarFrameIdx)
         && width <= m_scratchW && height <= m_scratchH && sameLayout) {
         m_accPitch = width * (int)sizeof(float);
-        m_wmapPitch = width * (int)sizeof(float);
+        m_wmapPitch = (width + weightPad) * (int)sizeof(float);
         m_basicPitch = width * (int)sizeof(float);
         return RGY_ERR_NONE;
     }
@@ -669,7 +700,7 @@ RGY_ERR NVEncFilterDenoiseBm3d::ensureScratch(int width, int height) {
     auto similarCoords = allocBuffer(coordBytes);
     auto blockCounts = allocBuffer(countBytes);
     auto accumulator = allocBuffer(floatBytes);
-    auto weightMap = allocBuffer(floatBytes);
+    auto weightMap = allocBuffer((size_t)(allocWidth + weightPad) * (allocHeight + weightPad) * sizeof(float));
     auto basicEstimate = allocBuffer(floatBytes);
     auto similarFrameIdx = (m_ringRadius > 0)
         ? allocBuffer(refCount * BM3D_MAX_GROUP_SIZE_TEMPORAL * sizeof(uint8_t))
@@ -690,7 +721,7 @@ RGY_ERR NVEncFilterDenoiseBm3d::ensureScratch(int width, int height) {
     m_scratchBlockStep = blockStep;
     m_scratchGroupSize = groupSize;
     m_accPitch = width * (int)sizeof(float);
-    m_wmapPitch = width * (int)sizeof(float);
+    m_wmapPitch = (width + weightPad) * (int)sizeof(float);
     m_basicPitch = width * (int)sizeof(float);
     return RGY_ERR_NONE;
 }
