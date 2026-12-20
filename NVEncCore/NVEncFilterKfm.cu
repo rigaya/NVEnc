@@ -129,6 +129,9 @@ RGY_ERR run_kfm_padv_inplace_plane(RGYFrameInfo *pFrame, int srcHeight, int vpad
 
 template<typename Type>
 __device__ int kfm_absdiff(const Type a, const Type b) {
+    if constexpr (sizeof(Type) == 4) {
+        return __vsadu4(a, b);
+    }
     return abs((int)a - (int)b);
 }
 
@@ -177,17 +180,6 @@ __device__ int kfm_clamp_u8(const int v) {
     return clamp(v, 0, 255);
 }
 
-template<typename Type>
-__device__ Type kfm_load_src(
-    const Type *src,
-    const int pitch,
-    const int x,
-    const int y,
-    const int pixelStep,
-    const int pixelOffset) {
-    return src[x * pixelStep + pixelOffset + y * pitch];
-}
-
 __device__ int kfm_div_floor_pow2_cuda(const int v, const int shift) {
     const int div = 1 << shift;
     const int q = v / div;
@@ -223,147 +215,43 @@ __device__ uint16_t kfm_to_type_sat<uint16_t>(const int v) {
     return (uint16_t)clamp(v, 0, 65535);
 }
 
-template<typename Type>
-__device__ uchar4 kfm_analyze_block(
-    const uint8_t *src0,
-    const uint8_t *src1,
-    const int srcPitch,
-    const int bitDepth,
-    const int parity,
-    const int pixelStep,
-    const int pixelOffset,
-    const int bx,
-    const int by) {
-    const int shift = bitDepth - 8 + 4;
-    const int srcPitchT = srcPitch / (int)sizeof(Type);
-    const Type *f0 = (const Type *)src0;
-    const Type *f1 = (const Type *)src1;
-
-    int sum0 = 0;
-    int sum1 = 0;
-    int sum2 = 0;
-    int sum3 = 0;
-    const int xBase = bx * 4;
-    const int yBase = by * 4;
-
-    // 列ごとの生存範囲を保ち、8列同時展開によるレジスタ増加を防ぐ。
+// 8bitの連続した4画素はSADをまとめて計算する。シフトと飽和は8列の総和に対して行う。
+template<typename Type, bool move1Only>
+__device__ __forceinline__ uchar4 kfm_analyze_columns(
+    const uint8_t *src0, const uint8_t *src1, int pitch, int shift, int parity,
+    int pixelStep, int pixelOffset, int bx, int by) {
+    constexpr int step = sizeof(Type) == 4 ? 4 : 1;
+    int sum0 = 0, sum1 = 0, sum2 = 0, sum3 = 0;
     #pragma unroll 1
-    for (int tx = 0; tx < 8; ++tx) {
-        const int x = xBase + tx;
-        const int y = yBase;
-
-        {
-            const Type T00 = kfm_load_src(f0, srcPitchT, x, y + 0, pixelStep, pixelOffset);
-            const Type B00 = kfm_load_src(f0, srcPitchT, x, y + 1, pixelStep, pixelOffset);
-            const Type T01 = kfm_load_src(f0, srcPitchT, x, y + 2, pixelStep, pixelOffset);
-            const Type B01 = kfm_load_src(f0, srcPitchT, x, y + 3, pixelStep, pixelOffset);
-            const Type T02 = kfm_load_src(f0, srcPitchT, x, y + 4, pixelStep, pixelOffset);
-            const Type B02 = kfm_load_src(f0, srcPitchT, x, y + 5, pixelStep, pixelOffset);
-            const Type T03 = kfm_load_src(f0, srcPitchT, x, y + 6, pixelStep, pixelOffset);
-            const Type B03 = kfm_load_src(f0, srcPitchT, x, y + 7, pixelStep, pixelOffset);
-            const int tmp = kfm_calc_combe(T00, B00, T01, B01, T02, B02, T03, B03);
-            if (parity) {
-                sum0 += tmp;
-            } else {
-                sum2 += tmp;
-            }
-        }
-
-        if (parity) {
-            const Type T10 = kfm_load_src(f1, srcPitchT, x, y + 0, pixelStep, pixelOffset);
-            const Type B00 = kfm_load_src(f0, srcPitchT, x, y + 1, pixelStep, pixelOffset);
-            const Type T11 = kfm_load_src(f1, srcPitchT, x, y + 2, pixelStep, pixelOffset);
-            const Type B01 = kfm_load_src(f0, srcPitchT, x, y + 3, pixelStep, pixelOffset);
-            const Type T12 = kfm_load_src(f1, srcPitchT, x, y + 4, pixelStep, pixelOffset);
-            const Type B02 = kfm_load_src(f0, srcPitchT, x, y + 5, pixelStep, pixelOffset);
-            const Type T13 = kfm_load_src(f1, srcPitchT, x, y + 6, pixelStep, pixelOffset);
-            const Type B03 = kfm_load_src(f0, srcPitchT, x, y + 7, pixelStep, pixelOffset);
-            sum2 += kfm_calc_combe(T10, B00, T11, B01, T12, B02, T13, B03);
-        } else {
-            const Type T00 = kfm_load_src(f0, srcPitchT, x, y + 0, pixelStep, pixelOffset);
-            const Type B10 = kfm_load_src(f1, srcPitchT, x, y + 1, pixelStep, pixelOffset);
-            const Type T01 = kfm_load_src(f0, srcPitchT, x, y + 2, pixelStep, pixelOffset);
-            const Type B11 = kfm_load_src(f1, srcPitchT, x, y + 3, pixelStep, pixelOffset);
-            const Type T02 = kfm_load_src(f0, srcPitchT, x, y + 4, pixelStep, pixelOffset);
-            const Type B12 = kfm_load_src(f1, srcPitchT, x, y + 5, pixelStep, pixelOffset);
-            const Type T03 = kfm_load_src(f0, srcPitchT, x, y + 6, pixelStep, pixelOffset);
-            const Type B13 = kfm_load_src(f1, srcPitchT, x, y + 7, pixelStep, pixelOffset);
-            sum0 += kfm_calc_combe(T00, B10, T01, B11, T02, B12, T03, B13);
-        }
-
-        {
-            const Type T00 = kfm_load_src(f0, srcPitchT, x, y + 0, pixelStep, pixelOffset);
-            const Type T10 = kfm_load_src(f1, srcPitchT, x, y + 0, pixelStep, pixelOffset);
-            const Type T01 = kfm_load_src(f0, srcPitchT, x, y + 2, pixelStep, pixelOffset);
-            const Type T11 = kfm_load_src(f1, srcPitchT, x, y + 2, pixelStep, pixelOffset);
-            const Type T02 = kfm_load_src(f0, srcPitchT, x, y + 4, pixelStep, pixelOffset);
-            const Type T12 = kfm_load_src(f1, srcPitchT, x, y + 4, pixelStep, pixelOffset);
-            const Type T03 = kfm_load_src(f0, srcPitchT, x, y + 6, pixelStep, pixelOffset);
-            const Type T13 = kfm_load_src(f1, srcPitchT, x, y + 6, pixelStep, pixelOffset);
-            sum1 += kfm_calc_diff(T00, T10, T01, T11, T02, T12, T03, T13);
-        }
-
-        {
-            const Type B00 = kfm_load_src(f0, srcPitchT, x, y + 1, pixelStep, pixelOffset);
-            const Type B10 = kfm_load_src(f1, srcPitchT, x, y + 1, pixelStep, pixelOffset);
-            const Type B01 = kfm_load_src(f0, srcPitchT, x, y + 3, pixelStep, pixelOffset);
-            const Type B11 = kfm_load_src(f1, srcPitchT, x, y + 3, pixelStep, pixelOffset);
-            const Type B02 = kfm_load_src(f0, srcPitchT, x, y + 5, pixelStep, pixelOffset);
-            const Type B12 = kfm_load_src(f1, srcPitchT, x, y + 5, pixelStep, pixelOffset);
-            const Type B03 = kfm_load_src(f0, srcPitchT, x, y + 7, pixelStep, pixelOffset);
-            const Type B13 = kfm_load_src(f1, srcPitchT, x, y + 7, pixelStep, pixelOffset);
-            sum3 += kfm_calc_diff(B00, B10, B01, B11, B02, B12, B03, B13);
+    for (int tx = 0; tx < 8; tx += step) {
+        const int x = (bx * 4 + tx) / step * pixelStep + pixelOffset;
+        const Type *a = (const Type *)(src0 + by * 4 * pitch) + x;
+        const Type *b = (const Type *)(src1 + by * 4 * pitch) + x;
+        const int p = pitch / sizeof(Type);
+        sum3 += kfm_calc_diff(a[p], b[p], a[3*p], b[3*p], a[5*p], b[5*p], a[7*p], b[7*p]);
+        if constexpr (!move1Only) {
+            sum1 += kfm_calc_diff(a[0], b[0], a[2*p], b[2*p], a[4*p], b[4*p], a[6*p], b[6*p]);
+            const Type *odd = parity ? a : b;
+            const Type *even = parity ? b : a;
+            sum0 += kfm_calc_combe(a[0], odd[p], a[2*p], odd[3*p], a[4*p], odd[5*p], a[6*p], odd[7*p]);
+            sum2 += kfm_calc_combe(even[0], a[p], even[2*p], a[3*p], even[4*p], a[5*p], even[6*p], a[7*p]);
         }
     }
-
-    return make_uchar4(
-        kfm_clamp_u8(sum0 >> shift),
-        kfm_clamp_u8(sum1 >> shift),
-        kfm_clamp_u8(sum2 >> shift),
-        kfm_clamp_u8(sum3 >> shift));
+    return make_uchar4(kfm_clamp_u8(sum0 >> shift), kfm_clamp_u8(sum1 >> shift),
+        kfm_clamp_u8(sum2 >> shift), kfm_clamp_u8(sum3 >> shift));
 }
 
-// blockを丸ごと(uchar4)返す版。1つのblockからfield 0/1の両方を取り出す場合に使う
-template<typename Type>
-__device__ uchar4 kfm_analyze_super_pair_render4_cuda(
-    const uint8_t *src0,
-    const uint8_t *src1,
-    const int srcPitch,
-    const int bitDepth,
-    const int widthPairs,
-    const int height,
-    const int parity,
-    const int pixelStep,
-    const int pixelOffset,
-    const int x,
-    const int row) {
-    if (x <= 0 || x >= widthPairs || row < 2 || row >= height * 2) {
-        return make_uchar4(0, 0, 0, 0);
+template<typename Type, bool move1Only = false>
+__device__ __forceinline__ uchar4 kfm_analyze_block(
+    const uint8_t *src0, const uint8_t *src1, int pitch, int bitDepth, int parity,
+    int pixelStep, int pixelOffset, int bx, int by) {
+    const int shift = bitDepth - 8 + 4;
+    if constexpr (sizeof(Type) == 1) {
+        if (pixelStep == 1 && pixelOffset == 0 && ((pitch | (uintptr_t)src0 | (uintptr_t)src1) & 3) == 0) {
+            return kfm_analyze_columns<uint32_t, move1Only>(src0, src1, pitch, shift, parity, 1, 0, bx, by);
+        }
     }
-    const int bx = x - 1;
-    const int by = (row >> 1) - 1;
-    if (bx >= widthPairs - 1 || by < 0 || by >= height - 1) {
-        return make_uchar4(0, 0, 0, 0);
-    }
-    return kfm_analyze_block<Type>(src0, src1, srcPitch, bitDepth, parity, pixelStep, pixelOffset, bx, by);
-}
-
-template<typename Type>
-__device__ uchar2 kfm_analyze_super_pair_render_cuda(
-    const uint8_t *src0,
-    const uint8_t *src1,
-    const int srcPitch,
-    const int bitDepth,
-    const int widthPairs,
-    const int height,
-    const int parity,
-    const int pixelStep,
-    const int pixelOffset,
-    const int x,
-    const int row) {
-    const uchar4 v = kfm_analyze_super_pair_render4_cuda<Type>(
-        src0, src1, srcPitch, bitDepth, widthPairs, height, parity, pixelStep, pixelOffset, x, row);
-    return (row & 1) ? make_uchar2(v.z, v.w) : make_uchar2(v.x, v.y);
+    return kfm_analyze_columns<Type, move1Only>(src0, src1, pitch, shift, parity, pixelStep, pixelOffset, bx, by);
 }
 
 template<typename Type>
@@ -450,17 +338,15 @@ __global__ void kernel_kfm_analyze_count_cmflags_clean(
     if (x >= width || y >= height) return;
     dst += dstOffset;
 
-    const uchar4 prevBlock = kfm_analyze_block<Type>(prevSrc0, prevSrc1, prevSrcPitch, bitDepth, prevParity, pixelStep, pixelOffset, x, y);
     const uchar4 curBlock = kfm_analyze_block<Type>(curSrc0, curSrc1, curSrcPitch, bitDepth, curParity, pixelStep, pixelOffset, x, y);
 
-    const uchar2 prevField1 = make_uchar2(prevBlock.z, prevBlock.w);
     const uchar2 curField0 = make_uchar2(curBlock.x, curBlock.y);
     const uchar2 curField1 = make_uchar2(curBlock.z, curBlock.w);
-
     uchar2 vals[2];
     vals[0] = curField0;
-    if (prevField1.y <= cleanThresh && vals[0].y <= cleanThresh) {
-        vals[0].x = 0;
+    if (curField0.y <= cleanThresh && curField0.x != 0) {
+        const int prevMove = kfm_analyze_block<Type, true>(prevSrc0, prevSrc1, prevSrcPitch, bitDepth, prevParity, pixelStep, pixelOffset, x, y).w;
+        if (prevMove <= cleanThresh) vals[0].x = 0;
     }
     vals[1] = curField1;
     if (curField0.y <= cleanThresh && vals[1].y <= cleanThresh) {
@@ -470,9 +356,16 @@ __global__ void kernel_kfm_analyze_count_cmflags_clean(
     for (int i = 0; i < 2; ++i) {
         const uchar2 v = vals[i];
         const int dstIdx = i ^ (countParity == 0);
-        if (v.y >= threshM) atomicAdd(&dst[dstIdx].move, 1);
-        if (v.x >= threshS) atomicAdd(&dst[dstIdx].shima, 1);
-        if (v.x >= threshLS) atomicAdd(&dst[dstIdx].lshima, 1);
+        // 右端の不完全なwarpを含め、有効なlaneの判定数をまとめて加算する。
+        const unsigned mask = __activemask();
+        const int move = __popc(__ballot_sync(mask, v.y >= threshM));
+        const int shima = __popc(__ballot_sync(mask, v.x >= threshS));
+        const int lshima = __popc(__ballot_sync(mask, v.x >= threshLS));
+        if (threadIdx.x == __ffs(mask) - 1) {
+            if (move) atomicAdd(&dst[dstIdx].move, move);
+            if (shima) atomicAdd(&dst[dstIdx].shima, shima);
+            if (lshima) atomicAdd(&dst[dstIdx].lshima, lshima);
+        }
     }
 }
 
@@ -961,26 +854,22 @@ __global__ void kernel_kfm_clean_super_direct_max(
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= widthPairs || y >= height) return;
 
-    const int srcField = field & 1;
-    uchar2 vcur;
-    uchar2 vprev;
-    if (srcField == 0) {
-        vcur = kfm_analyze_super_pair_render_cuda<Type>(curSrc0, curSrc1, curSrcPitch, bitDepth, widthPairs, height, curParity,
-            pixelStep, pixelOffset, x, y * 2 + 0);
-        vprev = kfm_analyze_super_pair_render_cuda<Type>(prevSrc0, prevSrc1, prevSrcPitch, bitDepth, widthPairs, height, prevParity,
-            pixelStep, pixelOffset, x, y * 2 + 1);
-    } else {
-        // odd fieldではvcur(row=y*2+1)とvprev(row=y*2)が同じblockを指すため、解析は1回で済む。
-        // row依存の境界判定もy==0のときに両者とも0を返すため、結果は変わらない。
-        const uchar4 v4 = kfm_analyze_super_pair_render4_cuda<Type>(curSrc0, curSrc1, curSrcPitch, bitDepth, widthPairs, height, curParity,
-            pixelStep, pixelOffset, x, y * 2 + 1);
-        vcur = make_uchar2(v4.z, v4.w);
-        vprev = make_uchar2(v4.x, v4.y);
-    }
-
-    uchar2 v = vcur;
-    if (vprev.y <= cleanThresh && v.y <= cleanThresh) {
-        v.x = 0;
+    uchar2 v = make_uchar2(0, 0);
+    if (x > 0 && y > 0) {
+        const uchar4 cur = kfm_analyze_block<Type>(curSrc0, curSrc1, curSrcPitch, bitDepth, curParity,
+            pixelStep, pixelOffset, x - 1, y - 1);
+        if (field & 1) {
+            v = make_uchar2(cur.z, cur.w);
+            if (cur.y <= cleanThresh && v.y <= cleanThresh) v.x = 0;
+        } else {
+            v = make_uchar2(cur.x, cur.y);
+            // 前のブロックは縞を消せる場合だけ奇数4行の動きを調べる。
+            if (v.y <= cleanThresh && v.x != 0) {
+                const int prevMove = kfm_analyze_block<Type, true>(prevSrc0, prevSrc1, prevSrcPitch, bitDepth, prevParity,
+                    pixelStep, pixelOffset, x - 1, y - 1).w;
+                if (prevMove <= cleanThresh) v.x = 0;
+            }
+        }
     }
     uint8_t *p0 = dst + y * dstPitch + (x * 2 + 0) * dstStep + dstOffset;
     uint8_t *p1 = dst + y * dstPitch + (x * 2 + 1) * dstStep + dstOffset;
