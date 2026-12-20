@@ -158,6 +158,17 @@ __device__ __forceinline__ void bm3dIHaar8(float x[8], float y[8]) {
     }
 }
 
+// 8bit原画の4画素の内積。整数内積命令のないGPUでも同じ値を求める。
+__device__ __forceinline__ unsigned bm3dDot(unsigned x, unsigned y, unsigned sum) {
+#if __CUDA_ARCH__ >= 610
+    return __dp4a(x, y, sum);
+#else
+#pragma unroll
+    for (int i = 0; i < 4; i++) sum += ((x >> (8 * i)) & 255) * ((y >> (8 * i)) & 255);
+    return sum;
+#endif
+}
+
 // 原画と推定画像で探索を共用する。保持数だけを8、16、32に特殊化し、
 // 任意のgroupSizeでも出力先の間隔と採用数は指定値を使う。
 template<typename Type, int capacity>
@@ -172,12 +183,28 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
     const int rx = rgx * blockStep;
     const int ry = rgy * blockStep;
     const int refId = rgy * refCountX + rgx;
+    constexpr bool packed = sizeof(Type) == 1;
+    constexpr int cacheRows = capacity <= 16 ? 8 : 0;
     float ref[8][8];
+    unsigned refWords[8][2], refSq[8];
 #pragma unroll
     for (int j = 0; j < 8; j++) {
+        if (j < cacheRows) {
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            ref[j][i] = bm3dReadPixel<Type>((const uint8_t *)src, srcPitch, rx + i, ry + j, width, height);
+            for (int i = 0; i < 8; i++) {
+                ref[j][i] = bm3dReadPixel<Type>((const uint8_t *)src, srcPitch, rx + i, ry + j, width, height);
+            }
+        }
+        if (packed) {
+            refSq[j] = 0;
+#pragma unroll
+            for (int k = 0; k < 2; k++) {
+                unsigned word = 0;
+#pragma unroll
+                for (int i = 0; i < 4; i++) word |= (unsigned)ref[j][4 * k + i] << (8 * i);
+                refWords[j][k] = word;
+                refSq[j] = bm3dDot(word, word, refSq[j]);
+            }
         }
     }
     float distances[capacity];
@@ -185,57 +212,96 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
 #pragma unroll
     for (int i = 0; i < capacity; i++) {
         distances[i] = 1e30f;
-        positions[i] = 0;
+        positions[i] = UINT_MAX;
     }
     int count = 0;
-    const int first = -bmRange - (sizeof(Type) == 1 ? ((rx - bmRange) & 3) : 0);
+    const int first = -bmRange - (packed ? ((rx - bmRange) & 3) : 0);
     for (int back = 0; back <= ringFilled; back++) {
         const int slot = back ? (ringCursor + ringRadius - back) % ringRadius : 0;
         const uint8_t *frame = back ? (const uint8_t *)ring + (size_t)slot * slotStride : (const uint8_t *)src;
         const int pitch = back ? ringPitch : srcPitch;
         for (int wy = -bmRange; wy <= bmRange; wy++) {
             for (int wx = first; wx <= bmRange; wx += 4) {
-                // 隣接4候補で11画素を共有する。12bitでも閾値以下の整数SSDはfloatで正確に表現できる。
                 const int x = rx + wx;
                 float dist[4] = {};
+                if (packed) {
+                    // 参照の二乗和は使い回し、候補の二乗和と内積からSSDを求める。
+                    const unsigned limit = min((unsigned)threshold, positions[capacity - 1] >> 17);
+                    unsigned sum[4] = {};
 #pragma unroll
-                for (int j = 0; j < 8; j++) {
-                    const Type *row = (const Type *)(frame + (size_t)max(0, min(ry + wy + j, height - 1)) * pitch);
-                    float pixels[11];
-                    if (sizeof(Type) == 1 && (pitch & 3) == 0 && x >= 0 && x + 11 < width) {
-                        const unsigned *p = (const unsigned *)(row + x);
+                    for (int j = 0; j < 8; j++) {
+                        const uint8_t *row = frame + (size_t)max(0, min(ry + wy + j, height - 1)) * pitch;
+                        unsigned words[3] = {};
+                        if ((pitch & 3) == 0 && x >= 0 && x + 12 <= width) {
 #pragma unroll
-                        for (int i = 0; i < 11; i++) pixels[i] = (float)((p[i / 4] >> (8 * (i % 4))) & 255);
-                    } else {
+                            for (int i = 0; i < 3; i++) words[i] = ((const unsigned *)(row + x))[i];
+                        } else {
 #pragma unroll
-                        for (int i = 0; i < 11; i++) pixels[i] = (float)row[max(0, min(x + i, width - 1))];
-                    }
-#pragma unroll
-                    for (int i = 0; i < 8; i++) {
+                            for (int i = 0; i < 11; i++) {
+                                words[i / 4] |= (unsigned)row[max(0, min(x + i, width - 1))] << (8 * (i % 4));
+                            }
+                        }
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            const float diff = ref[j][i] - pixels[i + c];
-                            dist[c] += diff * diff;
+                            const unsigned p = __funnelshift_r(words[0], words[1], 8 * c);
+                            const unsigned q = __funnelshift_r(words[1], words[2], 8 * c);
+                            const unsigned sq = bm3dDot(p, p, bm3dDot(q, q, refSq[j]));
+                            const unsigned prod = bm3dDot(refWords[j][0], p, bm3dDot(refWords[j][1], q, 0));
+                            sum[c] += sq - 2 * prod;
                         }
+                        if ((j == 1 || j == 4) && min(min(sum[0], sum[1]), min(sum[2], sum[3])) > limit) break;
+                    }
+#pragma unroll
+                    for (int c = 0; c < 4; c++) dist[c] = (float)sum[c];
+                } else {
+                    // 部分SSDが全候補で上限を超えたら残りを省略する。
+                    const float limit = fminf(threshold, distances[capacity - 1]);
+#pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        const Type *row = (const Type *)(frame + (size_t)max(0, min(ry + wy + j, height - 1)) * pitch);
+                        float pixels[11];
+#pragma unroll
+                        for (int i = 0; i < 11; i++) pixels[i] = (float)row[max(0, min(x + i, width - 1))];
+#pragma unroll
+                        for (int i = 0; i < 8; i++) {
+                            const float r = j < cacheRows ? ref[j][i]
+                                : bm3dReadPixel<Type>((const uint8_t *)src, srcPitch, rx + i, ry + j, width, height);
+#pragma unroll
+                            for (int c = 0; c < 4; c++) {
+                                const float diff = r - pixels[i + c];
+                                dist[c] += diff * diff;
+                            }
+                        }
+                        if ((j == 0 || j == 3) && fminf(fminf(dist[0], dist[1]), fminf(dist[2], dist[3])) > limit) break;
                     }
                 }
 #pragma unroll
                 for (int c = 0; c < 4; c++) {
                     const float d = dist[c];
-                    if (wx + c < -bmRange || wx + c > bmRange || d > threshold || d >= distances[capacity - 1]) continue;
-                    // 座標差は±32、履歴は最大4。同距離では探索順を保つ。
+                    if (wx + c < -bmRange || wx + c > bmRange || d > threshold) continue;
+                    // 下位17bitは探索順（履歴3bit、縦横各7bit）。同距離は先着優先。
                     const unsigned pos = (back << 14) | ((wy + 32) << 7) | (wx + c + 32);
+                    if (packed) {
+                        // 8bit原画の採用距離は0～2500なので位置と合わせて1ワードに収まる。
+                        const unsigned key = ((unsigned)d << 17) | pos;
+                        if (key >= positions[capacity - 1]) continue;
 #pragma unroll
-                    for (int i = capacity - 1; i > 0; i--) {
-                        if (d < distances[i]) {
-                            const bool shift = d < distances[i - 1];
-                            distances[i] = shift ? distances[i - 1] : d;
-                            positions[i] = shift ? positions[i - 1] : pos;
+                        for (int i = capacity - 1; i > 0; i--) {
+                            positions[i] = min(max(key, positions[i - 1]), positions[i]);
                         }
-                    }
-                    if (d < distances[0]) {
-                        distances[0] = d;
-                        positions[0] = pos;
+                        positions[0] = min(positions[0], key);
+                    } else {
+                        if (d >= distances[capacity - 1]) continue;
+#pragma unroll
+                        for (int i = capacity - 1; i > 0; i--) {
+                            const unsigned p = d < distances[i - 1] ? positions[i - 1] : pos;
+                            positions[i] = d < distances[i] ? p : positions[i];
+                            distances[i] = fminf(fmaxf(d, distances[i - 1]), distances[i]);
+                        }
+                        if (d < distances[0]) {
+                            distances[0] = d;
+                            positions[0] = pos;
+                        }
                     }
                     count = min(count + 1, groupSize);
                 }
@@ -255,10 +321,9 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
     }
 }
 
-// 1参照点を8×8スレッドで処理する。行、列、ブロック方向で
-// 読み出す場合も、共有メモリの同一バンクにアクセスが集中しない配置。
+// 各行の8要素を連続配置すると、行方向の共有メモリアクセスをまとめられる。
 __device__ __forceinline__ int bm3dTileIndex(int n, int y, int x) {
-    return n * 64 + (y ^ n) * 8 + (x ^ n);
+    return n * 64 + y * 8 + x;
 }
 
 // 行を変換して列に持ち替える。逆変換でも元の行→列の順を保つ。
@@ -275,7 +340,7 @@ __device__ __forceinline__ void bm3dTransformTile(float *tile, float v[8], int n
 #pragma unroll
     for (int i = 0; i < 8; i++) v[i] *= BM3D_DCT_NORM_2D;
     if (!inverse) {
-        __syncthreads();
+        // 各列は読み出したスレッド自身が上書きする。Haar方向に持ち替える直前だけ同期する。
 #pragma unroll
         for (int i = 0; i < 8; i++) tile[bm3dTileIndex(n, i, line)] = v[i];
         __syncthreads();
@@ -360,11 +425,10 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
                 sum += 1.0f;
             }
         }
+        // 次の組でestimateを再利用する前に、原画のbm3dTransformTile内で必ず同期する。
         bm3dIHaar8(coeff, noise);
 #pragma unroll
         for (int i = 0; i < 8; i++) tile[bm3dTileIndex(i, n, line)] = noise[i];
-        // 次の組でestimateを再利用する前に全員の読み出しを終える。
-        if (wiener) __syncthreads();
     }
 
     // 重みは8枚ごとに分けず、全ブロックの係数から算出する。
