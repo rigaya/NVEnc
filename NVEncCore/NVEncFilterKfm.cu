@@ -2595,7 +2595,7 @@ __global__ void kernel_kfm_ucf_preprocess(
     const int maxValue = (1 << bitDepth) - 1;
     __shared__ Type vertical[4][152];
     __shared__ int horizontalOffset[128 / channels];
-    __shared__ float horizontalCoeff[128 / channels * 9];
+    __shared__ float horizontalCoeff[32][4 / channels * 9 + 1];
     // 横係数は全行で共通なので、協調ロードして既存のV段完了同期で共有する。
     // 係数値とH段の加算順序は変えず、同じ係数を各行がglobalから繰り返し読むのを避ける。
     const int localLinear = ly * 32 + lx;
@@ -2604,10 +2604,15 @@ __global__ void kernel_kfm_ucf_preprocess(
     }
     for (int i = localLinear; i < 128 / channels * 9; i += 128) {
         const int hx = min((baseX >> shift) + i / 9, planeWidth - 1);
-        horizontalCoeff[i] = coeffH[hx * 9 + i % 9];
+        // 4画素分ごとに1要素空けて、隣接laneの係数が同じバンクに集中するのを防ぐ。
+        constexpr int stride = 4 / channels * 9;
+        horizontalCoeff[i / stride][i % stride] = coeffH[hx * 9 + i % 9];
     }
     if (y < height) {
         const int begin = offsetV[y];
+        float cv[9];
+        #pragma unroll
+        for (int i = 0; i < 9; i++) cv[i] = coeffV[y * 9 + i];
         // 128列を4画素ずつ処理した後、残りは1laneに1画素ずつ配って末尾の偏りを減らす。
         #pragma unroll
         for (int pass = 0; pass < 2; pass++) {
@@ -2631,7 +2636,7 @@ __global__ void kernel_kfm_ucf_preprocess(
                     #pragma unroll
                     for (int j = 0; j < 4; j++) pixels[j] = row[min(sx + j, width + srcXOffset - 1)];
                 }
-                const float c = coeffV[y * 9 + i];
+                const float c = cv[i];
                 if (tail) {
                     result[0] += float(pixels[0]) * c;
                 } else {
@@ -2652,6 +2657,27 @@ __global__ void kernel_kfm_ucf_preprocess(
     const int neutral = 1 << (bitDepth - 1);
     const Type *original = (const Type *)(src + (y * srcYStep + srcYOffset) * srcPitch) + srcXOffset;
     Type *out = (Type *)(dst + y * dstPitch);
+    const auto *weights = horizontalCoeff[lx];
+    if constexpr (channels == 1) {
+        // 連続する4個の9タップ窓は12画素を共有する。端で窓が重なる場合は下の個別処理に戻す。
+        const int start = horizontalOffset[lx * 4];
+        if (x + 3 < width && start + 11 < width && horizontalOffset[lx * 4 + 1] == start + 1
+            && horizontalOffset[lx * 4 + 2] == start + 2 && horizontalOffset[lx * 4 + 3] == start + 3) {
+            float samples[12];
+            #pragma unroll
+            for (int i = 0; i < 12; i++) samples[i] = float(vertical[ly][start - origin + i]);
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float result = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 9; i++) result += samples[i + j] * weights[j * 9 + i];
+                const int noise = int(clamp(result, 0.0f, float(maxValue)) + 0.5f);
+                const int value = (int(original[x + j]) - noise + neutral * 2) >> 1;
+                out[x + j] = Type(clamp(kfm_ucf_limiter(value, neutral, maxValue, nmin << max(bitDepth - 8, 0), range << max(bitDepth - 8, 0)), 0, maxValue));
+            }
+            return;
+        }
+    }
     #pragma unroll
     for (int j = 0; j < 4; j++) {
         const int xx = min(x + j, width - 1);
@@ -2662,7 +2688,7 @@ __global__ void kernel_kfm_ucf_preprocess(
         #pragma unroll
         for (int i = 0; i < 9; i++) {
             const int ix = planeWidth >= 9 ? begin + i : min(begin + i, planeWidth - 1);
-            result += float(vertical[ly][ix * channels + channel - origin]) * horizontalCoeff[localHx * 9 + i];
+            result += float(vertical[ly][ix * channels + channel - origin]) * weights[(j >> shift) * 9 + i];
         }
         const int noise = int(clamp(result, 0.0f, float(maxValue)) + 0.5f);
         const int value = (int(original[xx]) - noise + neutral * 2) >> 1;
@@ -2683,7 +2709,7 @@ __global__ void kernel_kfm_ucf_analyze_partial(
     const int localLinear = threadIdx.x + 32 * threadIdx.y;
     const int groupLinear = blockIdx.x + gridDim.x * blockIdx.y;
     // 16bitでも1項目の最大値は256 * 4 * 6 * 65535でuintに収まる。
-    __shared__ unsigned int partial[6][256];
+    __shared__ unsigned int partial[6][8];
     unsigned int sums[6] = { 0, 0, 0, 0, 0, 0 };
     #pragma unroll
     for (int j = 0; j < 4; j++) {
@@ -2714,17 +2740,17 @@ __global__ void kernel_kfm_ucf_analyze_partial(
         sums[4] += kfm_ucf_hsum4u<Type>(kfm_ucf_calc_combe4<Type>(a0, b0, c0, d0, e0));
 
         if (y & 1) {
-            const Type4 a = f0[x + (yy - 2) * pitch4];
+            const Type4 a = a0;
             const Type4 b = f1[x + (yy - 1) * pitch4];
-            const Type4 c = f0[x + yy * pitch4];
+            const Type4 c = c0;
             const Type4 d = f1[x + (yy + 1) * pitch4];
-            const Type4 e = f0[x + (yy + 2) * pitch4];
+            const Type4 e = e0;
             sums[5] += kfm_ucf_hsum4u<Type>(kfm_ucf_calc_combe4<Type>(a, b, c, d, e));
         } else {
             const Type4 a = f1[x + (yy - 2) * pitch4];
-            const Type4 b = f0[x + (yy - 1) * pitch4];
+            const Type4 b = b0;
             const Type4 c = f1[x + yy * pitch4];
-            const Type4 d = f0[x + (yy + 1) * pitch4];
+            const Type4 d = d0;
             const Type4 e = f1[x + (yy + 2) * pitch4];
             sums[5] += kfm_ucf_hsum4u<Type>(kfm_ucf_calc_combe4<Type>(a, b, c, d, e));
         }
@@ -2735,17 +2761,21 @@ __global__ void kernel_kfm_ucf_analyze_partial(
     // warp内で先に集約し、共有メモリとブロック同期を減らす。
     const int lane = localLinear & 31, warp = localLinear >> 5;
     for (int i = 0; i < 6; i++) {
+#if __CUDA_ARCH__ >= 800
+        sums[i] = __reduce_add_sync(0xffffffff, sums[i]);
+#else
         for (int step = 16; step > 0; step >>= 1) sums[i] += __shfl_down_sync(0xffffffff, sums[i], step);
+#endif
         if (lane == 0) partial[i][warp] = sums[i];
     }
     __syncthreads();
-    if (warp == 0) {
-        for (int i = 0; i < 6; i++) {
-            unsigned int sum = lane < 8 ? partial[i][lane] : 0;
-            for (int step = 16; step > 0; step >>= 1) sum += __shfl_down_sync(0xffffffff, sum, step);
-            if (lane == 0) partial[i][0] = sum;
-        }
+    // 6つの項目を別々のwarpで並行して集計する。
+    if (warp < 6) {
+        unsigned int sum = lane < 8 ? partial[warp][lane] : 0;
+        for (int step = 4; step > 0; step >>= 1) sum += __shfl_down_sync(0xffffffff, sum, step);
+        if (lane == 0) partial[warp][0] = sum;
     }
+    __syncthreads();
     if (localLinear == 0) {
         RGYKFM::NoiseResult result;
         result.noise0 = partial[0][0];
