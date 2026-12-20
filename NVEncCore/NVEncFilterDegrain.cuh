@@ -2815,6 +2815,28 @@ static __global__ void kernel_degrain_downsample_luma2x_cuda(
     *(TypePixel *)(dst + y * dstPitch + x * (int)sizeof(TypePixel)) = degrainClampPixel<TypePixel>((sum + 32) >> 6);
 }
 
+// 4出力画素に必要な10画素のうち中央8画素を整列ロードする。左右端は元の端画素を複製する。
+static __global__ void kernel_degrain_downsample_luma2x_4(
+    const uint8_t *src, int srcPitch, uint8_t *dst, int dstPitch, int width, int height, int dstHeight) {
+    const int x = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= dstHeight) return;
+    int sum[4] = {};
+    #pragma unroll
+    for (int ky = 0; ky < 4; ky++) {
+        const auto row = src + degrainClampInt(2 * y + ky - 1, 0, height - 1) * srcPitch;
+        const auto a = *(const uchar4 *)(row + x);
+        const auto b = *(const uchar4 *)(row + x + 4);
+        const int w = (ky == 0 || ky == 3) ? 1 : 3;
+        sum[0] += (row[max(0, x - 1)] + 3 * (a.x + a.y) + a.z) * w;
+        sum[1] += (a.y + 3 * (a.z + a.w) + b.x) * w;
+        sum[2] += (a.w + 3 * (b.x + b.y) + b.z) * w;
+        sum[3] += (b.y + 3 * (b.z + b.w) + row[min(x + 8, width - 1)]) * w;
+    }
+    *(uchar4 *)(dst + y * dstPitch + x / 2) = make_uchar4(
+        (sum[0] + 32) >> 6, (sum[1] + 32) >> 6, (sum[2] + 32) >> 6, (sum[3] + 32) >> 6);
+}
+
 static RGY_ERR launchNVEncDegrainDownsampleLuma2xImpl(
     const RGYFrameInfo &src, const CUMemBuf &dst, const int dstPitch, const int dstWidth, const int dstHeight, cudaStream_t stream) {
     const auto block = dim3(DEGRAIN_BLOCK_X, DEGRAIN_BLOCK_Y);
@@ -2823,6 +2845,12 @@ static RGY_ERR launchNVEncDegrainDownsampleLuma2xImpl(
         kernel_degrain_downsample_luma2x_cuda<uint16_t><<<grid, block, 0, stream>>>(
             src.ptr[0], src.pitch[0], reinterpret_cast<uint8_t *>(dst.ptr), dstPitch,
             src.width, src.height, dstWidth, dstHeight);
+    } else if (dstWidth * 2 == src.width && (src.width & 7) == 0
+        && (((uintptr_t)src.ptr[0] | (uintptr_t)dst.ptr | src.pitch[0] | dstPitch) & 3) == 0) {
+        const dim3 block4(32, 8);
+        const dim3 grid4(divCeil(dstWidth, 4 * block4.x), divCeil(dstHeight, block4.y));
+        kernel_degrain_downsample_luma2x_4<<<grid4, block4, 0, stream>>>(
+            src.ptr[0], src.pitch[0], reinterpret_cast<uint8_t *>(dst.ptr), dstPitch, src.width, src.height, dstHeight);
     } else {
         kernel_degrain_downsample_luma2x_cuda<uint8_t><<<grid, block, 0, stream>>>(
             src.ptr[0], src.pitch[0], reinterpret_cast<uint8_t *>(dst.ptr), dstPitch,
