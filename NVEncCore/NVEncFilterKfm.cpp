@@ -280,30 +280,18 @@ static std::string kfmStageDumpName(const char *stage) {
 
 static RGY_ERR kfmWaitEvents(cudaStream_t stream, const std::vector<RGYCudaEvent> &waitEvents) {
     for (const auto& waitEvent : waitEvents) {
-        if (waitEvent() != nullptr) {
-            const auto sts = err_to_rgy(cudaStreamWaitEvent(stream, waitEvent(), 0));
-            if (sts != RGY_ERR_NONE) {
-                return sts;
-            }
+        const auto sts = waitEvent.waitOnStream(stream);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
         }
     }
     return RGY_ERR_NONE;
 }
 
 static RGY_ERR kfmRecordEvent(cudaStream_t stream, RGYCudaEvent *event) {
-    if (!event) {
-        return RGY_ERR_NONE;
+    if (event) {
+        event->recordStream(stream);
     }
-    auto cudaEvent = std::shared_ptr<cudaEvent_t>(new cudaEvent_t(), cudaevent_deleter());
-    auto sts = err_to_rgy(cudaEventCreateWithFlags(cudaEvent.get(), cudaEventDisableTiming));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = err_to_rgy(cudaEventRecord(*cudaEvent, stream));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    event->set(cudaEvent);
     return RGY_ERR_NONE;
 }
 
@@ -1178,7 +1166,7 @@ RGY_ERR NVEncFilterKfm::retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slo
     slot->sourceFrame->frame.dataList.clear();
     slot->paddedFrame->frame.dataList.clear();
     slot->readyEvent.reset();
-    auto sts = kfmRecordEvent(stream, &slot->readyEvent);
+    auto sts = slot->readyEvent.recordSync(stream);
     if (sts != RGY_ERR_NONE) {
         sts = err_to_rgy(cudaStreamSynchronize(stream));
         if (sts != RGY_ERR_NONE) {
@@ -1570,7 +1558,7 @@ RGY_ERR NVEncFilterKfm::initRtgmc(const std::shared_ptr<NVEncFilterParamKfm>& pr
     // 0(全解放)だとresetのたびに定常分(17画像x3プレーン)をcudaFree/cudaMallocPitchし直し、
     // cudaFreeの暗黙同期も加わって遅くなる。reset時は17画像中15画像が返却済みなので、
     // 上限16で定常分は残り、それを超える高水位の余剰だけがtrimされる。
-    rtgmcParam->ediPoolResetRetainFrames = 16;
+    rtgmcParam->ediPoolResetRetainFrames = 64;
 
     rtgmc = std::make_unique<NVEncFilterRtgmc>();
     auto sts = rtgmc->init(rtgmcParam, m_pLog);
@@ -5414,7 +5402,7 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
             AddMessage(RGY_LOG_ERROR, _T("failed to submit KFM contains-combe count readback: %s.\n"), get_err_mes(sts));
             return sts;
         }
-        sts = kfmRecordEvent(stream, &containsCombeReadback->event);
+        sts = containsCombeReadback->event.recordSync(stream);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to record KFM contains-combe count readback event: %s.\n"), get_err_mes(sts));
             const auto syncSts = err_to_rgy(cudaStreamSynchronize(stream));
@@ -6844,7 +6832,7 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
         AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM UCF noise result buffer: %s.\n"), get_err_mes(sts));
         return sts;
     }
-    sts = kfmRecordEvent(stream, &pending.event);
+    sts = pending.event.recordSync(stream);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
@@ -7101,7 +7089,7 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
         AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM FMCount buffer: %s.\n"), get_err_mes(sts));
         return sts;
     }
-    sts = kfmRecordEvent(stream, &pending.event);
+    sts = pending.event.recordSync(stream);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
@@ -8413,10 +8401,10 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     }
                 }
                 if (!patched30) {
-                    if (deintEvent() == nullptr) {
+                    if (!deintEvent.valid()) {
                         sts = queueDeint30Copy();
                         if (sts != RGY_ERR_NONE) { return sts; }
-                        if (deintEvent() != nullptr) { copyWaitEvents.push_back(deintEvent); }
+                        if (deintEvent.valid()) { copyWaitEvents.push_back(deintEvent); }
                     }
                     const RGYFrameInfo *ucf30 = deint30;
                     if (prm->kfm.ucf) {

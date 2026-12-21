@@ -44,17 +44,59 @@ static constexpr int RGY_DEGRAIN_MAX_DELTA = 5;
 
 class RGYCudaEvent {
 public:
-    RGYCudaEvent() : m_event() {}
-    RGYCudaEvent(const std::shared_ptr<cudaEvent_t>& event) : m_event(event) {}
+    RGYCudaEvent() : m_event(), m_stream(nullptr), m_hasStream(false) {}
+    RGYCudaEvent(const std::shared_ptr<cudaEvent_t>& event) : m_event(event), m_stream(nullptr), m_hasStream(false) {}
     ~RGYCudaEvent() {}
 
     cudaEvent_t operator()() const { return m_event ? *m_event : nullptr; }
-    void reset() { m_event.reset(); }
-    void set(const std::shared_ptr<cudaEvent_t>& event) { m_event = event; }
+    bool valid() const { return m_hasStream || m_event != nullptr; }
+    bool hasStream() const { return m_hasStream; }
+    cudaStream_t stream() const { return m_stream; }
+    void reset() { m_event.reset(); m_stream = nullptr; m_hasStream = false; }
+    void set(const std::shared_ptr<cudaEvent_t>& event) { m_event = event; m_stream = nullptr; m_hasStream = false; }
+    void set(const std::shared_ptr<cudaEvent_t>& event, cudaStream_t stream) { m_event = event; m_stream = stream; m_hasStream = true; }
+    void recordStream(cudaStream_t stream) { m_event.reset(); m_stream = stream; m_hasStream = true; }
+    RGY_ERR recordSync(cudaStream_t stream) {
+        auto cudaEvent = std::shared_ptr<cudaEvent_t>(new cudaEvent_t(), cudaevent_deleter());
+        auto sts = err_to_rgy(cudaEventCreateWithFlags(cudaEvent.get(), cudaEventDisableTiming));
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        sts = err_to_rgy(cudaEventRecord(*cudaEvent, stream));
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        set(cudaEvent, stream);
+        return RGY_ERR_NONE;
+    }
+    RGY_ERR waitOnStream(cudaStream_t stream) const {
+        // 同一FIFOストリーム上の依存は暗黙に保証されるためcudaStreamWaitEventを省略する。
+        if (m_hasStream && m_stream == stream) {
+            return RGY_ERR_NONE;
+        }
+        if (m_event) {
+            return err_to_rgy(cudaStreamWaitEvent(stream, *m_event, 0));
+        }
+        if (m_hasStream) {
+            return err_to_rgy(cudaStreamSynchronize(m_stream));
+        }
+        return RGY_ERR_NONE;
+    }
+    RGY_ERR synchronize() const {
+        if (m_event) {
+            return err_to_rgy(cudaEventSynchronize(*m_event));
+        }
+        if (m_hasStream) {
+            return err_to_rgy(cudaStreamSynchronize(m_stream));
+        }
+        return RGY_ERR_NONE;
+    }
     std::shared_ptr<cudaEvent_t> shared() const { return m_event; }
 
 private:
     std::shared_ptr<cudaEvent_t> m_event;
+    cudaStream_t m_stream;
+    bool m_hasStream;
 };
 
 struct RGYFilterDegrainFrameSet {
@@ -342,7 +384,7 @@ struct RGYDegrainTemporalMixPlanState {
 
     bool reusable(const size_t cmpBytes, const uint32_t cmpThsad, const uint32_t cmpDisableMask) const {
         return plan != nullptr
-            && event() != nullptr
+            && event.valid()
             && bytes == cmpBytes
             && thsad == cmpThsad
             && disableMask == cmpDisableMask;

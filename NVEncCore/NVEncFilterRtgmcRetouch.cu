@@ -153,30 +153,18 @@ const char *rtgmcRetouchDumpTargetForStage(const std::string& stage) {
 
 static RGY_ERR rtgmcRetouchWaitEvents(cudaStream_t stream, const std::vector<RGYCudaEvent> &waitEvents) {
     for (const auto& waitEvent : waitEvents) {
-        if (waitEvent() != nullptr) {
-            const auto sts = err_to_rgy(cudaStreamWaitEvent(stream, waitEvent(), 0));
-            if (sts != RGY_ERR_NONE) {
-                return sts;
-            }
+        const auto sts = waitEvent.waitOnStream(stream);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
         }
     }
     return RGY_ERR_NONE;
 }
 
 static RGY_ERR rtgmcRetouchRecordEvent(cudaStream_t stream, RGYCudaEvent *event) {
-    if (!event) {
-        return RGY_ERR_NONE;
+    if (event) {
+        event->recordStream(stream);
     }
-    auto cudaEvent = std::shared_ptr<cudaEvent_t>(new cudaEvent_t(), cudaevent_deleter());
-    auto sts = err_to_rgy(cudaEventCreateWithFlags(cudaEvent.get(), cudaEventDisableTiming));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = err_to_rgy(cudaEventRecord(*cudaEvent, stream));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    event->set(cudaEvent);
     return RGY_ERR_NONE;
 }
 }

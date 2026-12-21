@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "NVEncFilter.h"
+#include "NVEncFilterDegrainMV.h"
 
 static constexpr uint8_t RGY_RTGMC_REPAIR_THIN_WIDE_CORE = 1 << 0;
 static constexpr uint8_t RGY_RTGMC_REPAIR_THIN_CORE_BLEND = 1 << 1;
@@ -216,10 +217,10 @@ protected:
         int fcHy = 0;
         std::array<RepairPlane, 6> stages;
         int stageCount = 0;
-        std::shared_ptr<cudaEvent_t> lastEvent;
+        RGYCudaEvent lastEvent;
         void clear() {
             // 前回のconsumerが完了してから中間プレーンを解放する。
-            if (lastEvent) cudaEventSynchronize(*lastEvent);
+            if (lastEvent.valid()) lastEvent.synchronize();
             stageCount = 0;
             temporal.reset();
             delta.reset();
@@ -234,18 +235,19 @@ protected:
     struct SharedFramePool : public std::enable_shared_from_this<SharedFramePool> {
         struct Entry {
             std::unique_ptr<CUFrameBuf> frame;
-            std::unique_ptr<cudaEvent_t, cudaevent_deleter> readyEvent;
         };
         std::deque<Entry> frames;
+        cudaStream_t lastStream = nullptr;
+        bool hasLastStream = false;
 
         SharedFramePool() : frames() {};
-        std::shared_ptr<CUFrameBuf> get(const RGYFrameInfo &frameInfo);
+        std::shared_ptr<CUFrameBuf> get(const RGYFrameInfo &frameInfo, cudaStream_t stream = nullptr, bool hasStream = false);
         void recycle(CUFrameBuf *frame);
         void clear();
     };
     struct SceneChangeBufferEntry {
         std::unique_ptr<CUMemBuf> buffer;
-        std::shared_ptr<cudaEvent_t> readyEvent;
+        RGYCudaEvent readyEvent;
     };
     struct PendingSceneChangePlane {
         RGY_PLANE plane;
@@ -255,7 +257,7 @@ protected:
         uint64_t sceneThreshold;
         // 先頭4要素が判定、続く領域が4方向の部分和。GPU上だけで受け渡す。
         std::unique_ptr<CUMemBuf> partial;
-        std::shared_ptr<cudaEvent_t> readyEvent;
+        RGYCudaEvent readyEvent;
 
         PendingSceneChangePlane() :
             plane(RGY_PLANE_Y), planeName(), smoothRadius(0), groupCount(0), sceneThreshold(0),
@@ -292,14 +294,14 @@ protected:
     RGY_ERR allocCacheFrames(const RGYFrameInfo &frameInfo);
     RGY_ERR setupSearchRefine1Resources(const RGYFrameInfo &frameInfo, bool processChroma);
     RGY_ERR setupSearchRefine2Resources(const RGYFrameInfo &frameInfo, bool processChroma);
-    std::shared_ptr<CUFrameBuf> createSearchLumaFrame(const RGYFrameInfo &frameInfo, bool includeChroma);
+    std::shared_ptr<CUFrameBuf> createSearchLumaFrame(const RGYFrameInfo &frameInfo, bool includeChroma, cudaStream_t stream);
     std::unique_ptr<CUFrameBuf> createPlaneFrame(const RGYFrameInfo &frameInfo);
     RGY_ERR pushCacheFrame(const RGYFrameInfo *pInputFrame, cudaStream_t stream);
     RGY_ERR checkSameResolutionPlanePitches(const TCHAR *stageName, const std::vector<const RGYFrameInfo *> &planes);
     RGY_ERR checkTemporalPlanePitches(const TCHAR *planeName,
         const RGYFrameInfo *prev2, const RGYFrameInfo *prev, const RGYFrameInfo *cur, const RGYFrameInfo *next, const RGYFrameInfo *next2);
-    std::unique_ptr<CUMemBuf> getSceneChangeBuffer(size_t requiredSize, std::shared_ptr<cudaEvent_t> *readyEvent);
-    void recycleSceneChangeBuffer(std::unique_ptr<CUMemBuf> &&buf, const std::shared_ptr<cudaEvent_t> &readyEvent);
+    std::unique_ptr<CUMemBuf> getSceneChangeBuffer(size_t requiredSize, RGYCudaEvent *readyEvent);
+    void recycleSceneChangeBuffer(std::unique_ptr<CUMemBuf> &&buf, const RGYCudaEvent &readyEvent);
     RGY_ERR submitSceneChangePlane(PendingSceneChangePlane *pending,
         const RGYFrameInfo *prev2, const RGYFrameInfo *prev, const RGYFrameInfo *cur, const RGYFrameInfo *next, const RGYFrameInfo *next2,
         RGY_PLANE plane, const TCHAR *planeName, int smoothRadius, cudaStream_t stream);

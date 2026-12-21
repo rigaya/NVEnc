@@ -27,6 +27,7 @@
 // ------------------------------------------------------------------------------------------
 
 #include "NVEncFilterRtgmcSearchPrefilter.h"
+#include "NVEncFilterDegrain.h"
 
 #include <algorithm>
 #include <array>
@@ -158,24 +159,23 @@ NVEncFilterRtgmcSearchPrefilter::NVEncFilterRtgmcSearchPrefilter() :
     m_name = _T("rtgmc-search-prefilter");
 }
 
-std::shared_ptr<CUFrameBuf> NVEncFilterRtgmcSearchPrefilter::SharedFramePool::get(const RGYFrameInfo &frameInfo) {
+std::shared_ptr<CUFrameBuf> NVEncFilterRtgmcSearchPrefilter::SharedFramePool::get(const RGYFrameInfo &frameInfo, cudaStream_t stream, bool hasStream) {
     if (frameInfo.width <= 0 || frameInfo.height <= 0) {
         return nullptr;
+    }
+    if (hasStream) {
+        // 別ストリームから再利用する場合のみ前ストリーム完了を待つ。同一FIFOストリームなら待機不要。
+        if (hasLastStream && lastStream != stream) {
+            cudaStreamSynchronize(lastStream);
+        }
+        lastStream = stream;
+        hasLastStream = true;
     }
     auto pooled = std::find_if(frames.begin(), frames.end(), [&frameInfo](const Entry &candidate) {
         return candidate.frame && !cmpFrameInfoCspResolution(&candidate.frame->frame, &frameInfo);
     });
-    // 返却直後の画像へのホスト待ちでGPU投入が途切れないよう、FIFOに空き4枚を残す。
-    constexpr size_t reuseLag = 4;
-    if (frames.size() <= reuseLag) {
-        pooled = frames.end();
-    }
     std::unique_ptr<CUFrameBuf> frame;
     if (pooled != frames.end()) {
-        if (pooled->readyEvent) {
-            cudaEventSynchronize(*pooled->readyEvent);
-            pooled->readyEvent.reset();
-        }
         frame = std::move(pooled->frame);
         frames.erase(pooled);
     } else {
@@ -199,22 +199,17 @@ void NVEncFilterRtgmcSearchPrefilter::SharedFramePool::recycle(CUFrameBuf *frame
         frame->frame.dataList.clear();
         Entry entry;
         entry.frame.reset(frame);
-        entry.readyEvent = std::unique_ptr<cudaEvent_t, cudaevent_deleter>(new cudaEvent_t(), cudaevent_deleter());
-        if (cudaEventCreateWithFlags(entry.readyEvent.get(), cudaEventDisableTiming) == cudaSuccess) {
-            cudaEventRecord(*entry.readyEvent, 0);
-        } else {
-            entry.readyEvent.reset();
-        }
         frames.emplace_back(std::move(entry));
     }
 }
 
 void NVEncFilterRtgmcSearchPrefilter::SharedFramePool::clear() {
+    if (hasLastStream) {
+        cudaStreamSynchronize(lastStream);
+        hasLastStream = false;
+        lastStream = nullptr;
+    }
     for (auto &entry : frames) {
-        if (entry.readyEvent) {
-            cudaEventSynchronize(*entry.readyEvent);
-            entry.readyEvent.reset();
-        }
         if (entry.frame) {
             entry.frame->frame.dataList.clear();
         }
@@ -307,12 +302,8 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::buildKernel(const std::shared_ptr<NVEnc
 
 RGY_ERR NVEncFilterRtgmcSearchPrefilter::recordRepairUse(const int planeIndex, const RGY_ERR status, cudaStream_t stream) {
     auto &resources = m_repairPlaneResources[planeIndex];
-    const auto recorded = err_to_rgy(cudaEventRecord(*resources.lastEvent, stream));
-    if (recorded != RGY_ERR_NONE) {
-        // 記録できない場合も、投入済み処理が終わるまで資源を解放・再利用しない。
-        cudaStreamSynchronize(stream);
-    }
-    return status != RGY_ERR_NONE ? status : recorded;
+    resources.lastEvent.recordStream(stream);
+    return status;
 }
 
 RGY_ERR NVEncFilterRtgmcSearchPrefilter::setupRepairResources(const NVEncFilterParamRtgmcSearchPrefilter &prm, const bool processChroma) {
@@ -364,12 +355,7 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::setupRepairResources(const NVEncFilterP
             }
             // coreはDの縦近傍を読むが、Dだけは元画素と同様にクランプしてよい。
         }
-        resources.lastEvent = std::shared_ptr<cudaEvent_t>(new cudaEvent_t(), cudaevent_deleter());
-        const auto eventStatus = err_to_rgy(cudaEventCreateWithFlags(resources.lastEvent.get(), cudaEventDisableTiming));
-        if (eventStatus != RGY_ERR_NONE) {
-            resources.lastEvent.reset();
-            return eventStatus;
-        }
+        resources.lastEvent.reset();
         return RGY_ERR_NONE;
     };
     auto sts = setupPlane(0, RGY_PLANE_Y);
@@ -382,9 +368,9 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::emitRepairFC(const int planeIndex,
     const RGYFrameInfo &next, const RGYFrameInfo &next2,
     const NVEncFilterParamRtgmcSearchPrefilter &prm, const uint32_t *sceneFlags, cudaStream_t stream) {
     auto &resources = m_repairPlaneResources[planeIndex];
-    if (!resources.temporal || !resources.delta || !resources.lastEvent || !resources.corrected) return RGY_ERR_NULL_PTR;
+    if (!resources.temporal || !resources.delta || !resources.corrected) return RGY_ERR_NULL_PTR;
     // 同じ領域をU/Vや次フレームが再利用する前に、最後のconsumerを待つ。
-    auto sts = err_to_rgy(cudaStreamWaitEvent(stream, *resources.lastEvent, 0));
+    auto sts = resources.lastEvent.waitOnStream(stream);
     if (sts != RGY_ERR_NONE) return sts;
     const auto tc = getPlane(&resources.temporal->frame, RGY_PLANE_Y);
     const auto delta = getPlane(&resources.delta->frame, RGY_PLANE_Y);
@@ -759,9 +745,9 @@ std::unique_ptr<CUFrameBuf> NVEncFilterRtgmcSearchPrefilter::createPlaneFrame(co
     return frame;
 }
 
-std::shared_ptr<CUFrameBuf> NVEncFilterRtgmcSearchPrefilter::createSearchLumaFrame(const RGYFrameInfo &frameInfo, const bool includeChroma) {
+std::shared_ptr<CUFrameBuf> NVEncFilterRtgmcSearchPrefilter::createSearchLumaFrame(const RGYFrameInfo &frameInfo, const bool includeChroma, cudaStream_t stream) {
     const auto searchFrameInfo = rtgmcSearchPrefilterSearchFrameInfo(frameInfo, includeChroma);
-    return m_searchLumaPool ? m_searchLumaPool->get(searchFrameInfo) : nullptr;
+    return m_searchLumaPool ? m_searchLumaPool->get(searchFrameInfo, stream, true) : nullptr;
 }
 
 int NVEncFilterRtgmcSearchPrefilter::cacheIndex(int frame) const {
@@ -793,7 +779,7 @@ std::shared_ptr<CUFrameBuf> NVEncFilterRtgmcSearchPrefilter::resolveCacheFrameSh
 RGY_ERR NVEncFilterRtgmcSearchPrefilter::pushCacheFrame(const RGYFrameInfo *pInputFrame, cudaStream_t stream) {
     auto &cacheFrame = m_cacheFrames[cacheIndex(m_inputCount)];
     if (!cacheFrame || cmpFrameInfoCspResolution(&cacheFrame->frame, pInputFrame) || cacheFrame.use_count() > 1) {
-        cacheFrame = m_cacheFramePool ? m_cacheFramePool->get(*pInputFrame) : nullptr;
+        cacheFrame = m_cacheFramePool ? m_cacheFramePool->get(*pInputFrame, stream, true) : nullptr;
         if (!cacheFrame) {
             return RGY_ERR_MEMORY_ALLOC;
         }
@@ -842,7 +828,7 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::checkTemporalPlanePitches(const TCHAR *
 }
 
 std::unique_ptr<CUMemBuf> NVEncFilterRtgmcSearchPrefilter::getSceneChangeBuffer(const size_t requiredSize,
-    std::shared_ptr<cudaEvent_t> *readyEvent) {
+    RGYCudaEvent *readyEvent) {
     auto pooled = std::find_if(m_sceneChangeBufferPool.begin(), m_sceneChangeBufferPool.end(), [requiredSize](const SceneChangeBufferEntry &entry) {
         return entry.buffer && entry.buffer->nSize >= requiredSize;
     });
@@ -859,7 +845,7 @@ std::unique_ptr<CUMemBuf> NVEncFilterRtgmcSearchPrefilter::getSceneChangeBuffer(
 }
 
 void NVEncFilterRtgmcSearchPrefilter::recycleSceneChangeBuffer(std::unique_ptr<CUMemBuf> &&buf,
-    const std::shared_ptr<cudaEvent_t> &readyEvent) {
+    const RGYCudaEvent &readyEvent) {
     if (buf) m_sceneChangeBufferPool.push_back({ std::move(buf), readyEvent });
 }
 
@@ -894,25 +880,23 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::submitSceneChangePlane(PendingSceneChan
     }
     pending->groupCount = groupCount;
     pending->sceneThreshold = (uint64_t)RTGMC_SEARCH_PREFILTER_SCENECHANGE * (uint64_t)cur->width * (uint64_t)cur->height;
-    if (pending->readyEvent) {
-        const auto waitErr = err_to_rgy(cudaStreamWaitEvent(stream, *pending->readyEvent, 0));
+    if (pending->readyEvent.valid()) {
+        const auto waitErr = pending->readyEvent.waitOnStream(stream);
         if (waitErr != RGY_ERR_NONE) return waitErr;
     }
-    auto ready = std::shared_ptr<cudaEvent_t>(new cudaEvent_t(), cudaevent_deleter());
-    auto err = err_to_rgy(cudaEventCreateWithFlags(ready.get(), cudaEventDisableTiming));
-    if (err != RGY_ERR_NONE) return err;
-    err = rtgmcSearchPrefilterLaunchFuncs(*cur, smoothRadius)->scenechange(*prev2, *prev, *cur, *next, *next2,
+    auto err = rtgmcSearchPrefilterLaunchFuncs(*cur, smoothRadius)->scenechange(*prev2, *prev, *cur, *next, *next2,
         (uint32_t *)pending->partial->ptr, groupCount, smoothRadius, stream);
     if (err == RGY_ERR_NONE) {
         err = launchRtgmcSearchPrefilterScenechangeReduce((uint32_t *)pending->partial->ptr, groupCount,
             pending->sceneThreshold, smoothRadius, stream);
     }
     // 途中失敗時も、投入済みの部分和カーネルまでを保護する。
-    const auto recordErr = err_to_rgy(cudaEventRecord(*ready, stream));
-    if (recordErr == RGY_ERR_NONE) pending->readyEvent = ready;
-    if (err != RGY_ERR_NONE || recordErr != RGY_ERR_NONE) {
-        if (recordErr == RGY_ERR_NONE) recycleSceneChangeBuffer(std::move(pending->partial), ready);
-        return err != RGY_ERR_NONE ? err : recordErr;
+    RGYCudaEvent ready;
+    ready.recordStream(stream);
+    pending->readyEvent = ready;
+    if (err != RGY_ERR_NONE) {
+        recycleSceneChangeBuffer(std::move(pending->partial), ready);
+        return err;
     }
     return RGY_ERR_NONE;
 }
@@ -920,7 +904,7 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::submitSceneChangePlane(PendingSceneChan
 RGY_ERR NVEncFilterRtgmcSearchPrefilter::checkSceneChangePlane(PendingSceneChangePlane *pending,
     const int currentFrame, cudaStream_t stream) {
     if (!pending || !pending->partial) return RGY_ERR_NONE;
-    auto err = err_to_rgy(cudaStreamWaitEvent(stream, *pending->readyEvent, 0));
+    auto err = pending->readyEvent.waitOnStream(stream);
     if (err != RGY_ERR_NONE) return err;
     std::vector<uint32_t> state(((size_t)pending->groupCount + 1) * 4);
     err = err_to_rgy(cudaMemcpyAsync(state.data(), pending->partial->ptr, state.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
@@ -1080,7 +1064,7 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefi
         return err;
     }
     if (useSeparateSearchLuma) {
-        searchLumaFrame = createSearchLumaFrame(*cur, attachSearchChroma);
+        searchLumaFrame = createSearchLumaFrame(*cur, attachSearchChroma, stream);
         if (!searchLumaFrame) {
             AddMessage(RGY_LOG_ERROR, _T("failed to allocate rtgmc-search-prefilter search luma frame.\n"));
             return RGY_ERR_MEMORY_ALLOC;
@@ -1573,21 +1557,18 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::resolvePendingSearchPrefilterFrame(RGYF
             const auto err = checkSceneChangePlane(&plane, pending.currentFrame, stream);
             if (err != RGY_ERR_NONE) return err;
         }
-        if (plane.readyEvent) {
-            const auto err = err_to_rgy(cudaStreamWaitEvent(stream, *plane.readyEvent, 0));
+        if (plane.readyEvent.valid()) {
+            const auto err = plane.readyEvent.waitOnStream(stream);
             if (err != RGY_ERR_NONE) return err;
         }
     }
-    auto completed = std::shared_ptr<cudaEvent_t>(new cudaEvent_t(), cudaevent_deleter());
-    auto err = err_to_rgy(cudaEventCreateWithFlags(completed.get(), cudaEventDisableTiming));
-    if (err != RGY_ERR_NONE) return err;
-    err = emitPrefilteredFrame(pending, ppOutputFrames, pOutputFrameNum, stream);
+    auto err = emitPrefilteredFrame(pending, ppOutputFrames, pOutputFrameNum, stream);
     // 出力コピーを含む最後の消費まで保持し、途中失敗時も投入済み処理を保護する。
-    const auto retireErr = err_to_rgy(cudaEventRecord(*completed, stream));
+    RGYCudaEvent completed;
+    completed.recordStream(stream);
     for (auto &plane : pending.scenePlanes) {
-        if (retireErr == RGY_ERR_NONE) recycleSceneChangeBuffer(std::move(plane.partial), completed);
+        recycleSceneChangeBuffer(std::move(plane.partial), completed);
     }
-    if (err == RGY_ERR_NONE) err = retireErr;
     m_pendingSearchPrefilterFrames.pop_front();
     return err;
 }

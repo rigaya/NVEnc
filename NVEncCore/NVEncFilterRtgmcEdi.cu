@@ -63,19 +63,9 @@ static void rtgmcEdiCopyFrameProps(RGYFrameInfo *dst, const RGYFrameInfo *src, c
 }
 
 static RGY_ERR recordCudaEvent(cudaStream_t stream, RGYCudaEvent *event) {
-    if (!event) {
-        return RGY_ERR_NONE;
+    if (event) {
+        event->recordStream(stream);
     }
-    auto cudaEvent = std::shared_ptr<cudaEvent_t>(new cudaEvent_t(), cudaevent_deleter());
-    auto sts = err_to_rgy(cudaEventCreateWithFlags(cudaEvent.get(), cudaEventDisableTiming));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = err_to_rgy(cudaEventRecord(*cudaEvent, stream));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    event->set(cudaEvent);
     return RGY_ERR_NONE;
 }
 

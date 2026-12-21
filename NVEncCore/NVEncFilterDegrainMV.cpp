@@ -118,11 +118,9 @@ std::unique_ptr<CUMemBuf> RGYDegrainBufferPool::acquire(size_t size, cudaStream_
         return entry.buf && entry.buf->nSize == size;
     });
     if (pooled != m_buffers.end()) {
-        if (pooled->readyEvent() != nullptr) {
-            const auto readyEvent = pooled->readyEvent();
-            auto err = cudaStreamWaitEvent(stream, readyEvent, 0);
-            if (err != cudaSuccess) {
-                cudaEventSynchronize(readyEvent);
+        if (pooled->readyEvent.valid()) {
+            if (pooled->readyEvent.waitOnStream(stream) != RGY_ERR_NONE) {
+                pooled->readyEvent.synchronize();
             }
             pooled->readyEvent.reset();
         }
@@ -135,8 +133,8 @@ std::unique_ptr<CUMemBuf> RGYDegrainBufferPool::acquire(size_t size, cudaStream_
             return entry.buf && entry.buf->nSize != size;
         });
         if (stale != m_buffers.end()) {
-            if (stale->readyEvent() != nullptr) {
-                cudaEventSynchronize(stale->readyEvent());
+            if (stale->readyEvent.valid()) {
+                stale->readyEvent.synchronize();
                 stale->readyEvent.reset();
             }
             m_buffers.erase(stale);
@@ -165,8 +163,8 @@ void RGYDegrainBufferPool::recycle(std::unique_ptr<CUMemBuf>&& buf, const RGYCud
 
 void RGYDegrainBufferPool::clear() {
     for (auto& entry : m_buffers) {
-        if (entry.readyEvent() != nullptr) {
-            cudaEventSynchronize(entry.readyEvent());
+        if (entry.readyEvent.valid()) {
+            entry.readyEvent.synchronize();
             entry.readyEvent.reset();
         }
     }
