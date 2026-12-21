@@ -2462,9 +2462,13 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
         && (storePending || *pOutputFrameNum < RGY_RTGMC_MAX_OUT_FRAMES);
     auto directOutput = canWriteDirect ? getOutputFrame(m_outputBufferIndex) : nullptr;
     if (canWriteDirect && !directOutput) return RGY_ERR_MEMORY_ALLOC;
+    std::shared_ptr<CUFrameBuf> ediDirectBuf;
+    if (filterIdx == RTGMC_FILTER_EDI && pInputFrame && pInputFrame->ptr[0] && m_ediSideDataFramePool) {
+        ediDirectBuf = m_ediSideDataFramePool->acquire(pInputFrame);
+    }
     int childOutFrameNum = 0;
     RGYFrameInfo *childOutFrames[RGY_RTGMC_MAX_OUT_FRAMES] = { 0 };
-    childOutFrames[0] = directOutput;
+    childOutFrames[0] = directOutput ? directOutput : (ediDirectBuf ? &ediDirectBuf->frame : nullptr);
     RGYCudaEvent childEvent;
     auto sts = runNestedFilter(filterIdx, pInputFrame, childOutFrames, &childOutFrameNum, stream, wait_events, &childEvent);
     if (sts != RGY_ERR_NONE) {
@@ -2473,7 +2477,17 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
     const bool directWritten = directOutput && childOutFrameNum == 1 && childOutFrames[0] == directOutput;
     if (directWritten && event) *event = childEvent;
     auto childWaitEvents = rtgmcPropagateWaitEvents(wait_events, childEvent);
+    // ediDirectBuf->frame.dataListに自身へのshared_ptrを入れると自己参照になるため、
+    // 下流に渡す付帯情報だけを別RGYFrameInfoに分離して持つ。
+    RGYFrameInfo ediDirectOutInfo;
     for (int i = 0; i < childOutFrameNum; i++) {
+        const bool ediDirectWritten = (filterIdx == RTGMC_FILTER_EDI && ediDirectBuf && childOutFrames[i] == &ediDirectBuf->frame);
+        if (ediDirectWritten) {
+            ediDirectOutInfo = ediDirectBuf->frame;
+            ediDirectOutInfo.dataList.clear();
+            ediDirectBuf->frame.dataList.clear();
+            childOutFrames[i] = &ediDirectOutInfo;
+        }
         propagateRtgmcInternalFrameData(childOutFrames[i], pInputFrame);
         if (filterIdx == RTGMC_FILTER_ANALYZE) {
             eraseAnalyzeOutputUnusedFrameData(childOutFrames[i]);
@@ -2494,13 +2508,19 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
             // Rep1/Rep2 and retouch do not yet expose a stable explicit ref-input API.
             // Keep the edi reference on the frame itself so those workers can switch to it
             // (or to a future direct API) without touching the nested chain again.
-            RGYCudaEvent ediRefEvent;
-            sts = attachEdiReference(childOutFrames[i], stream, childWaitEvents, &ediRefEvent);
-            if (sts != RGY_ERR_NONE) {
-                return sts;
-            }
-            if (ediRefEvent() != nullptr) {
-                nextWaitEvents.push_back(ediRefEvent);
+            if (ediDirectWritten) {
+                auto frameData = std::make_shared<RGYFrameDataRtgmcEdi>(ediDirectBuf, childOutFrames[i]->ptr[0]);
+                childOutFrames[i]->dataList.push_back(frameData);
+                storeEdiReference(childOutFrames[i], frameData, childEvent);
+            } else {
+                RGYCudaEvent ediRefEvent;
+                sts = attachEdiReference(childOutFrames[i], stream, childWaitEvents, &ediRefEvent);
+                if (sts != RGY_ERR_NONE) {
+                    return sts;
+                }
+                if (ediRefEvent() != nullptr) {
+                    nextWaitEvents.push_back(ediRefEvent);
+                }
             }
             sts = updateCompReferenceStore(childOutFrames[i], stream, childWaitEvents);
             if (sts != RGY_ERR_NONE) {

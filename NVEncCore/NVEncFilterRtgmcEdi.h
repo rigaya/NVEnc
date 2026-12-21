@@ -134,7 +134,7 @@ protected:
         cudaStream_t stream,
         const NVEncFilterParamRtgmcEdi &prm, const bool chroma);
     RGY_ERR runNnediAdapter(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,
-        RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
+        RGYFrameInfo *pDirectOutputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
         cudaStream_t stream,
         const NVEncFilterParamRtgmcEdi &prm);
     int targetField(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pParityFrame = nullptr);

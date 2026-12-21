@@ -276,6 +276,8 @@ protected:
     std::vector<std::unique_ptr<CUFrameBuf>> m_cacheFrames;
     std::array<RGYFrameInfo, DEGRAIN_CACHE_SIZE> m_cacheFrameRefs;
     std::array<std::shared_ptr<CUFrameBuf>, DEGRAIN_CACHE_SIZE> m_cacheFrameOwners;
+    std::shared_ptr<CUFrameBuf> m_sourceOutputFrameOwner;
+    RGYFrameInfo m_sourceOutputFrameInfo;
     NVEncDegrainKernelProgram m_degrain;
     NVEncDegrainKernelProgram m_degrainChroma;
     NVEncDegrainKernelProgram m_degrainPel1;

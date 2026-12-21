@@ -1591,6 +1591,31 @@ RGY_ERR NVEncFilterDegrain::emitSourceFrame(const RGYFrameInfo *pCurrentFrame, R
 
     *pOutputFrameNum = 1;
     if (ppOutputFrames[0] == nullptr) {
+        std::shared_ptr<CUFrameBuf> cacheOwner;
+        for (const auto &owner : m_cacheFrameOwners) {
+            if (owner && owner->frame.ptr[0] == pCurrentFrame->ptr[0]
+                && !cmpFrameInfoCspResolution(&owner->frame, pCurrentFrame)
+                && RGY_CSP_BIT_DEPTH[owner->frame.csp] == RGY_CSP_BIT_DEPTH[pCurrentFrame->csp]) {
+                cacheOwner = owner;
+                break;
+            }
+        }
+        if (cacheOwner) {
+            // Analyzeモード等の無加工出力では、zero-copyキャッシュ所有バッファをそのまま返してコピーを省略する。
+            auto err = degrainWaitEvents(stream, wait_events);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+            err = degrainRecordEvent(stream, event);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+            m_sourceOutputFrameOwner = std::move(cacheOwner);
+            m_sourceOutputFrameInfo = *pCurrentFrame;
+            ppOutputFrames[0] = &m_sourceOutputFrameInfo;
+            return RGY_ERR_NONE;
+        }
+        m_sourceOutputFrameOwner.reset();
         ppOutputFrames[0] = &m_frameBuf[0]->frame;
     }
 
@@ -1828,6 +1853,8 @@ void NVEncFilterDegrain::resetTemporalState() {
     for (auto &owner : m_cacheFrameOwners) {
         owner.reset();
     }
+    m_sourceOutputFrameOwner.reset();
+    m_sourceOutputFrameInfo = RGYFrameInfo();
     for (auto& frame : m_cacheFrames) {
         if (frame) {
             frame->frame.dataList.clear();
@@ -1879,6 +1906,8 @@ void NVEncFilterDegrain::close() {
     for (auto &owner : m_cacheFrameOwners) {
         owner.reset();
     }
+    m_sourceOutputFrameOwner.reset();
+    m_sourceOutputFrameInfo = RGYFrameInfo();
     for (auto &luma : m_analysis.analysisLuma) {
         luma.reset();
     }

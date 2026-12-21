@@ -1022,7 +1022,7 @@ RGY_ERR NVEncFilterRtgmcEdi::runTemporalYadif(const RGYFrameInfo *pBobInputFrame
 }
 
 RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,
-    RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
+    RGYFrameInfo *pDirectOutputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
     cudaStream_t stream,
     const NVEncFilterParamRtgmcEdi &prm) {
     *pOutputFrameNum = 0;
@@ -1049,7 +1049,10 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame,
         return RGY_ERR_INVALID_CALL;
     }
 
-    auto pOutFrame = m_frameBuf[0].get();
+    const bool useDirectOutput = pDirectOutputFrame && pDirectOutputFrame->ptr[0]
+        && !cmpFrameInfoCspResolution(pDirectOutputFrame, pBobInputFrame)
+        && RGY_CSP_BIT_DEPTH[pDirectOutputFrame->csp] == RGY_CSP_BIT_DEPTH[pBobInputFrame->csp];
+    RGYFrameInfo *pOutFrameInfo = useDirectOutput ? pDirectOutputFrame : &m_frameBuf[0]->frame;
     RGYFrameInfo *mainFrame = nullptr;
     const RGYFrameInfo *mainSelected = nullptr;
     auto sts = runNnediAdapterState(m_nnediStates[0], pBobInputFrame, pSourceInputFrame, &mainFrame, &mainSelected, stream, prm, false);
@@ -1066,7 +1069,7 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame,
         }
     }
 
-    auto dstY = getPlane(&pOutFrame->frame, RGY_PLANE_Y);
+    auto dstY = getPlane(pOutFrameInfo, RGY_PLANE_Y);
     const auto srcY = getPlane(mainFrame, RGY_PLANE_Y);
     auto err = copyPlaneAsync(&dstY, &srcY, stream);
     if (err != RGY_ERR_NONE) {
@@ -1075,9 +1078,9 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame,
     }
 
     if (useChroma) {
-        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrame->frame.csp]);
+        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrameInfo->csp]);
         for (int iplane = 1; iplane < chromaPlanes; iplane++) {
-            auto dstPlane = getPlane(&pOutFrame->frame, (RGY_PLANE)iplane);
+            auto dstPlane = getPlane(pOutFrameInfo, (RGY_PLANE)iplane);
             const auto srcPlane = getPlane(chromaFrame, (RGY_PLANE)iplane);
             if (dstPlane.ptr[0] == nullptr || srcPlane.ptr[0] == nullptr) {
                 continue;
@@ -1089,9 +1092,9 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame,
             }
         }
     } else {
-        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrame->frame.csp]);
+        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrameInfo->csp]);
         for (int iplane = 1; iplane < chromaPlanes; iplane++) {
-            auto dstPlane = getPlane(&pOutFrame->frame, (RGY_PLANE)iplane);
+            auto dstPlane = getPlane(pOutFrameInfo, (RGY_PLANE)iplane);
             const auto srcPlane = getPlane(pBobInputFrame, (RGY_PLANE)iplane);
             if (dstPlane.ptr[0] == nullptr || srcPlane.ptr[0] == nullptr) {
                 continue;
@@ -1110,9 +1113,9 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame,
         return sts;
     }
 
-    copyFramePropWithoutRes(&pOutFrame->frame, pBobInputFrame);
-    pOutFrame->frame.picstruct = RGY_PICSTRUCT_FRAME;
-    ppOutputFrames[0] = &pOutFrame->frame;
+    copyFramePropWithoutRes(pOutFrameInfo, pBobInputFrame);
+    pOutFrameInfo->picstruct = RGY_PICSTRUCT_FRAME;
+    ppOutputFrames[0] = pOutFrameInfo;
     *pOutputFrameNum = 1;
     m_nFrame++;
     return RGY_ERR_NONE;
@@ -1121,11 +1124,12 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame,
 RGY_ERR NVEncFilterRtgmcEdi::run_filter_impl(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pEdiInputFrame, const RGYFrameInfo *pSourceInputFrame, RGYFrameInfo **ppOutputFrames,
     int *pOutputFrameNum, cudaStream_t stream,
     const NVEncFilterParamRtgmcEdi &prm) {
+    RGYFrameInfo *directOutput = ppOutputFrames ? ppOutputFrames[0] : nullptr;
     *pOutputFrameNum = 0;
     ppOutputFrames[0] = nullptr;
 
     if (prm.mode == VppRtgmcEdiMode::NNEDI3) {
-        return runNnediAdapter(pBobInputFrame, pSourceInputFrame, ppOutputFrames, pOutputFrameNum, stream, prm);
+        return runNnediAdapter(pBobInputFrame, pSourceInputFrame, directOutput, ppOutputFrames, pOutputFrameNum, stream, prm);
     }
 
     if (!pBobInputFrame || !pBobInputFrame->ptr[0] || !pEdiInputFrame || !pEdiInputFrame->ptr[0]) {

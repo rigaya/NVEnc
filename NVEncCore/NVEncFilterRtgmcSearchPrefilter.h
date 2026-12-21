@@ -332,6 +332,8 @@ protected:
     std::array<std::unique_ptr<NVEncFilterResizePlaneProxy>, 2> m_searchRefine2ResizeEdgeSoftenedSearch;
     std::shared_ptr<SharedFramePool> m_cacheFramePool;
     std::shared_ptr<SharedFramePool> m_searchLumaPool;
+    std::vector<std::shared_ptr<CUFrameBuf>> m_outputFrameOwners;
+    std::vector<RGYFrameInfo> m_outputFrameInfos;
     std::array<RepairPlaneResources, 2> m_repairPlaneResources;
     std::string m_buildOptions;
     std::ofstream m_searchLumaDump;

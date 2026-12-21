@@ -1054,14 +1054,33 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefi
 
     std::shared_ptr<CUFrameBuf> searchLumaFrame;
     const bool useSeparateSearchLuma = prm->attachSearchLuma || m_searchLumaDumpEnabled;
+    const bool processChroma = prm->chromaMotion && RGY_CSP_PLANES[cur->csp] > 1;
     const bool attachSearchChroma = prm->attachSearchLuma && prm->chromaMotion && RGY_CSP_PLANES[cur->csp] > 1;
-    auto outFrameBuf = m_frameBuf[m_nFrameIdx].get();
-    auto pOut = &outFrameBuf->frame;
+    const bool zeroCopyOutput = prm->attachSearchLuma && !(processChroma && !attachSearchChroma);
+    const size_t outSlot = m_nFrameIdx;
     m_nFrameIdx = (m_nFrameIdx + 1) % m_frameBuf.size();
-    auto err = copyFrameAsync(pOut, cur, stream);
-    if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-search-prefilter base frame: %s.\n"), get_err_mes(err));
-        return err;
+    RGYFrameInfo *pOut = nullptr;
+    RGY_ERR err = RGY_ERR_NONE;
+    if (zeroCopyOutput) {
+        // attachSearchLuma有効時はprefilter結果がsearchLumaFrameへ書かれ、pOut画素はcurと同一のまま。
+        // pending.refs[2]をそのまま参照してoutput copyを省く。
+        if (m_outputFrameOwners.size() != m_frameBuf.size()) {
+            m_outputFrameOwners.resize(m_frameBuf.size());
+            m_outputFrameInfos.resize(m_frameBuf.size());
+        }
+        m_outputFrameOwners[outSlot] = pending.refs[2];
+        m_outputFrameInfos[outSlot] = pending.refs[2]->frame;
+        pOut = &m_outputFrameInfos[outSlot];
+    } else {
+        if (outSlot < m_outputFrameOwners.size()) {
+            m_outputFrameOwners[outSlot].reset();
+        }
+        pOut = &m_frameBuf[outSlot]->frame;
+        err = copyFrameAsync(pOut, cur, stream);
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-search-prefilter base frame: %s.\n"), get_err_mes(err));
+            return err;
+        }
     }
     if (useSeparateSearchLuma) {
         searchLumaFrame = createSearchLumaFrame(*cur, attachSearchChroma, stream);
@@ -1289,7 +1308,7 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefi
 
     if (err != RGY_ERR_NONE) return err;
 
-    CUFrameBuf *dumpFrame = searchLumaFrame ? searchLumaFrame.get() : outFrameBuf;
+    CUFrameBuf *dumpFrame = searchLumaFrame ? searchLumaFrame.get() : (zeroCopyOutput ? pending.refs[2].get() : m_frameBuf[outSlot].get());
     std::unique_ptr<CUFrameBuf> debugDumpFrame;
     if (m_searchLumaDumpEnabled && (m_searchLumaDumpStage == "half_search_base" || m_searchLumaDumpStage == "half_search_smoothed")) {
         if (prm->searchRefine != 1) {
@@ -1464,6 +1483,11 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefi
     eraseRtgmcSearchLumaFrameData(pOut->dataList);
     if (prm->attachSearchLuma) {
         pOut->dataList.push_back(std::make_shared<RGYFrameDataRtgmcSearchLuma>(searchLumaFrame, RGY_CSP_BIT_DEPTH[cur->csp]));
+        if (zeroCopyOutput) {
+            // 後段Degrain(Analyze)のzero-copyキャッシュがそのままpending.refs[2]を参照できるようにする。
+            // Degrain側でキャッシュ登録時に自動除去されるため下流へのリークはない。
+            pOut->dataList.push_back(std::make_shared<RGYFrameDataDegrainInputRef>(pending.refs[2]));
+        }
     }
     ppOutputFrames[0] = pOut;
     *pOutputFrameNum = 1;
@@ -1643,6 +1667,12 @@ void NVEncFilterRtgmcSearchPrefilter::resetTemporalState() {
     // slot still referenced by in-flight work is detected via use_count()>1 and re-acquired there.
     // Input/drain counters
     m_inputCount = 0;
+    for (auto &owner : m_outputFrameOwners) {
+        owner.reset();
+    }
+    for (auto &info : m_outputFrameInfos) {
+        info = RGYFrameInfo();
+    }
     m_drainCount = 0;
     m_nFrameIdx = 0;
 }
@@ -1650,6 +1680,8 @@ void NVEncFilterRtgmcSearchPrefilter::resetTemporalState() {
 void NVEncFilterRtgmcSearchPrefilter::close() {
     for (auto &resources : m_repairPlaneResources) resources.clear();
     clearPendingSearchPrefilterFrames();
+    m_outputFrameOwners.clear();
+    m_outputFrameInfos.clear();
     if (m_searchLumaDump.is_open()) {
         m_searchLumaDump.close();
     }
