@@ -4478,72 +4478,139 @@ __device__ __forceinline__ void degrainDegrainOverlapPlaneRampFixedU8x4(
     const RGYDegrainMV *mv, const int blocksX, const int blocksY,
     const float *windowRamp, const float *mixPlan) {
     constexpr int step = 16;
-    constexpr int blockSize = 32;
     constexpr int refs = 2;
-    // 横4画素を担当する4x16スレッドで1つの重複領域を処理し、参照ブロックを統一する。
-    const int primaryX = min((int)blockIdx.x, blocksX - 1);
-    const int primaryY = min((int)blockIdx.y, blocksY - 1);
-    const int localX = x - primaryX * step;
-    const int localY = y - primaryY * step;
-    const bool usePrevX = primaryX > 0 && blockIdx.x < blocksX;
-    const bool usePrevY = primaryY > 0 && blockIdx.y < blocksY;
-    const float wyPrev = usePrevY ? windowRamp[step + localY] : 0.0f;
-    const uint32_t src = degrainLoadFourU8(cur + y * pitch + x);
+    // 4x16スレッド(16x16出力タイル)は最大4重複ブロックを共有するため、
+    // mixPlan / MV / windowRamp をブロックで1回だけ共有メモリへキャッシュし、
+    // 全有効重複ブロックの重みとMVが一致する場合は単一ブロック評価へ畳み込む (出力完全一致)。
+    struct DegrainRampBlockPlan {
+        float srcW;
+        float refW[2];
+        int dx[2];
+        int dy[2];
+    };
+    __shared__ DegrainRampBlockPlan sPlan[4];
+    __shared__ float sRampX[16];
+    __shared__ float sRampY[16];
 
+    const int primaryX = (int)blockIdx.x;
+    const int primaryY = (int)blockIdx.y;
+    const bool usePrevX = primaryX > 0;
+    const bool usePrevY = primaryY > 0;
+    const int cntX = usePrevX ? 2 : 1;
+    const int cntY = usePrevY ? 2 : 1;
+    const int lid = (int)threadIdx.y * 4 + (int)threadIdx.x;
+
+    if (lid < 4) {
+        const int bx = lid & 1;
+        const int by = lid >> 1;
+        DegrainRampBlockPlan bp = {};
+        if (bx < cntX && by < cntY) {
+            const int block = (primaryY - by) * blocksX + (primaryX - bx);
+            const int planOffset = degrainTemporalMixPlanOffset(block, refs);
+            bp.srcW = degrainTemporalMixPlanSrc(mixPlan, planOffset);
+            bp.refW[0] = degrainTemporalMixPlanRef(mixPlan, planOffset, 0);
+            bp.refW[1] = degrainTemporalMixPlanRef(mixPlan, planOffset, 1);
+            if (bp.refW[0] > 0.0f) {
+                const auto m0 = mv[degrainRefIndex(block, 0, refs)];
+                bp.dx[0] = (int)m0.dx;
+                bp.dy[0] = (int)m0.dy;
+            }
+            if (bp.refW[1] > 0.0f) {
+                const auto m1 = mv[degrainRefIndex(block, 1, refs)];
+                bp.dx[1] = (int)m1.dx;
+                bp.dy[1] = (int)m1.dy;
+            }
+        }
+        sPlan[lid] = bp;
+    }
+    if (lid < 16) {
+        sRampX[lid] = windowRamp[lid];
+        sRampY[lid] = windowRamp[step + lid];
+    }
+    __syncthreads();
+
+    const DegrainRampBlockPlan p0 = sPlan[0];
+    bool allSame = true;
+    auto planEqual = [](const DegrainRampBlockPlan &a, const DegrainRampBlockPlan &b) {
+        return a.srcW == b.srcW
+            && a.refW[0] == b.refW[0] && a.refW[1] == b.refW[1]
+            && a.dx[0] == b.dx[0] && a.dy[0] == b.dy[0]
+            && a.dx[1] == b.dx[1] && a.dy[1] == b.dy[1];
+    };
+    if (usePrevX && !planEqual(sPlan[1], p0)) allSame = false;
+    if (usePrevY && !planEqual(sPlan[2], p0)) allSame = false;
+    if (usePrevX && usePrevY && !planEqual(sPlan[3], p0)) allSame = false;
+
+    const uint32_t src = degrainLoadFourU8(cur + y * pitch + x);
     int srcSample[4];
-    float wxPrev[4];
-    float sampleSum[4] = {};
-    float weightSum[4] = {};
     #pragma unroll
     for (int px = 0; px < 4; ++px) {
         srcSample[px] = (int)((src >> (px * 8)) & 0xffu);
-        wxPrev[px] = usePrevX ? windowRamp[localX + px] : 0.0f;
     }
 
-    // xは4の倍数、stepとblockSizeは4の倍数なので、候補ブロックは4画素で共通。
-    for (int by = 0; by < (usePrevY ? 2 : 1); ++by) {
-        if (localY + by * step >= blockSize) continue;
-        const float wy = by == 0 ? 1.0f - wyPrev : wyPrev;
-        const int blockRow = (primaryY - by) * blocksX;
-        for (int bx = 0; bx < (usePrevX ? 2 : 1); ++bx) {
-            if (localX + bx * step + 3 >= blockSize) continue;
-            const int block = blockRow + primaryX - bx;
-            const int planOffset = degrainTemporalMixPlanOffset(block, refs);
-            const float srcWeight = degrainTemporalMixPlanSrc(mixPlan, planOffset);
-            float value[4];
+    auto evalBlock = [&](const DegrainRampBlockPlan &bp, int outSample[4]) {
+        float value[4];
+        #pragma unroll
+        for (int px = 0; px < 4; ++px) {
+            value[px] = (float)srcSample[px] * bp.srcW;
+        }
+        #pragma unroll
+        for (int refDirection = 0; refDirection < refs; ++refDirection) {
+            const float refWeight = bp.refW[refDirection];
+            if (refWeight <= 0.0f) continue;
+            const auto *ref = refDirection == 0 ? refBackward : refForward;
+            const int refX = x + bp.dx[refDirection];
+            const int refY = degrainMirrorCoord(y + bp.dy[refDirection], height);
+            const auto *refRow = ref + refY * pitch;
+            const bool rowInBounds = refX >= 0 && refX <= width - 4;
             #pragma unroll
             for (int px = 0; px < 4; ++px) {
-                value[px] = (float)srcSample[px] * srcWeight;
-            }
-            #pragma unroll
-            for (int refDirection = 0; refDirection < refs; ++refDirection) {
-                const float refWeight = degrainTemporalMixPlanRef(mixPlan, planOffset, refDirection);
-                if (refWeight <= 0.0f) continue;
-                const auto *ref = refDirection == 0 ? refBackward : refForward;
-                const auto motion = mv[degrainRefIndex(block, refDirection, refs)];
-                const int refX = x + motion.dx;
-                const int refY = degrainMirrorCoord(y + motion.dy, height);
-                const auto *refRow = ref + refY * pitch;
-                const bool rowInBounds = refX >= 0 && refX <= width - 4;
-                #pragma unroll
-                for (int px = 0; px < 4; ++px) {
-                    const int sampleX = rowInBounds ? refX + px : degrainMirrorCoord(refX + px, width);
-                    value[px] = __fmaf_rn((float)refRow[sampleX], refWeight, value[px]);
-                }
-            }
-            #pragma unroll
-            for (int px = 0; px < 4; ++px) {
-                const int sample = degrainClampPixel<uint8_t>(degrainRoundFloatToInt(value[px]));
-                const float wx = bx == 0 ? 1.0f - wxPrev[px] : wxPrev[px];
-                degrainAccumulateWeightedSampleFp32(&sampleSum[px], &weightSum[px], sample, wx * wy);
+                const int sampleX = rowInBounds ? refX + px : degrainMirrorCoord(refX + px, width);
+                value[px] = __fmaf_rn((float)refRow[sampleX], refWeight, value[px]);
             }
         }
-    }
+        #pragma unroll
+        for (int px = 0; px < 4; ++px) {
+            outSample[px] = degrainClampPixel<uint8_t>(degrainRoundFloatToInt(value[px]));
+        }
+    };
+
     uint32_t packed = 0;
-    #pragma unroll
-    for (int px = 0; px < 4; ++px) {
-        const int result = degrainFinalizeWeightedSampleFp32(sampleSum[px], weightSum[px], srcSample[px]);
-        packed |= (uint32_t)degrainClampPixel<uint8_t>(result) << (px * 8);
+    if (allSame) {
+        int outSample[4];
+        evalBlock(p0, outSample);
+        #pragma unroll
+        for (int px = 0; px < 4; ++px) {
+            packed |= (uint32_t)outSample[px] << (px * 8);
+        }
+    } else {
+        const int localX = (int)threadIdx.x * 4;
+        const int localY = (int)threadIdx.y;
+        const float wyPrev = usePrevY ? sRampY[localY] : 0.0f;
+        float wxPrev[4];
+        float sampleSum[4] = {};
+        float weightSum[4] = {};
+        #pragma unroll
+        for (int px = 0; px < 4; ++px) {
+            wxPrev[px] = usePrevX ? sRampX[localX + px] : 0.0f;
+        }
+        for (int by = 0; by < cntY; ++by) {
+            const float wy = by == 0 ? 1.0f - wyPrev : wyPrev;
+            for (int bx = 0; bx < cntX; ++bx) {
+                int blkSample[4];
+                evalBlock(sPlan[by * 2 + bx], blkSample);
+                #pragma unroll
+                for (int px = 0; px < 4; ++px) {
+                    const float wx = bx == 0 ? 1.0f - wxPrev[px] : wxPrev[px];
+                    degrainAccumulateWeightedSampleFp32(&sampleSum[px], &weightSum[px], blkSample[px], wx * wy);
+                }
+            }
+        }
+        #pragma unroll
+        for (int px = 0; px < 4; ++px) {
+            const int result = degrainFinalizeWeightedSampleFp32(sampleSum[px], weightSum[px], srcSample[px]);
+            packed |= (uint32_t)degrainClampPixel<uint8_t>(result) << (px * 8);
+        }
     }
     auto *dstRow = dst + y * dstPitch + x;
     if ((reinterpret_cast<uintptr_t>(dstRow) & 3u) == 0u) {
@@ -4597,13 +4664,17 @@ static __global__ void kernel_degrain_degrain_overlap_plane_ramp_cuda(
     const int globalX = ((int)blockIdx.x * blockDim.x + threadIdx.x) * pixelsPerThread;
     const int globalY = (int)blockIdx.y * blockDim.y + threadIdx.y;
     if constexpr (useFourPixels) {
-        if (globalX >= width || globalY >= height) return;
-        if (globalX <= min(width, coveredWidth) - 4 && globalY < coveredHeight
-            && blocksX > 0 && blocksY > 0) {
+        // ブロック内で均一な条件で分岐し、__syncthreads() に全64スレッドが必ず到達するようにする。
+        const bool fullTile = ((int)blockIdx.x < blocksX) && ((int)blockIdx.y < blocksY)
+            && (((int)blockIdx.x * 16 + 16) <= min(width, coveredWidth))
+            && (((int)blockIdx.y * 16 + 16) <= min(height, coveredHeight))
+            && blocksX > 0 && blocksY > 0;
+        if (fullTile) {
             degrainDegrainOverlapPlaneRampFixedU8x4(reinterpret_cast<uint8_t *>(dst), dst_pitch, cur, cur_pitch,
                 refBackward1, refForward1, width, height, globalX, globalY, mv, blocksX, blocksY, windowRamp, mixPlan);
             return;
         }
+        if (globalX >= width || globalY >= height) return;
     }
     // 右端や合成範囲外のグループは画素ごとに従来の処理を行う。
     #pragma unroll 1

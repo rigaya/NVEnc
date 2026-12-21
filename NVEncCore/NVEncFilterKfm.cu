@@ -2703,54 +2703,98 @@ __global__ void kernel_kfm_ucf_preprocess_planar(
     const int dstPitch = blockIdx.z == 0 ? dstPitchA : dstPitchB;
     const int srcPitch = blockIdx.z == 0 ? srcPitchA : srcPitchB;
     const int lane = threadIdx.x;
+    const int ty = threadIdx.y;
     const int baseX = blockIdx.x * 120;
     const int x = baseX + lane;
-    const int y = (blockIdx.y * 2 + threadIdx.y) * 4;
+    const int y = (blockIdx.y * 2 + ty) * 4;
     const int origin = offsetH[baseX];
     const int sx = min(origin + lane, width - 1) + srcXOffset;
-    __shared__ float tile[2][4][128];
-    auto& vertical = tile[threadIdx.y];
-    __shared__ float weights[120 * 9];
-    for (int i = threadIdx.y * 128 + lane; i < min(120, width - baseX) * 9; i += 256) {
-        weights[i] = coeffH[baseX * 9 + i];
+    // 4行のV結果と元画素を uint32_t (uchar4) にパックし、共有メモリ使用量とH段の読出し回数を1/4化。
+    // 水平重みは [9][120] へ転置格納してバンクコンフリクトを排除し、coeffVもブロックで1回だけ読む。
+    __shared__ uint32_t tile[2][128];
+    __shared__ uint32_t origTile[2][128];
+    __shared__ float cv[2][36];
+    __shared__ float weights[9][120];
+    const int cols = min(120, width - baseX);
+    for (int i = ty * 128 + lane; i < cols * 9; i += 256) {
+        const int c = (i * 7282) >> 16; // exact i / 9 for 0..1079
+        const int t = i - c * 9;
+        weights[t][c] = coeffH[baseX * 9 + i];
     }
+    if (lane < 36) {
+        const int r = lane / 9;
+        const int t = lane - r * 9;
+        const int row = min(y + r, height - 1);
+        cv[ty][lane] = coeffV[row * 9 + t];
+    }
+    __syncthreads();
     const int begin = offsetV[min(y, height - 1)];
-    if (y + 3 < height && offsetV[y + 3] == begin + 3) {
+    const bool fastV = (y + 3 < height) && (offsetV[y + 3] == begin + 3);
+    const int origOff = baseX - origin;
+    const bool canUseOrigTile = fastV && (begin + 4 == y) && (origOff >= 0) && (origOff + 119 < 128) && (origin + origOff + 119 < width);
+    uint32_t packedV = 0u;
+    if (fastV) {
+        uint8_t raw[12];
         float samples[12];
         #pragma unroll
-        for (int i = 0; i < 12; i++) samples[i] = float(src[((begin + i) * srcYStep + srcYOffset) * srcPitch + sx]);
+        for (int i = 0; i < 12; i++) {
+            const uint8_t px = src[((begin + i) * srcYStep + srcYOffset) * srcPitch + sx];
+            raw[i] = px;
+            samples[i] = float(px);
+        }
+        if (canUseOrigTile) {
+            origTile[ty][lane] = (uint32_t)raw[4] | ((uint32_t)raw[5] << 8) | ((uint32_t)raw[6] << 16) | ((uint32_t)raw[7] << 24);
+        }
         #pragma unroll
         for (int r = 0; r < 4; r++) {
             float sum = 0.0f;
             #pragma unroll
-            for (int i = 0; i < 9; i++) sum += samples[r + i] * coeffV[(y + r) * 9 + i];
-            vertical[r][lane] = float(int(clamp(sum, 0.0f, 255.0f) + 0.5f));
+            for (int i = 0; i < 9; i++) sum += samples[r + i] * cv[ty][r * 9 + i];
+            const uint32_t v = (uint32_t)int(clamp(sum, 0.0f, 255.0f) + 0.5f);
+            packedV |= (v << (r * 8));
         }
     } else {
         #pragma unroll
         for (int r = 0; r < 4; r++) {
             const int row = min(y + r, height - 1);
-            const int begin = offsetV[row];
+            const int beginR = offsetV[row];
             float sum = 0.0f;
             #pragma unroll
             for (int i = 0; i < 9; i++) {
-                sum += float(src[((begin + i) * srcYStep + srcYOffset) * srcPitch + sx]) * coeffV[row * 9 + i];
+                sum += float(src[((beginR + i) * srcYStep + srcYOffset) * srcPitch + sx]) * cv[ty][r * 9 + i];
             }
-            vertical[r][lane] = float(int(clamp(sum, 0.0f, 255.0f) + 0.5f));
+            const uint32_t v = (uint32_t)int(clamp(sum, 0.0f, 255.0f) + 0.5f);
+            packedV |= (v << (r * 8));
         }
     }
+    tile[ty][lane] = packedV;
     __syncthreads();
     if (lane >= 120 || x >= width) return;
     const int start = offsetH[x] - origin;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 9; i++) {
+        const uint32_t p = tile[ty][start + i];
+        const float w = weights[i][lane];
+        sum0 += float(p & 0xffu) * w;
+        sum1 += float((p >> 8) & 0xffu) * w;
+        sum2 += float((p >> 16) & 0xffu) * w;
+        sum3 += float(p >> 24) * w;
+    }
+    const int noise[4] = {
+        int(clamp(sum0, 0.0f, 255.0f) + 0.5f),
+        int(clamp(sum1, 0.0f, 255.0f) + 0.5f),
+        int(clamp(sum2, 0.0f, 255.0f) + 0.5f),
+        int(clamp(sum3, 0.0f, 255.0f) + 0.5f)
+    };
+    const uint32_t packedOrig = canUseOrigTile ? origTile[ty][origOff + lane] : 0u;
     #pragma unroll
     for (int r = 0; r < 4; r++) {
         if (y + r < height) {
-            float sum = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 9; i++) sum += vertical[r][start + i] * weights[lane * 9 + i];
-            const int noise = int(clamp(sum, 0.0f, 255.0f) + 0.5f);
-            const int original = src[((y + r) * srcYStep + srcYOffset) * srcPitch + x + srcXOffset];
-            const int value = (original - noise + 256) >> 1;
+            const int original = canUseOrigTile
+                ? (int)((packedOrig >> (r * 8)) & 0xffu)
+                : (int)src[((y + r) * srcYStep + srcYOffset) * srcPitch + x + srcXOffset];
+            const int value = (original - noise[r] + 256) >> 1;
             dst[(y + r) * dstPitch + x] = (uint8_t)kfm_ucf_limiter(value, 128, 255, nmin, range);
         }
     }
