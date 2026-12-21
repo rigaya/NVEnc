@@ -2971,6 +2971,7 @@ protected:
     std::deque<std::unique_ptr<PipelineTaskOutput>> m_encodeInQueue;
     bool m_encodeInFlush;
     bool m_encodeThreadDone;
+    const bool m_lowLatency;
     static constexpr size_t MAX_ENCODE_IN_QUEUE = 16;
     // NVENC の入力(map/NvEncEncodePicture)と回収(LockBitstream/unmap)を専用ワーカースレッド
     // (m_bEnableEncodeThread)へ集約し、メインスレッドの CUDA VPP フィルタ投入と完全に並列化する。
@@ -2984,14 +2985,14 @@ public:
         const NV_ENC_CONFIG& stEncConfig, const NV_ENC_INITIALIZE_PARAMS& stCreateEncodeParams,
         RGYTimecode *timecode, RGYTimestamp *encTimestamp, rgy_rational<int> outputTimebase, const RGYHDR10Plus *hdr10plus, const DOVIRpu *doviRpu,
         std::vector<NVEncRCParam>& dynamicRC, std::vector<int>& keyFile, bool keyOnChapter, std::vector<std::unique_ptr<AVChapter>>& chapters,
-         int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log)
+         bool lowLatency, int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log)
         : PipelineTask(PipelineTaskType::NVENC, dev, outMaxQueueSize, m_bEnableOutputThread || m_bEnableEncodeThread, threadParam, log),
         m_runCtx(runCtx), m_encCodec(encCodec), m_encWidth(encWidth), m_encHeight(encHeight), m_encCsp(encCsp), m_encBitdepth(encBitdepth), m_encPicStruct(encPicStruct),
         m_stEncConfig(stEncConfig), m_stCreateEncodeParams(stCreateEncodeParams),
         m_timecode(timecode), m_encTimestamp(encTimestamp), m_outputTimebase(outputTimebase),
         m_bitStreamOut(), m_hdr10plus(hdr10plus), m_doviRpu(doviRpu), m_dynamicRC(dynamicRC), m_appliedDynamicRC(-1), m_keyFile(keyFile), m_keyOnChapter(keyOnChapter), m_Chapters(chapters),
         m_threadOutput(), m_threadOutputPromise(), m_threadOutputFuture(), m_threadOutputResult(), m_threadOutputAbort(false),
-        m_encodeInMtx(), m_encodeInCv(), m_encodeInSpaceCv(), m_encodeInQueue(), m_encodeInFlush(false), m_encodeThreadDone(false) {
+        m_encodeInMtx(), m_encodeInCv(), m_encodeInSpaceCv(), m_encodeInQueue(), m_encodeInFlush(false), m_encodeThreadDone(false), m_lowLatency(lowLatency) {
         runThreadOutput();
     };
     virtual ~PipelineTaskNVEncode() {
@@ -3304,7 +3305,7 @@ protected:
         return RGY_ERR_NONE;
     }
 
-    RGY_ERR encodeFrame(EncodeBuffer *pEncodeBuffer, const int id, const int64_t timestamp, const int64_t duration, const int inputFrameId, const std::vector<std::shared_ptr<RGYFrameData>>& frameDataList) {
+    RGY_ERR encodeFrame(EncodeBuffer *pEncodeBuffer, const int id, const int64_t timestamp, const int64_t duration, const int inputFrameId, const std::vector<std::shared_ptr<RGYFrameData>>& frameDataList, bool& submitted) {
         PrintMes((inputFrameId < 0 || timestamp < 0 || duration < 0) ? RGY_LOG_WARN : RGY_LOG_TRACE, _T("Sending frame #%d to encoder: timestamp %lld, duration %lld\n"), inputFrameId, timestamp, duration);
         NV_ENC_PIC_PARAMS encPicParams = { 0 };
         m_dev->encoder()->setStructVer(encPicParams);
@@ -3483,6 +3484,7 @@ protected:
         m_encTimestamp->add(timestamp, inputFrameId, (encPicParams.frameIdx = id), duration, metadatalist);
 
         NVENCSTATUS nvStatus = m_dev->encoder()->NvEncEncodePicture(&encPicParams);
+        submitted = nvStatus == NV_ENC_SUCCESS;
         if (nvStatus != NV_ENC_SUCCESS && nvStatus != NV_ENC_ERR_NEED_MORE_INPUT) {
             PrintMes(RGY_LOG_ERROR, _T("Failed to add frame into the encoder.\n"));
             return err_to_rgy(nvStatus);
@@ -3553,7 +3555,8 @@ protected:
         }
         
         if (surfEncodeIn) {
-            auto sts = encodeFrame(surfEncodeIn->encBuffer(), m_inFrames++, surfEncodeIn->timestamp(), surfEncodeIn->duration(), surfEncodeIn->inputFrameId(), surfEncodeIn->dataList());
+            bool submitted = false;
+            auto sts = encodeFrame(surfEncodeIn->encBuffer(), m_inFrames++, surfEncodeIn->timestamp(), surfEncodeIn->duration(), surfEncodeIn->inputFrameId(), surfEncodeIn->dataList(), submitted);
             if (sts != RGY_ERR_NONE) {
                 if (surfEncodeIn->bufType() == CUFrameBufType::EncDevWrap) {
                     NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
@@ -3568,6 +3571,11 @@ protected:
             surfEncodeIn->clearDataList();
 
             m_runCtx->qEncodeBufferUsed().push(surfEncodeIn);
+            // 低遅延時は並べ替えや先読みが不要なら、投入成功ごとに直ちに回収する。
+            // NEED_MORE_INPUTのときは次の入力を先に渡す必要がある。
+            if (m_lowLatency && submitted && m_stEncConfig.frameIntervalP <= 1 && !m_stEncConfig.rcParams.enableLookahead) {
+                return outputThreadFunc(true);
+            }
             if (m_stopwatch && !m_bEnableEncodeThread) m_stopwatch->add(0, 1);
         } else {
             // フレームがない場合は、エンコーダのキューをフラッシュ
@@ -3597,7 +3605,7 @@ public:
                 {
                     std::unique_lock<std::mutex> lock(m_encodeInMtx);
                     m_encodeInSpaceCv.wait(lock, [this]() {
-                        return m_encodeInQueue.size() < MAX_ENCODE_IN_QUEUE || m_threadOutputAbort.load() || m_encodeThreadDone;
+                        return m_encodeInQueue.size() < (m_lowLatency ? 1 : MAX_ENCODE_IN_QUEUE) || m_threadOutputAbort.load() || m_encodeThreadDone;
                     });
                     if (auto err = getOutputThreadResult(0); err.has_value()) {
                         return err.value();
