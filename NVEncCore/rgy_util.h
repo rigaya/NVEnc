@@ -45,6 +45,7 @@
 #include <atomic>
 #include <functional>
 #include <type_traits>
+#include <mutex>
 #include "rgy_osdep.h"
 
 #ifndef UNREFERENCED_PARAMETER
@@ -1466,51 +1467,51 @@ public:
 template<typename T>
 class RGYListRef {
 private:
-    std::vector<std::unique_ptr<T>> m_objs;
-    std::unordered_map<T *, std::atomic<int>> m_refCounts;
-public:
-    RGYListRef() : m_objs(), m_refCounts() {};
-    ~RGYListRef() {
-        clear();
-    }
-    void clear(std::function<void(T*)> deleteFunc = nullptr) {
-        m_refCounts.clear();
-        if (deleteFunc) {
-            for (auto &obj : m_objs) {
-                deleteFunc(obj.get());
-            }
+    struct Entry {
+        T obj{};
+        std::atomic<int> refs{ 0 };
+        std::function<void(T*)> cleanup;
+        ~Entry() {
+            if (cleanup) cleanup(&obj);
         }
-        m_objs.clear();
+    };
+    std::vector<std::shared_ptr<Entry>> m_objs;
+    std::mutex m_mtx;
+
+    // 返却時はプールに触れず、貸出中の要素はclear後も最後の参照まで保持する。
+    static std::shared_ptr<T> makeRef(const std::shared_ptr<Entry>& entry) {
+        entry->refs.fetch_add(1, std::memory_order_relaxed);
+        return std::shared_ptr<T>(&entry->obj, [entry](T *) {
+            entry->refs.fetch_sub(1, std::memory_order_release);
+        });
+    }
+public:
+    void clear(std::function<void(T*)> deleteFunc = nullptr) {
+        std::vector<std::shared_ptr<Entry>> objs;
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            objs.swap(m_objs);
+        }
+        for (auto& entry : objs) {
+            entry->cleanup = deleteFunc;
+        }
     }
     std::shared_ptr<T> get(T *ptr) {
-        if (ptr == nullptr || m_refCounts.count(ptr) == 0) {
-            return std::shared_ptr<T>();
+        std::lock_guard<std::mutex> lock(m_mtx);
+        for (auto& entry : m_objs) {
+            if (&entry->obj == ptr) return makeRef(entry);
         }
-        m_refCounts[ptr]++;
-        return std::shared_ptr<T>(ptr, [this](T *ptr) {
-            m_refCounts[ptr]--;
-        });
+        return {};
     }
     std::shared_ptr<T> get(std::function<int(T*)> initFunc = nullptr) {
-        for (auto &count : m_refCounts) {
-            if (count.second == 0) {
-                m_refCounts[count.first]++;
-                return std::shared_ptr<T>(count.first, [this](T *ptr) {
-                    m_refCounts[ptr]--;
-                });
-            }
+        std::lock_guard<std::mutex> lock(m_mtx);
+        for (auto& entry : m_objs) {
+            if (entry->refs.load(std::memory_order_acquire) == 0) return makeRef(entry);
         }
-
-        auto obj = std::make_unique<T>();
-        auto ptr = obj.get();
-        if (initFunc && initFunc(ptr)) {
-            return std::shared_ptr<T>();
-        }
-        m_refCounts[ptr] = 1;
-        m_objs.push_back(std::move(obj));
-        return std::shared_ptr<T>(ptr, [this](T *ptr) {
-            m_refCounts[ptr]--;
-        });
+        auto entry = std::make_shared<Entry>();
+        if (initFunc && initFunc(&entry->obj)) return {};
+        m_objs.push_back(entry);
+        return makeRef(entry);
     }
 };
 
