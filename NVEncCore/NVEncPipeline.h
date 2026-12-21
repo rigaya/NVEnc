@@ -3000,10 +3000,12 @@ protected:
     std::deque<std::unique_ptr<PipelineTaskOutput>> m_encodeInQueue;
     bool m_encodeInFlush;
     static constexpr size_t MAX_ENCODE_IN_QUEUE = 16;
-    // Linux (ENABLE_ASYNC=0)では NvEncEncodePicture と NvEncLockBitstream を別スレッドで呼ぶと
-    // Invalid(8) になるため、両方を行う専用ワーカー(m_bEnableEncodeThread)で CUDA 側と並列化する。
-    static const bool m_bEnableOutputThread = ENABLE_ASYNC != 0;
-    static const bool m_bEnableEncodeThread = !m_bEnableOutputThread;
+    // NVENC の入力(map/NvEncEncodePicture)と回収(LockBitstream/unmap)を専用ワーカースレッド
+    // (m_bEnableEncodeThread)へ集約し、メインスレッドの CUDA VPP フィルタ投入と完全に並列化する。
+    // Windows (ENABLE_ASYNC=1) でも map() が CUDA ストリーム完了待ちでブロックするため、
+    // OS を問わず専用エンコードスレッドで処理する。
+    static const bool m_bEnableOutputThread = false;
+    static const bool m_bEnableEncodeThread = true;
 public:
     PipelineTaskNVEncode(
         NVGPUInfo *dev, NVEncRunCtx *runCtx, RGY_CODEC encCodec, int encWidth, int encHeight, RGY_CSP encCsp, int encBitdepth, RGY_PICSTRUCT encPicStruct,

@@ -6468,9 +6468,9 @@ RGY_ERR NVEncCore::allocatePiplelineFrames(const InEncodeVideoParam *prm) {
                 PrintMes(RGY_LOG_ERROR, _T("AllocFrames: invalid pipeline: cannot get request from either t0 or t1!\n"));
                 return RGY_ERR_UNSUPPORTED;
             }
-            // Linux (!ENABLE_ASYNC) の専用エンコードスレッドは入力キュー(最大16)でバースト出力を吸収するため、
+            // 専用エンコードスレッドは入力キュー(最大16)でバースト出力を吸収するため、
             // エンコードバッファに余裕を持たせて CUDA 側の空き待ちとキュー満杯待ちを防ぐ。
-            const int encodeThreadExtra = (!ENABLE_ASYNC) ? 16 : 0;
+            const int encodeThreadExtra = 16;
             const int requestNumFrames = m_encodeBufferCount + t0RequestNumFrame + t1RequestNumFrame + asyncdepth + 1 + encodeThreadExtra;
             const auto allocStart = std::chrono::steady_clock::now();
             auto sts = m_encRunCtx->allocEncodeBuffer(m_uEncWidth, m_uEncHeight, GetEncBufferFormat(prm), m_stPicStruct, rgy_csp_has_alpha(prm->outputCsp), requestNumFrames);
