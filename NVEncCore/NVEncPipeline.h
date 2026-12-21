@@ -3103,7 +3103,7 @@ protected:
         return { RGY_ERR_NONE, output };
     }
 public:
-    RGY_ERR outputThreadFunc(const bool getOneFrame) {
+    RGY_ERR outputThreadFunc(const bool getOneFrame, const bool discard = false) {
         const auto outputStart = std::chrono::steady_clock::now();
         int outputFrames = 0;
         int64_t outputBitstreamWaitMsTotal = 0;
@@ -3112,7 +3112,7 @@ public:
             PrintMes(RGY_LOG_DEBUG, _T("flush output start (used=%d, free=%d).\n"),
                 (int)m_runCtx->qEncodeBufferUsed().size(), (int)m_runCtx->qEncodeBufferFree().size());
         }
-        while (!m_threadOutputAbort) {
+        while (discard || !m_threadOutputAbort) {
             struct CUFrameEncAutoDelete {
                 RGYQueueMPMP<CUFrameEnc *>& qEncodeBufferFree;
                 CUFrameEncAutoDelete(RGYQueueMPMP<CUFrameEnc *>& q) : qEncodeBufferFree(q) {};;
@@ -3154,8 +3154,8 @@ public:
                 }
             }
             if (outBs.first != RGY_ERR_NONE) {
-                if (devFrame) {
-                    // NVENCの完了を確認できないsurfaceは再利用しない。
+                if (devFrame || frameEnc->encBuffer()->stOutputBfr.bEOSFlag) {
+                    // 完了を確認できないデバイス面と、スタック上のEOS用バッファは再利用しない。
                     frameEnc.release();
                 }
                 if (outBs.first == RGY_ERR_MORE_DATA) {
@@ -3174,6 +3174,7 @@ public:
             }
             outputFrames++;
             frameEnc.reset();
+            if (discard) continue;
             {
                 // m_outQeueueへのロックが必要ならロックを取得
                 std::optional<std::lock_guard<std::mutex>> lock;
@@ -3274,6 +3275,19 @@ protected:
             } catch (...) {
                 PrintMes(RGY_LOG_ERROR, _T("Output thread failed.\n"));
                 err = RGY_ERR_UNKNOWN;
+            }
+            // 異常終了時も投入済みの面をNVENCが参照したまま破棄しない。
+            // 同じワーカーでEOSまで回収し、途中の出力は破棄して元のエラーを返す。
+            if (m_bEnableEncodeThread && err != RGY_ERR_NONE && !m_runCtx->qEncodeBufferUsed().empty()
+                && !m_runCtx->stEOSOutputBfr().stOutputBfr.bEOSFlag) {
+                try {
+                    const auto cleanup = flushEncoder(true);
+                    if (cleanup != RGY_ERR_NONE && cleanup != RGY_ERR_MORE_DATA) {
+                        PrintMes(RGY_LOG_ERROR, _T("異常終了時のNVENC回収に失敗しました。%s\n"), get_err_mes(cleanup));
+                    }
+                } catch (...) {
+                    PrintMes(RGY_LOG_ERROR, _T("異常終了時のNVENC回収中に例外が発生しました。\n"));
+                }
             }
             if (err == RGY_ERR_MORE_DATA || err == RGY_ERR_MORE_BITSTREAM) {
                 err = RGY_ERR_NONE;
@@ -3473,7 +3487,7 @@ protected:
         return RGY_ERR_NONE;
     }
 
-    virtual RGY_ERR flushEncoder() {
+    virtual RGY_ERR flushEncoder(bool discard = false) {
         const auto flushStart = std::chrono::steady_clock::now();
         PrintMes(RGY_LOG_DEBUG, _T("flushEncoder start (used=%d, free=%d).\n"),
             (int)m_runCtx->qEncodeBufferUsed().size(), (int)m_runCtx->qEncodeBufferFree().size());
@@ -3494,7 +3508,7 @@ protected:
             getOutputThreadResult(300 * 1000);
         } else {
             // 出力スレッドがない場合は、自分で出力処理を行う必要がある
-            sts = outputThreadFunc(false);
+            sts = outputThreadFunc(false, discard);
             if (sts != RGY_ERR_NONE) {
                 return sts;
             }
