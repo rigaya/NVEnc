@@ -586,7 +586,6 @@ public:
         return RGY_ERR_NONE;
     }
     virtual void depend_clear() {};
-    virtual void depend_clear_ctx([[maybe_unused]] CUcontext cuCtx) { depend_clear(); };
     PipelineTaskOutputType type() const { return m_type; }
     const PipelineTaskOutputDataCustom *customdata() const { return m_customData.get(); }
     virtual RGY_ERR write([[maybe_unused]] RGYOutput *writer, [[maybe_unused]] NVEncFilterSsim *videoQualityMetric) {
@@ -773,116 +772,89 @@ template<typename T>
 class FrameReleaseData {
     using TaskOutputEvent = std::pair<std::unique_ptr<PipelineTaskOutput>, std::shared_ptr<T>>;
     CUvideoctxlock m_vidCtxLock;
-    CUcontext m_cuCtx;
-    std::deque<TaskOutputEvent> m_prevInputFrame; //前回投入されたフレーム、完了通知を待ってから解放するため、参照を保持する
+    std::deque<TaskOutputEvent> m_prevInputFrame;
     std::mutex m_mtx;
-    unique_event m_heFrameAdded;
-    unique_event m_heQueueEmpty;
-    std::atomic<int> m_queueSize;
-    int m_queueSizeMax;
+    std::condition_variable m_frameAdded;
+    std::condition_variable m_frameReleased;
+    int m_queueSize; // キューから取り出した後も、同期とunmapが完了するまで数える
+    const int m_queueSizeMax;
     std::thread m_thread;
     RGYParamThread m_threadParam;
-    bool m_abort;
+    bool m_abort; // m_mtxで保護
+
+    void releaseFrame(TaskOutputEvent frame) {
+        frame.first->depend_clear();
+        if (auto cuvid = static_cast<PipelineTaskOutputSurf *>(frame.first.get())->surf().cuvid()) {
+            NVEncCtxAutoLock(ctxlock(m_vidCtxLock));
+            cuvid->unmapFrame();
+        }
+    }
 public:
-    FrameReleaseData(CUvideoctxlock vidCtxLock, CUcontext cuCtx, int queueSizeMax, RGYParamThread threadParam) : m_vidCtxLock(vidCtxLock), m_cuCtx(cuCtx), m_prevInputFrame(), m_mtx(),
-        m_heFrameAdded(std::move(CreateEventUnique(nullptr, FALSE, FALSE))),
-        m_heQueueEmpty(std::move(CreateEventUnique(nullptr, FALSE, FALSE))),
-        m_queueSize(0), m_queueSizeMax(std::max(1, queueSizeMax)), m_thread(), m_threadParam(threadParam), m_abort(false) {}
+    FrameReleaseData(CUvideoctxlock vidCtxLock, int queueSizeMax, RGYParamThread threadParam) :
+        m_vidCtxLock(vidCtxLock), m_queueSize(0), m_queueSizeMax(std::max(1, queueSizeMax)), m_threadParam(threadParam), m_abort(false) {}
 
     ~FrameReleaseData() {
         finish();
     }
     void finish() {
-        m_abort = true;
         if (m_thread.joinable()) {
-            SetEvent(m_heFrameAdded.get());
+            {
+                std::lock_guard<std::mutex> lock(m_mtx);
+                m_abort = true;
+            }
+            m_frameAdded.notify_one();
             m_thread.join();
-        } else {
-            waitFrameSingleThread(0);
         }
+        // イベントプールを破棄する前に、残った入力の同期と解放を済ませる。
+        waitFrameSingleThread(0);
     }
     void waitUntilEmptyMultiThread() {
         if (m_thread.joinable()) {
-            // マルチスレッド動作の場合
-            while (m_queueSize > 0) {
-                WaitForSingleObject(m_heQueueEmpty.get(), 10);
-            }
+            std::unique_lock<std::mutex> lock(m_mtx);
+            m_frameReleased.wait(lock, [this]() { return m_queueSize == 0; });
         }
     }
     int queueSizeMax() const { return m_queueSizeMax; }
 
     void start() {
-        m_thread = std::thread([&]() {
+        m_thread = std::thread([this]() {
             m_threadParam.apply(GetCurrentThread());
-            while (!m_abort) {
-                int queueSize = -1;
-                TaskOutputEvent prevframe;
-                { // m_mtx のロックを取得
-                    std::lock_guard<std::mutex> lock(m_mtx);
-                    if ((queueSize = (int)m_prevInputFrame.size()) > 0) {
-                        prevframe = std::move(m_prevInputFrame.front());
-                        m_prevInputFrame.pop_front();
-                        queueSize--;
-                    }
-                }
-                if (prevframe.first) {
-                    prevframe.first->depend_clear();
-                    if (auto surfVppInCuvid = dynamic_cast<PipelineTaskOutputSurf *>(prevframe.first.get())->surf().cuvid(); surfVppInCuvid != nullptr) {
-                        // cuvidでは、cuvidのmap/unmapが同時に多重にできないので、まず前のフレームを解放(unmap)する
-                        NVEncCtxAutoLock(ctxlock(m_vidCtxLock));
-                        surfVppInCuvid->unmapFrame();
-                    }
-                    if ((m_queueSize = queueSize) == 0) {
-                        SetEvent(m_heQueueEmpty.get());
-                    }
-                } else {
-                    if ((m_queueSize = queueSize) == 0) {
-                        SetEvent(m_heQueueEmpty.get());
-                        WaitForSingleObject(m_heFrameAdded.get(), 16);
-                    }
-                }
+            std::unique_lock<std::mutex> lock(m_mtx);
+            for (;;) {
+                m_frameAdded.wait(lock, [this]() { return m_abort || !m_prevInputFrame.empty(); });
+                if (m_abort && m_prevInputFrame.empty()) break;
+                auto frame = std::move(m_prevInputFrame.front());
+                m_prevInputFrame.pop_front();
+                lock.unlock();
+                releaseFrame(std::move(frame));
+                lock.lock();
+                --m_queueSize;
+                m_frameReleased.notify_all();
             }
         });
     }
 
-    void waitFrameSingleThread(int queueSizeMin) { // シングルスレッド動作での待機用
-        if (m_thread.joinable()) {
-            // マルチスレッド動作の場合
-            return;
-        }
-        int queueSize = -1;
-        TaskOutputEvent prevframe;
-        while ((queueSize = (int)m_prevInputFrame.size()) > queueSizeMin) {
-            prevframe = std::move(m_prevInputFrame.front());
+    void waitFrameSingleThread(int queueSizeMin) {
+        if (m_thread.joinable()) return;
+        while ((int)m_prevInputFrame.size() > queueSizeMin) {
+            auto frame = std::move(m_prevInputFrame.front());
             m_prevInputFrame.pop_front();
-            queueSize--;
-            
-            if (prevframe.first) {
-                prevframe.first->depend_clear();
-                if (auto surfVppInCuvid = dynamic_cast<PipelineTaskOutputSurf *>(prevframe.first.get())->surf().cuvid(); surfVppInCuvid != nullptr) {
-                    // cuvidでは、cuvidのmap/unmapが同時に多重にできないので、まず前のフレームを解放(unmap)する
-                    NVEncCtxAutoLock(ctxlock(m_vidCtxLock));
-                    surfVppInCuvid->unmapFrame();
-                }
-                prevframe.first.reset();
-            }
+            releaseFrame(std::move(frame));
         }
     }
 
     void addFrame(std::unique_ptr<PipelineTaskOutput>& frame, std::shared_ptr<T> event) {
-        dynamic_cast<PipelineTaskOutputSurf *>(frame.get())->addCUEvent(event);
+        static_cast<PipelineTaskOutputSurf *>(frame.get())->addCUEvent(event);
         if (m_thread.joinable()) {
-            // マルチスレッド動作の場合
-            while (m_queueSize >= m_queueSizeMax) {
-                SetEvent(m_heFrameAdded.get());
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            {
+                std::unique_lock<std::mutex> lock(m_mtx);
+                m_frameReleased.wait(lock, [this]() { return m_queueSize < m_queueSizeMax; });
+                m_prevInputFrame.emplace_back(std::move(frame), std::move(event));
+                ++m_queueSize;
             }
-            m_queueSize++;
-            std::lock_guard<std::mutex> lock(m_mtx);
-            m_prevInputFrame.push_back(std::make_pair(std::move(frame), event));
-            SetEvent(m_heFrameAdded.get());
+            m_frameAdded.notify_one();
         } else {
-            m_prevInputFrame.push_back(std::make_pair(std::move(frame), event));
+            m_prevInputFrame.emplace_back(std::move(frame), std::move(event));
         }
     }
 
@@ -3865,7 +3837,7 @@ public:
     PipelineTaskCUDAVpp(NVGPUInfo *dev, std::vector<std::unique_ptr<NVEncFilter>>& vppfilters, NVEncFilterSsim *videoMetric,
     RGYQueueMPMP<CUFrameEnc *>& qEncodeBufferFree, bool rgbAsYUV444, int cudaStreamOpt, int cudaMT, int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log) :
         PipelineTask(PipelineTaskType::CUDA, dev, outMaxQueueSize, false, threadParam, log), m_vpFilters(vppfilters), m_videoMetric(videoMetric),
-        m_frameReleaseData(dev->vidCtxLock(), dev->cuCtx(), 4, threadParam), m_inFrameUseFinEvent(), m_qEncodeBufferFree(qEncodeBufferFree), m_rgbAsYUV444(rgbAsYUV444),
+        m_frameReleaseData(dev->vidCtxLock(), 4, threadParam), m_inFrameUseFinEvent(), m_qEncodeBufferFree(qEncodeBufferFree), m_rgbAsYUV444(rgbAsYUV444),
         m_cudaStreamOpt(cudaStreamOpt), m_cudaMT(cudaMT), m_eventDefaultToFilter(nullptr),
         m_streamFilter(nullptr), m_streamDownload(nullptr), m_cuvidPrev(), m_encode(nullptr),
         m_normalizeTargetFrame(), m_normalizeResizeParam(), m_normalizeFilterCsp(RGY_CSP_NA),
