@@ -85,7 +85,7 @@ RGY_ERR launchNVEncDegrainMotionSearchSearchParallel(
     int pad, int motionCostScale, int lowSadWeightScale,
     int zeroCandidateCostScale, int frameAverageCandidateCostScale,
     int newCandidateCostScale, int searchParam,
-    int level, cudaStream_t stream);
+    int level, int searchEarlySadThreshold, cudaStream_t stream);
 RGY_ERR launchNVEncDegrainMotionSearchSpatialRefine(
     const uint8_t *sourcePlane, const uint8_t *referencePlane,
     const uint8_t *subpelPlanes, int subpelPlaneStride,
@@ -3152,6 +3152,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
                 motionSearchConfigLevel1.newCandidateCostScale,
                 motionSearchConfigLevel1.searchParam,
                 motionSearchConfigLevel1.level,
+                motionSearchConfigLevel1.searchEarlySadThreshold,
                 stream);
         }
         if (err != RGY_ERR_NONE) {
@@ -3333,6 +3334,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
                 motionSearchConfig.newCandidateCostScale,
                 motionSearchConfig.searchParam,
                 motionSearchConfig.level,
+                motionSearchConfig.searchEarlySadThreshold,
                 stream);
         }
         if (err != RGY_ERR_NONE) {

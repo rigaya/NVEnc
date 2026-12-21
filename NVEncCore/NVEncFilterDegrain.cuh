@@ -1734,7 +1734,8 @@ __device__ __forceinline__ void degrainMotionSearchSearchOneBlock(
     const int frameAverageCandidateCostScale,
     const int newCandidateCostScale,
     const int searchParam,
-    const int level) {
+    const int level,
+    const int searchEarlySadThreshold) {
     const int sourceBaseX = blockGridX * step;
     const int sourceBaseY = blockGridY * step;
     for (int i = localThreadId; i < blockSize * blockSize; i += localSize) {
@@ -1826,17 +1827,23 @@ __device__ __forceinline__ void degrainMotionSearchSearchOneBlock(
     __syncthreads();
 
     // searchparam<=1はsquare8のみ、searchparam>=2はwide6+square8を実行する。
-    if (searchParam >= 2) {
-        degrainMotionSearchRefineHex2<TypePixel, blockSize, pel, subpelInterp>(
+    // 初期候補のSADが閾値未満ならfine探索をスキップする (QSVEncのsearch_early_sadと同一仕様)。
+    const bool skipFullSearch = (searchEarlySadThreshold >= 0) && ((searchEarlySadThreshold == 0)
+        ? (bestCandidateCost->sad_metric == 0u)
+        : (bestCandidateCost->sad_metric < (uint32_t)searchEarlySadThreshold));
+    if (!skipFullSearch) {
+        if (searchParam >= 2) {
+            degrainMotionSearchRefineHex2<TypePixel, blockSize, pel, subpelInterp>(
+                sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, context, candidateCosts, candidateLaneSums, bestCandidateCost,
+                localThreadId, sadLane, candidateGroupIndex, blockGridX, blockGridY, step, pitch, width, height,
+                newCandidateCostScale);
+        }
+
+        degrainMotionSearchRefineSquare8<TypePixel, blockSize, pel, subpelInterp>(
             sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, context, candidateCosts, candidateLaneSums, bestCandidateCost,
             localThreadId, sadLane, candidateGroupIndex, blockGridX, blockGridY, step, pitch, width, height,
             newCandidateCostScale);
     }
-
-    degrainMotionSearchRefineSquare8<TypePixel, blockSize, pel, subpelInterp>(
-        sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, context, candidateCosts, candidateLaneSums, bestCandidateCost,
-        localThreadId, sadLane, candidateGroupIndex, blockGridX, blockGridY, step, pitch, width, height,
-        newCandidateCostScale);
 
     // bestCandidateCostは直前のsquare8 refine末尾の__syncthreads()により全スレッドから可視
     const RGYDegrainMotionSearchCandidateCost finalizedBest = degrainMotionSearchFinalizeCandidateCostParallel<TypePixel, blockSize, pel, subpelInterp>(
@@ -1984,6 +1991,197 @@ __device__ __forceinline__ uint32_t degrainMotionSearchSgblockSad(
     return degrainMotionSearchWarpReduceAdd(sad);
 }
 
+static __device__ __forceinline__ uint32_t degrainMotionSearchSadU4(const uint4 a, const uint4 b) {
+    return __vsadu4(a.x, b.x) + __vsadu4(a.y, b.y) + __vsadu4(a.z, b.z) + __vsadu4(a.w, b.w);
+}
+
+static __device__ __forceinline__ uint4 degrainMotionSearchShiftU4(
+    const uint4 r0, const uint4 r1, const int wordOff, const int bitOff, const uint32_t selector) {
+    uint4 w = r0;
+    uint32_t tail = r1.x;
+    switch (wordOff) {
+    case 0: break;
+    case 1: w = make_uint4(r0.y, r0.z, r0.w, r1.x); tail = r1.y; break;
+    case 2: w = make_uint4(r0.z, r0.w, r1.x, r1.y); tail = r1.z; break;
+    default: w = make_uint4(r0.w, r1.x, r1.y, r1.z); tail = r1.w; break;
+    }
+    if (bitOff != 0) {
+        w = make_uint4(
+            __byte_perm(w.x, w.y, selector),
+            __byte_perm(w.y, w.z, selector),
+            __byte_perm(w.z, w.w, selector),
+            __byte_perm(w.w, tail, selector));
+    }
+    return w;
+}
+
+static __device__ __forceinline__ uint4 degrainMotionSearchShiftBytes(const uint4 w, const uint32_t tail, const uint32_t sel) {
+    return make_uint4(
+        __byte_perm(w.x, w.y, sel),
+        __byte_perm(w.y, w.z, sel),
+        __byte_perm(w.z, w.w, sel),
+        __byte_perm(w.w, tail, sel));
+}
+
+// 1行分の参照画素20byte(half==0: +0..+19, half==1: +16..+35)を
+// 2レーン合計64byteの16byte整列読込＋warp shuffleで取得する。
+static __device__ __forceinline__ void degrainMotionSearchLoadRef20(
+    const uint8_t *refRowAligned,
+    const int baseOff,
+    const int wordOff,
+    const int bitOff,
+    const uint32_t selector,
+    const int half,
+    uint4 &outW,
+    uint32_t &outTail) {
+    const uint4 *pRef = reinterpret_cast<const uint4 *>(refRowAligned);
+    const uint4 a = (half == 0) ? pRef[0] : pRef[2];
+    const uint4 b = (half == 0) ? pRef[1] : pRef[3];
+    const uint4 p1 = make_uint4(
+        __shfl_xor_sync(0xffffffffu, b.x, 1),
+        __shfl_xor_sync(0xffffffffu, b.y, 1),
+        __shfl_xor_sync(0xffffffffu, b.z, 1),
+        __shfl_xor_sync(0xffffffffu, b.w, 1));
+    const uint4 r0 = (half == 0) ? a : p1;
+    const uint4 r1 = (half == 0) ? b : a;
+    const uint4 w = (baseOff == 0) ? r0 : degrainMotionSearchShiftU4(r0, r1, wordOff, bitOff, selector);
+    const uint32_t peerWx = __shfl_xor_sync(0xffffffffu, w.x, 1);
+    uint32_t tail = peerWx;
+    if (half != 0) {
+        uint32_t t0, t1;
+        switch (wordOff) {
+        case 0: t0 = a.x; t1 = a.y; break;
+        case 1: t0 = a.y; t1 = a.z; break;
+        case 2: t0 = a.z; t1 = a.w; break;
+        default: t0 = a.w; t1 = b.x; break;
+        }
+        tail = (bitOff == 0) ? t0 : __byte_perm(t0, t1, selector);
+    }
+    outW = w;
+    outTail = tail;
+}
+
+template<int offsetCount>
+__device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSearchSgblockRefineFused32(
+    const uint8_t *sourceBlockPixels,
+    const uint8_t *referencePlane,
+    const RGYDegrainMotionSearchContext *context,
+    RGYDegrainMotionSearchCandidateCost best,
+    const int pitch,
+    const int refBaseX,
+    const int refBaseY,
+    const int lane,
+    const int newCandidateCostScale) {
+    const int baseX = best.pos_x;
+    const int baseY = best.pos_y;
+    const uint32_t mw = (uint32_t)max(context->motionCostWeight, 0);
+    const uint32_t costA = (uint32_t)(((uint64_t)mw * (uint64_t)((offsetCount == 6) ? 5 : 2) + DEGRAIN_MOTION_SEARCH_COST_ROUND) >> DEGRAIN_MOTION_SEARCH_COST_SHIFT);
+    const uint32_t costB = (uint32_t)(((uint64_t)mw * (uint64_t)((offsetCount == 6) ? 4 : 1) + DEGRAIN_MOTION_SEARCH_COST_ROUND) >> DEGRAIN_MOTION_SEARCH_COST_SHIFT);
+
+    uint32_t validMask = 0u;
+    #pragma unroll
+    for (int i = 0; i < offsetCount; i++) {
+        const int2 off = (offsetCount == 6) ? degrainMotionSearchRefineWide6Offset(i) : degrainMotionSearchRefineSquareOffset(i);
+        const uint32_t mc = (offsetCount == 6)
+            ? ((i == 2 || i == 3) ? costB : costA)
+            : ((i == 0 || i == 2 || i == 5 || i == 7) ? costA : costB);
+        if (degrainMotionSearchMotionInsideSearchWindow(baseX + off.x, baseY + off.y, context) && mc < best.score_primary) {
+            validMask |= (1u << i);
+        }
+    }
+    if (validMask == 0u) {
+        return best;
+    }
+
+    const int half = lane & 1;
+    const int x = half * 16;
+    const int y0 = (lane >> 1) * 2;
+    constexpr int radius = (offsetCount == 6) ? 2 : 1;
+    const int rowAlignedX = (refBaseX - radius) & ~15;
+    const int baseOff = (refBaseX - radius) & 15;
+    const int wordOff = baseOff >> 2;
+    const int bitOff = baseOff & 3;
+    const uint32_t selector = 0x3210u + (uint32_t)bitOff * 0x1111u;
+    const uint8_t *refBaseAligned = referencePlane + rowAlignedX;
+
+    // 1warp=32laneで32x32ブロックを処理するため、各laneのソースは2行(32byte)のみ。
+    const uint4 src0 = *reinterpret_cast<const uint4 *>(sourceBlockPixels + y0 * 32 + x);
+    const uint4 src1 = *reinterpret_cast<const uint4 *>(sourceBlockPixels + (y0 + 1) * 32 + x);
+
+    uint32_t sad[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    if constexpr (offsetCount == 6) {
+        // hex6: 参照行 ry = refBaseY + y0 - 2 .. +3 の6行で全6候補を同時集計
+        #pragma unroll
+        for (int k = 0; k < 6; k++) {
+            uint4 w;
+            uint32_t tail;
+            degrainMotionSearchLoadRef20(refBaseAligned + (refBaseY + y0 - 2 + k) * pitch, baseOff, wordOff, bitOff, selector, half, w, tail);
+            const uint4 s = ((k & 1) == 0) ? src0 : src1;
+            if (k < 2) {
+                sad[0] += degrainMotionSearchSadU4(s, degrainMotionSearchShiftBytes(w, tail, 0x4321u));
+                sad[1] += degrainMotionSearchSadU4(s, degrainMotionSearchShiftBytes(w, tail, 0x6543u));
+            } else if (k < 4) {
+                sad[2] += degrainMotionSearchSadU4(s, w);
+                sad[3] += degrainMotionSearchSadU4(s, make_uint4(w.y, w.z, w.w, tail));
+            } else {
+                sad[4] += degrainMotionSearchSadU4(s, degrainMotionSearchShiftBytes(w, tail, 0x4321u));
+                sad[5] += degrainMotionSearchSadU4(s, degrainMotionSearchShiftBytes(w, tail, 0x6543u));
+            }
+        }
+    } else {
+        // square8: 参照行 ry = refBaseY + y0 - 1 .. +2 の4行で全8候補を同時集計
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            uint4 w;
+            uint32_t tail;
+            degrainMotionSearchLoadRef20(refBaseAligned + (refBaseY + y0 - 1 + k) * pitch, baseOff, wordOff, bitOff, selector, half, w, tail);
+            const uint4 r0 = degrainMotionSearchShiftBytes(w, tail, 0x4321u);
+            const uint4 rP1 = degrainMotionSearchShiftBytes(w, tail, 0x5432u);
+            if (k == 0) {
+                sad[0] += degrainMotionSearchSadU4(src0, w);
+                sad[1] += degrainMotionSearchSadU4(src0, r0);
+                sad[2] += degrainMotionSearchSadU4(src0, rP1);
+            } else if (k == 1) {
+                sad[3] += degrainMotionSearchSadU4(src0, w);
+                sad[4] += degrainMotionSearchSadU4(src0, rP1);
+                sad[0] += degrainMotionSearchSadU4(src1, w);
+                sad[1] += degrainMotionSearchSadU4(src1, r0);
+                sad[2] += degrainMotionSearchSadU4(src1, rP1);
+            } else if (k == 2) {
+                sad[5] += degrainMotionSearchSadU4(src0, w);
+                sad[6] += degrainMotionSearchSadU4(src0, r0);
+                sad[7] += degrainMotionSearchSadU4(src0, rP1);
+                sad[3] += degrainMotionSearchSadU4(src1, w);
+                sad[4] += degrainMotionSearchSadU4(src1, rP1);
+            } else {
+                sad[5] += degrainMotionSearchSadU4(src1, w);
+                sad[6] += degrainMotionSearchSadU4(src1, r0);
+                sad[7] += degrainMotionSearchSadU4(src1, rP1);
+            }
+        }
+    }
+
+    auto lowest = degrainMotionSearchMakeCandidateCost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
+    #pragma unroll
+    for (int i = 0; i < offsetCount; i++) {
+        const uint32_t totalSad = degrainMotionSearchWarpReduceAdd(sad[i]);
+        if ((validMask & (1u << i)) == 0u) {
+            continue;
+        }
+        const int2 off = (offsetCount == 6) ? degrainMotionSearchRefineWide6Offset(i) : degrainMotionSearchRefineSquareOffset(i);
+        const uint32_t mc = (offsetCount == 6)
+            ? ((i == 2 || i == 3) ? costB : costA)
+            : ((i == 0 || i == 2 || i == 5 || i == 7) ? costA : costB);
+        const auto cand = degrainMotionSearchMakeCandidateCost(
+            baseX + off.x, baseY + off.y, totalSad,
+            mc + totalSad + degrainMotionSearchScaledSadPenalty(totalSad, newCandidateCostScale * DEGRAIN_MOTION_SEARCH_COST_INPUT_SCALE));
+        if (degrainMotionSearchCandidateCostPrefers(cand, lowest)) {
+            lowest = cand;
+        }
+    }
+    return degrainMotionSearchCandidateCostPrefers(lowest, best) ? lowest : best;
+}
+
 // wide6 (offsetCount=6) / square8 (offsetCount=8) のrefineを1回行う。
 // refine_prepare_offset_candidate + refine_evaluate_candidates と同じ判定・コスト式。
 template<typename TypePixel, int blockSize, int pel, int subpelInterp, int offsetCount>
@@ -2003,6 +2201,20 @@ __device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSear
     const int lane,
     const int subgroupSize,
     const int newCandidateCostScale) {
+    if constexpr (sizeof(TypePixel) == 1 && blockSize == 32 && pel == 1 && (offsetCount == 6 || offsetCount == 8)) {
+        constexpr int radius = (offsetCount == 6) ? 2 : 1;
+        const int refBaseX = degrainMotionSearchRefX<pel>(blockGridX, step, (int)best.pos_x);
+        const int refBaseY = degrainMotionSearchRefY<pel>(blockGridY, step, (int)best.pos_y);
+        const int rowAlignedX = (refBaseX - radius) & ~15;
+        if (subgroupSize == 32 && pitch >= width && (pitch & 15) == 0
+            && (reinterpret_cast<uintptr_t>(referencePlane) & 15) == 0
+            && refBaseX >= radius && refBaseY >= radius
+            && refBaseX + 32 + radius <= width && refBaseY + 32 + radius <= height
+            && rowAlignedX + 64 <= pitch) {
+            return degrainMotionSearchSgblockRefineFused32<offsetCount>(
+                sourceBlockPixels, referencePlane, context, best, pitch, refBaseX, refBaseY, lane, newCandidateCostScale);
+        }
+    }
     const auto skipped = degrainMotionSearchMakeCandidateCost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
     auto lowest = skipped;
     const int baseX = best.pos_x;
@@ -2106,7 +2318,8 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
     const int frameAverageCandidateCostScale,
     const int newCandidateCostScale,
     const int searchParam,
-    const int level) {
+    const int level,
+    const int searchEarlySadThreshold) {
     __shared__ __align__(16) TypePixel sourceBlockPixelsAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE / 32][blockSize * blockSize];
     __shared__ RGYDegrainMotionSearchContext contextAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE / 32];
 
@@ -2201,14 +2414,19 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
         best = skipped;
     }
 
-    if (searchParam >= 2) {
-        best = degrainMotionSearchSgblockRefine<TypePixel, blockSize, pel, subpelInterp, 6>(
+    const bool skipFullSearch = (searchEarlySadThreshold >= 0) && ((searchEarlySadThreshold == 0)
+        ? (best.sad_metric == 0u)
+        : (best.sad_metric < (uint32_t)searchEarlySadThreshold));
+    if (!skipFullSearch) {
+        if (searchParam >= 2) {
+            best = degrainMotionSearchSgblockRefine<TypePixel, blockSize, pel, subpelInterp, 6>(
+                sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, context, best, pitch, kernelWidth, kernelHeight,
+                blockGridX, blockGridY, kernelStep, lane, subgroupSize, newCandidateCostScale);
+        }
+        best = degrainMotionSearchSgblockRefine<TypePixel, blockSize, pel, subpelInterp, 8>(
             sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, context, best, pitch, kernelWidth, kernelHeight,
             blockGridX, blockGridY, kernelStep, lane, subgroupSize, newCandidateCostScale);
     }
-    best = degrainMotionSearchSgblockRefine<TypePixel, blockSize, pel, subpelInterp, 8>(
-        sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, context, best, pitch, kernelWidth, kernelHeight,
-        blockGridX, blockGridY, kernelStep, lane, subgroupSize, newCandidateCostScale);
 
     best.score_primary = best.sad_metric;
     if (lane == 0) {
@@ -2239,7 +2457,8 @@ static __global__ void kernel_degrain_mv_search_parallel_cuda(
     const int frameAverageCandidateCostScale,
     const int newCandidateCostScale,
     const int searchParam,
-    const int level) {
+    const int level,
+    const int searchEarlySadThreshold) {
     const int localThreadId = (int)threadIdx.x;
     const int sadLane = localThreadId % blockSize;
     const int candidateGroupIndex = localThreadId / blockSize;
@@ -2297,7 +2516,8 @@ static __global__ void kernel_degrain_mv_search_parallel_cuda(
         frameAverageCandidateCostScale,
         newCandidateCostScale,
         searchParam,
-        level);
+        level,
+        searchEarlySadThreshold);
 }
 
 template<typename TypePixel, int blockSize, int pel>
@@ -5156,7 +5376,7 @@ static RGY_ERR launchNVEncDegrainMotionSearchSearchParallelFixed(
     const int pad, const int motionCostScale, const int lowSadWeightScale,
     const int zeroCandidateCostScale, const int frameAverageCandidateCostScale,
     const int newCandidateCostScale, const int searchParam,
-    const int level, cudaStream_t stream) {
+    const int level, const int searchEarlySadThreshold, cudaStream_t stream) {
     static const bool sgblockEnabled = []() {
         const char *value = std::getenv("NVENC_DEGRAIN_MOTION_SEARCH_SGBLOCK");
         return !(value && value[0] == '0' && value[1] == '\0');
@@ -5169,7 +5389,7 @@ static RGY_ERR launchNVEncDegrainMotionSearchSearchParallelFixed(
             pitch, width, height, planeBase, blockCount, layout.blocksX, layout.blocksY, layout.step,
             pad, motionCostScale, lowSadWeightScale,
             zeroCandidateCostScale, frameAverageCandidateCostScale, newCandidateCostScale,
-            searchParam, level);
+            searchParam, level, searchEarlySadThreshold);
         return err_to_rgy(cudaGetLastError());
     }
     const int block = blockSize * DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS;
@@ -5179,7 +5399,7 @@ static RGY_ERR launchNVEncDegrainMotionSearchSearchParallelFixed(
         pitch, width, height, planeBase, blockCount, layout.blocksX, layout.blocksY, layout.step,
         pad, motionCostScale, lowSadWeightScale,
         zeroCandidateCostScale, frameAverageCandidateCostScale, newCandidateCostScale,
-        searchParam, level);
+        searchParam, level, searchEarlySadThreshold);
     return err_to_rgy(cudaGetLastError());
 }
 
@@ -5213,7 +5433,7 @@ static RGY_ERR launchNVEncDegrainMotionSearchSearchParallelBlock(
     const int pad, const int motionCostScale, const int lowSadWeightScale,
     const int zeroCandidateCostScale, const int frameAverageCandidateCostScale,
     const int newCandidateCostScale, const int searchParam,
-    const int level, cudaStream_t stream) {
+    const int level, const int searchEarlySadThreshold, cudaStream_t stream) {
     if (layout.blockSize != blockSize) {
         return RGY_ERR_INVALID_PARAM;
     }
@@ -5221,7 +5441,7 @@ static RGY_ERR launchNVEncDegrainMotionSearchSearchParallelBlock(
     return launchNVEncDegrainMotionSearchSearchParallelFixed<TypePixel, blockSize, PEL, SUBPEL>( \
         sourcePlane, referencePlane, subpelPlanes, subpelPlaneStride, vectors, pitch, width, height, planeBase, blockCount, layout, \
         pad, motionCostScale, lowSadWeightScale, zeroCandidateCostScale, frameAverageCandidateCostScale, \
-        newCandidateCostScale, searchParam, level, stream)
+        newCandidateCostScale, searchParam, level, searchEarlySadThreshold, stream)
     switch (pel) {
     case 1:
         NVENC_DEGRAIN_LAUNCH_SEARCH(1, 0);

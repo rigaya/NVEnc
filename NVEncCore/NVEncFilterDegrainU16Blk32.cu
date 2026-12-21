@@ -8,11 +8,11 @@ RGY_ERR launchNVEncDegrainMotionSearchSearchParallelU16Blk32(
     const int pad, const int motionCostScale, const int lowSadWeightScale,
     const int zeroCandidateCostScale, const int frameAverageCandidateCostScale,
     const int newCandidateCostScale, const int searchParam,
-    const int level, cudaStream_t stream) {
+    const int level, const int searchEarlySadThreshold, cudaStream_t stream) {
     return launchNVEncDegrainMotionSearchSearchParallelBlock<uint16_t, 32>(
         sourcePlane, referencePlane, subpelPlanes, subpelPlaneStride, vectors, pitch, width, height, planeBase, blockCount, layout,
         pel, subpelInterp, pad, motionCostScale, lowSadWeightScale, zeroCandidateCostScale,
-        frameAverageCandidateCostScale, newCandidateCostScale, searchParam, level, stream);
+        frameAverageCandidateCostScale, newCandidateCostScale, searchParam, level, searchEarlySadThreshold, stream);
 }
 
 RGY_ERR launchNVEncDegrainMotionSearchSpatialRefineU16Blk32(

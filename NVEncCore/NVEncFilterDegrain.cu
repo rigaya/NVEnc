@@ -37,7 +37,7 @@ RGY_ERR launchNVEncDegrainMotionSearchSearchParallelU##PIXEL##Blk##BLK( \
     const int pad, const int motionCostScale, const int lowSadWeightScale, \
     const int zeroCandidateCostScale, const int frameAverageCandidateCostScale, \
     const int newCandidateCostScale, const int searchParam, \
-    const int level, cudaStream_t stream); \
+    const int level, const int searchEarlySadThreshold, cudaStream_t stream); \
 RGY_ERR launchNVEncDegrainMotionSearchSpatialRefineU##PIXEL##Blk##BLK( \
     const uint8_t *sourcePlane, const uint8_t *referencePlane, \
     const uint8_t *subpelPlanes, const int subpelPlaneStride, \
@@ -128,12 +128,12 @@ RGY_ERR launchNVEncDegrainMotionSearchSearchParallel(
     const int pad, const int motionCostScale, const int lowSadWeightScale,
     const int zeroCandidateCostScale, const int frameAverageCandidateCostScale,
     const int newCandidateCostScale, const int searchParam,
-    const int level, cudaStream_t stream) {
+    const int level, const int searchEarlySadThreshold, cudaStream_t stream) {
 #define NVENC_DEGRAIN_DISPATCH_SEARCH(PIXEL, BLK) \
     return launchNVEncDegrainMotionSearchSearchParallelU##PIXEL##Blk##BLK(sourcePlane, referencePlane, subpelPlanes, subpelPlaneStride, vectors, \
         pitch, width, height, planeBase, blockCount, layout, pel, subpelInterp, pad, motionCostScale, lowSadWeightScale, \
         zeroCandidateCostScale, frameAverageCandidateCostScale, newCandidateCostScale, \
-        searchParam, level, stream)
+        searchParam, level, searchEarlySadThreshold, stream)
     if (pixelBytes > 1) {
         switch (layout.blockSize) {
         case 8:  NVENC_DEGRAIN_DISPATCH_SEARCH(16, 8);

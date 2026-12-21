@@ -414,6 +414,7 @@ struct RGYDegrainMotionSearchConfig {
     int pad;
     int motionCostScale;
     int lowSadWeightScale;
+    int searchEarlySadThreshold;
     int spatialEarlySadThreshold;
     int zeroCandidateCostScale;
     int frameAverageCandidateCostScale;
@@ -444,6 +445,7 @@ struct RGYDegrainMotionSearchConfig {
         pad(0),
         motionCostScale(0),
         lowSadWeightScale(0),
+        searchEarlySadThreshold(-1),
         spatialEarlySadThreshold(-1),
         zeroCandidateCostScale(0),
         frameAverageCandidateCostScale(0),
