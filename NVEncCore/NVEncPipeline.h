@@ -2971,6 +2971,7 @@ protected:
     std::condition_variable m_encodeInSpaceCv;
     std::deque<std::unique_ptr<PipelineTaskOutput>> m_encodeInQueue;
     bool m_encodeInFlush;
+    bool m_encodeThreadDone;
     static constexpr size_t MAX_ENCODE_IN_QUEUE = 16;
     // NVENC の入力(map/NvEncEncodePicture)と回収(LockBitstream/unmap)を専用ワーカースレッド
     // (m_bEnableEncodeThread)へ集約し、メインスレッドの CUDA VPP フィルタ投入と完全に並列化する。
@@ -2991,7 +2992,7 @@ public:
         m_timecode(timecode), m_encTimestamp(encTimestamp), m_outputTimebase(outputTimebase),
         m_bitStreamOut(), m_hdr10plus(hdr10plus), m_doviRpu(doviRpu), m_dynamicRC(dynamicRC), m_appliedDynamicRC(-1), m_keyFile(keyFile), m_keyOnChapter(keyOnChapter), m_Chapters(chapters),
         m_threadOutput(), m_threadOutputPromise(), m_threadOutputFuture(), m_threadOutputResult(), m_threadOutputAbort(false),
-        m_encodeInMtx(), m_encodeInCv(), m_encodeInSpaceCv(), m_encodeInQueue(), m_encodeInFlush(false) {
+        m_encodeInMtx(), m_encodeInCv(), m_encodeInSpaceCv(), m_encodeInQueue(), m_encodeInFlush(false), m_encodeThreadDone(false) {
         runThreadOutput();
     };
     virtual ~PipelineTaskNVEncode() {
@@ -3266,8 +3267,8 @@ protected:
         m_threadOutputFuture = m_threadOutputPromise.get_future();
         m_threadOutput = std::thread([this]() {
             auto err = RGY_ERR_NONE;
-            m_threadParam.apply(GetCurrentThread());
             try {
+                m_threadParam.apply(GetCurrentThread());
                 err = m_bEnableEncodeThread ? encodeThreadFunc() : outputThreadFunc(false);
             } catch (const std::exception &e) {
                 PrintMes(RGY_LOG_ERROR, _T("Output thread failed: %s.\n"), e.what());
@@ -3292,7 +3293,12 @@ protected:
             if (err == RGY_ERR_MORE_DATA || err == RGY_ERR_MORE_BITSTREAM) {
                 err = RGY_ERR_NONE;
             }
-            m_threadOutputPromise.set_value(err);
+            {
+                // 満杯待ちの側ではfutureを取得できないため、終了も同じロックで通知する。
+                std::lock_guard<std::mutex> lock(m_encodeInMtx);
+                m_threadOutputPromise.set_value(err);
+                m_encodeThreadDone = true;
+            }
             m_encodeInSpaceCv.notify_all();
             PrintMes(err == RGY_ERR_NONE ? RGY_LOG_DEBUG : RGY_LOG_ERROR, _T("Output thread finished: %s.\n"), get_err_mes(err));
         });
@@ -3588,11 +3594,12 @@ public:
                 {
                     std::unique_lock<std::mutex> lock(m_encodeInMtx);
                     m_encodeInSpaceCv.wait(lock, [this]() {
-                        return m_encodeInQueue.size() < MAX_ENCODE_IN_QUEUE || m_threadOutputAbort.load() || m_threadOutputResult.has_value();
+                        return m_encodeInQueue.size() < MAX_ENCODE_IN_QUEUE || m_threadOutputAbort.load() || m_encodeThreadDone;
                     });
                     if (auto err = getOutputThreadResult(0); err.has_value()) {
                         return err.value();
                     }
+                    if (m_threadOutputAbort) return RGY_ERR_ABORTED;
                     m_encodeInQueue.push_back(std::move(frame));
                 }
                 m_encodeInCv.notify_one();
