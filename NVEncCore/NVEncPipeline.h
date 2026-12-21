@@ -31,6 +31,8 @@
 #define __NVENC_PIPELINE_H__
 
 #include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <future>
 #include <chrono>
 #include <atomic>
@@ -584,6 +586,7 @@ public:
         return RGY_ERR_NONE;
     }
     virtual void depend_clear() {};
+    virtual void depend_clear_ctx([[maybe_unused]] CUcontext cuCtx) { depend_clear(); };
     PipelineTaskOutputType type() const { return m_type; }
     const PipelineTaskOutputDataCustom *customdata() const { return m_customData.get(); }
     virtual RGY_ERR write([[maybe_unused]] RGYOutput *writer, [[maybe_unused]] NVEncFilterSsim *videoQualityMetric) {
@@ -596,6 +599,27 @@ public:
     virtual int64_t timestamp() const { return AV_NOPTS_VALUE; }
     virtual int64_t duration() const { return 0; }
     virtual int64_t frameId() const { return -1; }
+};
+
+// 純粋な CUDA Runtime API (フィルタ実行・イベント同期など) 向けに、グローバルな cuvidCtxLock ミューテックスを取らず
+// スレッドローカルの CUDA コンテキストスタックだけを切り替える軽量ガード。
+// cuvid / NvEnc の map/unmap やデコード呼び出しには引き続き NVEncCtxAutoLock を使用する。
+class NVEncCtxPushGuard {
+    bool m_pushed;
+public:
+    explicit NVEncCtxPushGuard(CUcontext ctx) : m_pushed(false) {
+        if (ctx != nullptr) {
+            m_pushed = (cuCtxPushCurrent(ctx) == CUDA_SUCCESS);
+        }
+    }
+    ~NVEncCtxPushGuard() {
+        if (m_pushed) {
+            CUcontext popped = nullptr;
+            cuCtxPopCurrent(&popped);
+        }
+    }
+    NVEncCtxPushGuard(const NVEncCtxPushGuard&) = delete;
+    NVEncCtxPushGuard& operator=(const NVEncCtxPushGuard&) = delete;
 };
 
 class PipelineTaskOutputSurf : public PipelineTaskOutput {
@@ -658,21 +682,8 @@ public:
         // m_cuevents内のイベントを待つ
         for (auto& cuevent : m_cuevents) {
             if (cuevent != nullptr) {
-#if 1
                 NVEncCtxAutoLock(ctxlock(m_vidCtxLock));
                 cudaEventSynchronize(*cuevent.get());
-#else
-                const int MAX_LOOP = 1000;
-                for (int i = 0; ; i++) {
-                    {
-                        NVEncCtxAutoLock(ctxlock(m_vidCtxLock));
-                        if (cudaEventQuery(*cuevent.get()) != cudaErrorNotReady) {
-                            break;
-                        }
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds((i % MAX_LOOP == (MAX_LOOP - 1)) ? 1 : 0));
-                };
-#endif
             }
         }
         m_cuevents.clear();
@@ -762,6 +773,7 @@ template<typename T>
 class FrameReleaseData {
     using TaskOutputEvent = std::pair<std::unique_ptr<PipelineTaskOutput>, std::shared_ptr<T>>;
     CUvideoctxlock m_vidCtxLock;
+    CUcontext m_cuCtx;
     std::deque<TaskOutputEvent> m_prevInputFrame; //前回投入されたフレーム、完了通知を待ってから解放するため、参照を保持する
     std::mutex m_mtx;
     unique_event m_heFrameAdded;
@@ -772,7 +784,7 @@ class FrameReleaseData {
     RGYParamThread m_threadParam;
     bool m_abort;
 public:
-    FrameReleaseData(CUvideoctxlock vidCtxLock, int queueSizeMax, RGYParamThread threadParam) : m_vidCtxLock(vidCtxLock), m_prevInputFrame(), m_mtx(),
+    FrameReleaseData(CUvideoctxlock vidCtxLock, CUcontext cuCtx, int queueSizeMax, RGYParamThread threadParam) : m_vidCtxLock(vidCtxLock), m_cuCtx(cuCtx), m_prevInputFrame(), m_mtx(),
         m_heFrameAdded(std::move(CreateEventUnique(nullptr, FALSE, FALSE))),
         m_heQueueEmpty(std::move(CreateEventUnique(nullptr, FALSE, FALSE))),
         m_queueSize(0), m_queueSizeMax(std::max(1, queueSizeMax)), m_thread(), m_threadParam(threadParam), m_abort(false) {}
@@ -2981,12 +2993,17 @@ protected:
     std::promise<RGY_ERR> m_threadOutputPromise;
     std::future<RGY_ERR> m_threadOutputFuture;
     std::optional<RGY_ERR> m_threadOutputResult;
-    bool m_threadOutputAbort;
-    // Linux (ENABLE_ASYNC=0)の場合にデータの取り出しをマルチスレッドで行うと、
-    // NvEncLockBitstreamがInvalid(8)を返して異常終了してしまう
-    // そのため、スレッドを立てずに従来通りPipelineTaskCUDAVppの中でエンコーダに渡すフレームが足りなくなったときに
-    // outputThreadFunc(true)を読んで出力するようにする
+    std::atomic<bool> m_threadOutputAbort;
+    std::mutex m_encodeInMtx;
+    std::condition_variable m_encodeInCv;
+    std::condition_variable m_encodeInSpaceCv;
+    std::deque<std::unique_ptr<PipelineTaskOutput>> m_encodeInQueue;
+    bool m_encodeInFlush;
+    static constexpr size_t MAX_ENCODE_IN_QUEUE = 16;
+    // Linux (ENABLE_ASYNC=0)では NvEncEncodePicture と NvEncLockBitstream を別スレッドで呼ぶと
+    // Invalid(8) になるため、両方を行う専用ワーカー(m_bEnableEncodeThread)で CUDA 側と並列化する。
     static const bool m_bEnableOutputThread = ENABLE_ASYNC != 0;
+    static const bool m_bEnableEncodeThread = !m_bEnableOutputThread;
 public:
     PipelineTaskNVEncode(
         NVGPUInfo *dev, NVEncRunCtx *runCtx, RGY_CODEC encCodec, int encWidth, int encHeight, RGY_CSP encCsp, int encBitdepth, RGY_PICSTRUCT encPicStruct,
@@ -2994,21 +3011,37 @@ public:
         RGYTimecode *timecode, RGYTimestamp *encTimestamp, rgy_rational<int> outputTimebase, const RGYHDR10Plus *hdr10plus, const DOVIRpu *doviRpu,
         std::vector<NVEncRCParam>& dynamicRC, std::vector<int>& keyFile, bool keyOnChapter, std::vector<std::unique_ptr<AVChapter>>& chapters,
          int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log)
-        : PipelineTask(PipelineTaskType::NVENC, dev, outMaxQueueSize, m_bEnableOutputThread, threadParam, log),
+        : PipelineTask(PipelineTaskType::NVENC, dev, outMaxQueueSize, m_bEnableOutputThread || m_bEnableEncodeThread, threadParam, log),
         m_runCtx(runCtx), m_encCodec(encCodec), m_encWidth(encWidth), m_encHeight(encHeight), m_encCsp(encCsp), m_encBitdepth(encBitdepth), m_encPicStruct(encPicStruct),
         m_stEncConfig(stEncConfig), m_stCreateEncodeParams(stCreateEncodeParams),
         m_timecode(timecode), m_encTimestamp(encTimestamp), m_outputTimebase(outputTimebase),
         m_bitStreamOut(), m_hdr10plus(hdr10plus), m_doviRpu(doviRpu), m_dynamicRC(dynamicRC), m_appliedDynamicRC(-1), m_keyFile(keyFile), m_keyOnChapter(keyOnChapter), m_Chapters(chapters),
-        m_threadOutput(), m_threadOutputPromise(), m_threadOutputFuture(), m_threadOutputResult(), m_threadOutputAbort(false) {
+        m_threadOutput(), m_threadOutputPromise(), m_threadOutputFuture(), m_threadOutputResult(), m_threadOutputAbort(false),
+        m_encodeInMtx(), m_encodeInCv(), m_encodeInSpaceCv(), m_encodeInQueue(), m_encodeInFlush(false) {
         runThreadOutput();
     };
     virtual ~PipelineTaskNVEncode() {
-        flushEncoder();
-        if (m_bEnableOutputThread) {
-            m_threadOutputAbort = true;
-            getOutputThreadResult(30 * 1000);
+        if (m_bEnableEncodeThread) {
             if (m_threadOutput.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lock(m_encodeInMtx);
+                    if (!m_encodeInFlush) {
+                        m_threadOutputAbort = true;
+                    }
+                }
+                m_encodeInCv.notify_one();
+                getOutputThreadResult(30 * 1000);
                 m_threadOutput.join();
+            }
+            m_encodeInQueue.clear();
+        } else {
+            flushEncoder();
+            if (m_bEnableOutputThread) {
+                m_threadOutputAbort = true;
+                getOutputThreadResult(30 * 1000);
+                if (m_threadOutput.joinable()) {
+                    m_threadOutput.join();
+                }
             }
         }
         m_outQeueue.clear(); // m_bitStreamOutが解放されるより前にこちらを解放する
@@ -3021,7 +3054,12 @@ public:
     }
 
     bool useOutputThread() const {
-        return m_bEnableOutputThread;
+        return m_bEnableOutputThread || m_bEnableEncodeThread;
+    }
+    void notifyFreeBufferLow() {
+        if (m_bEnableEncodeThread) {
+            m_encodeInCv.notify_one();
+        }
     }
     virtual void printStatus(RGYLogLevel logLevel = RGY_LOG_INFO) override {
         PipelineTask::printStatus(logLevel);
@@ -3036,7 +3074,7 @@ public:
     virtual std::optional<std::pair<RGYFrameInfo, int>> requiredSurfOut() override { return std::nullopt; };
 
     std::optional<RGY_ERR> getOutputThreadResult(int timeout) {
-        if (!m_bEnableOutputThread || m_threadOutputResult.has_value()) return m_threadOutputResult;
+        if ((!m_bEnableOutputThread && !m_bEnableEncodeThread) || m_threadOutputResult.has_value()) return m_threadOutputResult;
         const auto status = m_threadOutputFuture.wait_for(std::chrono::milliseconds(timeout));
         if (status == std::future_status::ready) {
             m_threadOutputResult = m_threadOutputFuture.get();
@@ -3183,14 +3221,79 @@ public:
         return RGY_ERR_NONE;
     }
 protected:
+    RGY_ERR encodeThreadFunc() {
+        // Bフレーム/lookahead分の未出力フレームを lock して NV_ENC_ERR_INVALID_PARAM(8) にしないよう、
+        // 先に m_encodeInQueue のフレームを NVENC へ投入し、qEncodeBufferUsed が十分溜まってから回収する。
+        const size_t minUsedToDrain = std::max<size_t>(12,
+            (size_t)std::max<uint32_t>(1u, m_stEncConfig.frameIntervalP)
+            + (size_t)m_stEncConfig.rcParams.lookaheadDepth + 4);
+        while (!m_threadOutputAbort) {
+            std::unique_ptr<PipelineTaskOutput> frame;
+            bool doFlush = false;
+            bool drainOne = false;
+            {
+                std::unique_lock<std::mutex> lock(m_encodeInMtx);
+                m_encodeInCv.wait(lock, [this, minUsedToDrain]() {
+                    const size_t freeCount = m_runCtx->qEncodeBufferFree().size();
+                    const size_t usedCount = m_runCtx->qEncodeBufferUsed().size();
+                    return m_threadOutputAbort.load() || !m_encodeInQueue.empty() || m_encodeInFlush
+                        || (freeCount <= 12 && usedCount >= minUsedToDrain)
+                        || (freeCount == 0 && usedCount > 0);
+                });
+                if (m_threadOutputAbort) {
+                    return RGY_ERR_ABORTED;
+                }
+                if (!m_encodeInQueue.empty()) {
+                    frame = std::move(m_encodeInQueue.front());
+                    m_encodeInQueue.pop_front();
+                    m_encodeInSpaceCv.notify_one();
+                } else if (m_runCtx->qEncodeBufferUsed().size() >= minUsedToDrain
+                    && m_runCtx->qEncodeBufferFree().size() <= 12) {
+                    drainOne = true;
+                } else if (m_runCtx->qEncodeBufferFree().size() == 0
+                    && m_runCtx->qEncodeBufferUsed().size() > 0) {
+                    drainOne = true;
+                } else if (m_encodeInFlush) {
+                    doFlush = true;
+                }
+            }
+            if (doFlush) {
+                auto sts = flushEncoder();
+                return (sts == RGY_ERR_MORE_DATA) ? RGY_ERR_NONE : sts;
+            }
+            if (drainOne) {
+                auto sts = outputThreadFunc(true);
+                if (sts != RGY_ERR_NONE) {
+                    return sts;
+                }
+                continue;
+            }
+            if (frame) {
+                auto sts = sendFrameSync(frame);
+                if (sts != RGY_ERR_NONE) {
+                    return sts;
+                }
+                // 投入後に空きバッファが少なく、かつ used に十分フレームが溜まっていれば1枚回収して供給を維持する。
+                if (m_runCtx->qEncodeBufferFree().size() <= 12
+                    && m_runCtx->qEncodeBufferUsed().size() >= minUsedToDrain) {
+                    sts = outputThreadFunc(true);
+                    if (sts != RGY_ERR_NONE) {
+                        return sts;
+                    }
+                }
+            }
+        }
+        return RGY_ERR_ABORTED;
+    }
+
     RGY_ERR runThreadOutput() {
-        if (!m_bEnableOutputThread) return RGY_ERR_NONE;
+        if (!m_bEnableOutputThread && !m_bEnableEncodeThread) return RGY_ERR_NONE;
         m_threadOutputFuture = m_threadOutputPromise.get_future();
         m_threadOutput = std::thread([this]() {
             auto err = RGY_ERR_NONE;
             m_threadParam.apply(GetCurrentThread());
             try {
-                err = outputThreadFunc(false);
+                err = m_bEnableEncodeThread ? encodeThreadFunc() : outputThreadFunc(false);
             } catch (const std::exception &e) {
                 PrintMes(RGY_LOG_ERROR, _T("Output thread failed: %s.\n"), e.what());
                 err = RGY_ERR_UNKNOWN;
@@ -3202,6 +3305,7 @@ protected:
                 err = RGY_ERR_NONE;
             }
             m_threadOutputPromise.set_value(err);
+            m_encodeInSpaceCv.notify_all();
             PrintMes(err == RGY_ERR_NONE ? RGY_LOG_DEBUG : RGY_LOG_ERROR, _T("Output thread finished: %s.\n"), get_err_mes(err));
         });
         return RGY_ERR_NONE;
@@ -3426,20 +3530,12 @@ protected:
             (lls)flushMs, (int)m_runCtx->qEncodeBufferUsed().size(), (int)m_runCtx->qEncodeBufferFree().size());
         return RGY_ERR_MORE_DATA;
     }
-public:
-    virtual RGY_ERR sendFrame(std::unique_ptr<PipelineTaskOutput>& frame) override {
-        if (m_stopwatch) m_stopwatch->set(0);
-        if (frame && frame->type() != PipelineTaskOutputType::SURFACE) {
-            PrintMes(RGY_LOG_ERROR, _T("Invalid frame type.\n"));
-            return RGY_ERR_UNSUPPORTED;
-        }
-        if (auto err = getOutputThreadResult(0); err.has_value()) {
-            return err.value();
-        }
-
+protected:
+    RGY_ERR sendFrameSync(std::unique_ptr<PipelineTaskOutput>& frame) {
+        if (m_stopwatch && !m_bEnableEncodeThread) m_stopwatch->set(0);
         auto surfEncodeIn = (frame) ? dynamic_cast<PipelineTaskOutputSurf *>(frame.get())->surf().enc() : nullptr;
         if (surfEncodeIn) {
-            //前の同期アイテムをm_streamInが待機するようにし、cueventsをクリア(NVEncCtxAutoLockはこの中)
+            //前の同期アイテムをm_streamInが待機するようにし、cueventsをクリア
             dynamic_cast<PipelineTaskOutputSurf *>(frame.get())->streamWaitCuEvents(m_runCtx->streamIn());
 
             NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
@@ -3456,7 +3552,7 @@ public:
                     return sts;
                 }
             }
-            if (m_stopwatch) m_stopwatch->add(0, 0);
+            if (m_stopwatch && !m_bEnableEncodeThread) m_stopwatch->add(0, 0);
         }
         
         if (surfEncodeIn) {
@@ -3475,7 +3571,7 @@ public:
             surfEncodeIn->clearDataList();
 
             m_runCtx->qEncodeBufferUsed().push(surfEncodeIn);
-            if (m_stopwatch) m_stopwatch->add(0, 1);
+            if (m_stopwatch && !m_bEnableEncodeThread) m_stopwatch->add(0, 1);
         } else {
             // フレームがない場合は、エンコーダのキューをフラッシュ
             auto sts = flushEncoder();
@@ -3485,9 +3581,50 @@ public:
                 }
                 return sts;
             }
-            if (m_stopwatch) m_stopwatch->add(0, 2);
+            if (m_stopwatch && !m_bEnableEncodeThread) m_stopwatch->add(0, 2);
         }
         return RGY_ERR_NONE;
+    }
+public:
+    virtual RGY_ERR sendFrame(std::unique_ptr<PipelineTaskOutput>& frame) override {
+        if (frame && frame->type() != PipelineTaskOutputType::SURFACE) {
+            PrintMes(RGY_LOG_ERROR, _T("Invalid frame type.\n"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+        if (auto err = getOutputThreadResult(0); err.has_value()) {
+            return err.value();
+        }
+        if (m_bEnableEncodeThread) {
+            if (m_stopwatch) m_stopwatch->set(0);
+            if (frame) {
+                {
+                    std::unique_lock<std::mutex> lock(m_encodeInMtx);
+                    m_encodeInSpaceCv.wait(lock, [this]() {
+                        return m_encodeInQueue.size() < MAX_ENCODE_IN_QUEUE || m_threadOutputAbort.load() || m_threadOutputResult.has_value();
+                    });
+                    if (auto err = getOutputThreadResult(0); err.has_value()) {
+                        return err.value();
+                    }
+                    m_encodeInQueue.push_back(std::move(frame));
+                }
+                m_encodeInCv.notify_one();
+                if (m_stopwatch) m_stopwatch->add(0, 1);
+                return RGY_ERR_NONE;
+            } else {
+                {
+                    std::lock_guard<std::mutex> lock(m_encodeInMtx);
+                    m_encodeInFlush = true;
+                }
+                m_encodeInCv.notify_one();
+                auto err = getOutputThreadResult(300 * 1000);
+                if (m_stopwatch) m_stopwatch->add(0, 2);
+                if (!err.has_value()) {
+                    return RGY_ERR_UNKNOWN;
+                }
+                return (err.value() == RGY_ERR_NONE) ? RGY_ERR_MORE_DATA : err.value();
+            }
+        }
+        return sendFrameSync(frame);
     }
 };
 
@@ -3726,8 +3863,9 @@ public:
     PipelineTaskCUDAVpp(NVGPUInfo *dev, std::vector<std::unique_ptr<NVEncFilter>>& vppfilters, NVEncFilterSsim *videoMetric,
     RGYQueueMPMP<CUFrameEnc *>& qEncodeBufferFree, bool rgbAsYUV444, int cudaStreamOpt, int cudaMT, int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log) :
         PipelineTask(PipelineTaskType::CUDA, dev, outMaxQueueSize, false, threadParam, log), m_vpFilters(vppfilters), m_videoMetric(videoMetric),
-        m_frameReleaseData(dev->vidCtxLock(), 4, threadParam), m_inFrameUseFinEvent(), m_qEncodeBufferFree(qEncodeBufferFree), m_rgbAsYUV444(rgbAsYUV444),
-        m_cudaStreamOpt(cudaStreamOpt), m_cudaMT(cudaMT), m_eventDefaultToFilter(nullptr),m_streamFilter(nullptr), m_streamDownload(nullptr), m_cuvidPrev(), m_encode(nullptr),
+        m_frameReleaseData(dev->vidCtxLock(), dev->cuCtx(), 4, threadParam), m_inFrameUseFinEvent(), m_qEncodeBufferFree(qEncodeBufferFree), m_rgbAsYUV444(rgbAsYUV444),
+        m_cudaStreamOpt(cudaStreamOpt), m_cudaMT(cudaMT), m_eventDefaultToFilter(nullptr),
+        m_streamFilter(nullptr), m_streamDownload(nullptr), m_cuvidPrev(), m_encode(nullptr),
         m_normalizeTargetFrame(), m_normalizeResizeParam(), m_normalizeFilterCsp(RGY_CSP_NA),
         m_inputCropOffsetW(0), m_inputCropOffsetH(0), m_normalizeResizeIdx(-1) {
 
@@ -3736,6 +3874,7 @@ public:
             auto ret = cudaStreamCreateWithFlags(&m_streamFilter, cudaStreamNonBlocking);
             if (ret != cudaSuccess) {
                 PrintMes(RGY_LOG_ERROR, _T("Failed to create upload stream: %s.\n"), char_to_tstring(cudaGetErrorString(ret)).c_str());
+                m_streamFilter = cudaStreamPerThread;
             }
         } else {
             m_streamFilter = cudaStreamPerThread;
@@ -3744,7 +3883,7 @@ public:
         if (ret != cudaSuccess) {
             PrintMes(RGY_LOG_ERROR, _T("Failed to create download stream: %s.\n"), char_to_tstring(cudaGetErrorString(ret)).c_str());
         }
-        ret = cudaEventCreateWithFlags(&m_eventDefaultToFilter, cudaEventDefault);
+        ret = cudaEventCreateWithFlags(&m_eventDefaultToFilter, cudaEventDisableTiming);
         if (ret != cudaSuccess) {
             PrintMes(RGY_LOG_ERROR, _T("Failed to create event for default to filter: %s.\n"), char_to_tstring(cudaGetErrorString(ret)).c_str());
         }
@@ -3812,9 +3951,15 @@ public:
         return &m_frameReleaseData;
     }
 
+    bool useFrameReleaseThread() const {
+        // VPPフィルタチェーンが有効な場合、入力フレームの完了待ち・unmap を専用スレッドに逃がして
+        // CUDA: send:waitDepends のメインスレッドブロックを抑える。
+        return m_cudaMT != 0 || m_vpFilters.size() > 1;
+    }
+
     virtual std::optional<std::pair<RGYFrameInfo, int>> requiredSurfIn() override {
         auto firstFilterFrame = m_vpFilters.front()->GetFilterParam()->frameIn;
-        return std::make_pair(firstFilterFrame, m_outMaxQueueSize + ((m_cudaMT) ? m_frameReleaseData.queueSizeMax() : 0));
+        return std::make_pair(firstFilterFrame, m_outMaxQueueSize + (useFrameReleaseThread() ? m_frameReleaseData.queueSizeMax() : 0));
     };
     virtual std::optional<std::pair<RGYFrameInfo, int>> requiredSurfOut() override {
         auto lastFilterFrame = m_vpFilters.back()->GetFilterParam()->frameOut;
@@ -3826,9 +3971,47 @@ public:
     };
 
     virtual void runFrameReleaseThread() {
-        if (m_cudaMT) {
+        if (useFrameReleaseThread()) {
             m_frameReleaseData.start();
         }
+    }
+
+    virtual std::vector<std::unique_ptr<PipelineTaskOutput>> getOutput(const bool sync) override {
+        if (m_stopwatch) m_stopwatch->set(1);
+        std::vector<std::unique_ptr<PipelineTaskOutput>> output;
+        // NVENC 側で streamWaitCuEvents(m_streamIn) により GPU ストリーム同期できる場合は、
+        // CPU 側の cudaEventSynchronize (depend_clear) を省略してフィルタとエンコードを並列化する。
+        const bool asyncToNvenc = !sync && m_cudaStreamOpt > 0 && m_nextTask != nullptr
+            && m_nextTask->taskType() == PipelineTaskType::NVENC;
+        for (;;) {
+            std::unique_ptr<PipelineTaskOutput> out;
+            { // m_outQeueueにアクセスする場合、必要なら m_outQeueueMtx のロックを取得
+                std::optional<std::lock_guard<std::mutex>> lock;
+                if (m_outQeueueMtx) {
+                    lock.emplace(*m_outQeueueMtx);
+                }
+                if ((int)m_outQeueue.size() <= m_outMaxQueueSize) {
+                    break;
+                }
+                out = std::move(m_outQeueue.front());
+                m_outQeueue.pop_front();
+            }
+            if (sync) {
+                out->waitsync();
+            }
+            auto surf = dynamic_cast<PipelineTaskOutputSurf *>(out.get());
+            const bool deferWaitToNvenc = asyncToNvenc && surf != nullptr
+                && surf->surf().enc() != nullptr
+                && surf->surf().enc()->bufType() == CUFrameBufType::EncDevWrap
+                && !surf->hasDependencyFrame();
+            if (!deferWaitToNvenc) {
+                out->depend_clear();
+            }
+            m_outFrames++;
+            output.push_back(std::move(out));
+        }
+        if (m_stopwatch) m_stopwatch->add(1, 0);
+        return output;
     }
 
     virtual RGY_ERR sendFrame(std::unique_ptr<PipelineTaskOutput>& frame) override {
@@ -3942,8 +4125,23 @@ public:
                 // ptr[0]==nullptr は通常フレームではなく、filter chainをflushするためのmarkerとして扱う。
                 const bool drainFrame = input.ptr[0] == nullptr;
                 {
-                    NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
-                    auto sts_filter = m_vpFilters[ifilter]->filter(&input, (RGYFrameInfo **)&outInfo, &nOutFrames, streamFilter);
+                    // 最初のフィルタ(cuvid直結の転送)のみ従来の vidCtxLock を維持し、
+                    // 2段目以降(KFM/RTGMC等の純粋なCUDAフィルタ)はコンテキストpushのみで行うことで、
+                    // NVDEC / FrameReleaseData / NVENC スレッドの vidCtxLock 競合を解消する。
+                    std::optional<NVEncCtxPushGuard> ctxPush;
+                    if (ifilter > 0) {
+                        ctxPush.emplace(m_dev->cuCtx());
+                    }
+                    auto runFilter = [&]() {
+                        return m_vpFilters[ifilter]->filter(&input, (RGYFrameInfo **)&outInfo, &nOutFrames, streamFilter);
+                    };
+                    auto sts_filter = RGY_ERR_NONE;
+                    if (ifilter > 0) {
+                        sts_filter = runFilter();
+                    } else {
+                        NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+                        sts_filter = runFilter();
+                    }
                     if (sts_filter != RGY_ERR_NONE) {
                         PrintMes(RGY_LOG_ERROR, _T("Error while running filter \"%s\".\n"), m_vpFilters[ifilter]->name().c_str());
                         return sts_filter;
@@ -3967,7 +4165,7 @@ public:
                     std::shared_ptr<cudaEvent_t> cudaEvent;
                     {
                         NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
-                        cudaEvent = m_inFrameUseFinEvent.get([](cudaEvent_t *event) { return cudaEventCreateWithFlags(event, cudaEventDefault) != cudaSuccess ? 1 : 0; });
+                        cudaEvent = m_inFrameUseFinEvent.get([](cudaEvent_t *event) { return cudaEventCreateWithFlags(event, cudaEventDisableTiming) != cudaSuccess ? 1 : 0; });
                         if (!cudaEvent) {
                             PrintMes(RGY_LOG_ERROR, _T("Failed to get cuda event.\n"));
                             return RGY_ERR_UNKNOWN;
@@ -4032,6 +4230,7 @@ public:
                     while (!m_qEncodeBufferFree.front_copy_and_pop_no_lock(&encBufferPtr)) {
                         if (m_encode) {
                             if (m_encode->useOutputThread()) {
+                                m_encode->notifyFreeBufferLow();
                                 m_qEncodeBufferFree.wait_for_push(); // 最大16ms待機
                                 // エンコーダの出力スレッドがここで終了してしまっているのは想定外なのでエラー終了
                                 // ここで検知しておかないとずっとここで待ち続けてしまう
@@ -4113,7 +4312,7 @@ public:
                     // 最後のフィルタではm_streamFilterではなくm_streamDownloadを使用するため、
                     // メモリをダウンロードするためのイベントを作成する
                     NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
-                    cudaEventFilterToDownload = m_inFrameUseFinEvent.get([](cudaEvent_t *event) { return cudaEventCreateWithFlags(event, cudaEventDefault) != cudaSuccess ? 1 : 0; });
+                    cudaEventFilterToDownload = m_inFrameUseFinEvent.get([](cudaEvent_t *event) { return cudaEventCreateWithFlags(event, cudaEventDisableTiming) != cudaSuccess ? 1 : 0; });
                     if (!cudaEventFilterToDownload) {
                         PrintMes(RGY_LOG_ERROR, _T("Failed to get cuda event .\n"));
                         return RGY_ERR_UNKNOWN;
@@ -4132,7 +4331,7 @@ public:
             }
             std::shared_ptr<cudaEvent_t> cudaEvent;
             {
-                NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+                NVEncCtxPushGuard ctxPush(m_dev->cuCtx());
                 // エンコードバッファのポインタを渡す
                 outInfo[0] = &frameVppOutInfo;
                 auto sts_filter = lastFilter->filter(&filterframes.front().first, (RGYFrameInfo **)&outInfo, &nOutFrames, streamLastFilter);
@@ -4150,7 +4349,7 @@ public:
                     }
                 }
                 // 処理の終了を示すイベント
-                cudaEvent = m_inFrameUseFinEvent.get([](cudaEvent_t *event) { return cudaEventCreateWithFlags(event, cudaEventDefault) != cudaSuccess ? 1 : 0; });
+                cudaEvent = m_inFrameUseFinEvent.get([](cudaEvent_t *event) { return cudaEventCreateWithFlags(event, cudaEventDisableTiming) != cudaSuccess ? 1 : 0; });
                 if (!cudaEvent) {
                     PrintMes(RGY_LOG_ERROR, _T("Failed to get filter finish cuda event.\n"));
                     return RGY_ERR_UNKNOWN;
