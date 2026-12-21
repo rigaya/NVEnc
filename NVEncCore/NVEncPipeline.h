@@ -604,15 +604,12 @@ public:
 // スレッドローカルの CUDA コンテキストスタックだけを切り替える軽量ガード。
 // cuvid / NvEnc の map/unmap やデコード呼び出しには引き続き NVEncCtxAutoLock を使用する。
 class NVEncCtxPushGuard {
-    bool m_pushed;
+    CUresult m_result;
 public:
-    explicit NVEncCtxPushGuard(CUcontext ctx) : m_pushed(false) {
-        if (ctx != nullptr) {
-            m_pushed = (cuCtxPushCurrent(ctx) == CUDA_SUCCESS);
-        }
-    }
+    explicit NVEncCtxPushGuard(CUcontext ctx) : m_result(ctx ? cuCtxPushCurrent(ctx) : CUDA_ERROR_INVALID_CONTEXT) {}
+    RGY_ERR status() const { return err_to_rgy(m_result); }
     ~NVEncCtxPushGuard() {
-        if (m_pushed) {
+        if (m_result == CUDA_SUCCESS) {
             CUcontext popped = nullptr;
             cuCtxPopCurrent(&popped);
         }
@@ -661,7 +658,7 @@ public:
     bool hasDependencyFrame() const { return m_dependencyFrame != nullptr; }
     
     virtual RGY_ERR setDependCUStream(cudaStream_t stream) {
-        auto sts = m_dependencyFrame->setDependCUStream(stream);
+        const auto sts = m_dependencyFrame ? m_dependencyFrame->setDependCUStream(stream) : RGY_ERR_NONE;
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
@@ -689,14 +686,16 @@ public:
         m_dependencyFrame.reset();
     }
     
-    void streamWaitCuEvents(cudaStream_t stream) {
+    RGY_ERR streamWaitCuEvents(cudaStream_t stream) {
         for (auto& cuevent : m_cuevents) {
             if (cuevent != nullptr) {
                 NVEncCtxAutoLock(ctxlock(m_vidCtxLock));
-                cudaStreamWaitEvent(stream, *cuevent.get(), 0);
+                const auto err = cudaStreamWaitEvent(stream, *cuevent.get(), 0);
+                if (err != cudaSuccess) return err_to_rgy(err);
             }
         }
         m_cuevents.clear();
+        return RGY_ERR_NONE;
     }
 
     RGY_ERR writeCU(RGYOutput *writer) {
@@ -2667,7 +2666,7 @@ public:
             return RGY_ERR_NULL_PTR;
         }
         // m_videoMetric->filterを実行するm_streamが、taskSurfの依存する処理を待つように指示する
-        taskSurf->setDependCUStream(m_stream);
+        if (const auto sts = taskSurf->setDependCUStream(m_stream); sts != RGY_ERR_NONE) return sts;
 
         { //フレームを転送
             NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
@@ -3530,7 +3529,11 @@ protected:
         auto surfEncodeIn = (frame) ? dynamic_cast<PipelineTaskOutputSurf *>(frame.get())->surf().enc() : nullptr;
         if (surfEncodeIn) {
             //前の同期アイテムをm_streamInが待機するようにし、cueventsをクリア
-            dynamic_cast<PipelineTaskOutputSurf *>(frame.get())->streamWaitCuEvents(m_runCtx->streamIn());
+            const auto waitSts = static_cast<PipelineTaskOutputSurf *>(frame.get())->streamWaitCuEvents(m_runCtx->streamIn());
+            if (waitSts != RGY_ERR_NONE) {
+                PrintMes(RGY_LOG_ERROR, _T("NVENC入力のCUDAイベント待機に失敗しました。%s\n"), get_err_mes(waitSts));
+                return waitSts;
+            }
 
             NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
             if (surfEncodeIn->bufType() == CUFrameBufType::EncDevWrap) {
@@ -4044,7 +4047,7 @@ public:
                 filterframes.push_back(std::make_pair(surfVppInCU->getInfo(), 0u));
             } else if (auto surfVppInCUDev = taskSurf->surf().cudev(); surfVppInCUDev != nullptr) {
                 // filterを実行するm_streamFilterが、taskSurfの依存する処理を待つように指示する
-                taskSurf->setDependCUStream(m_streamFilter);
+                if (const auto sts = taskSurf->setDependCUStream(m_streamFilter); sts != RGY_ERR_NONE) return sts;
                 filterframes.push_back(std::make_pair(surfVppInCUDev->getInfo(), 0u));
             } else {
                 PrintMes(RGY_LOG_ERROR, _T("Invalid task surface (not opencl or amf).\n"));
@@ -4126,6 +4129,7 @@ public:
                     std::optional<NVEncCtxPushGuard> ctxPush;
                     if (ifilter > 0) {
                         ctxPush.emplace(m_dev->cuCtx());
+                        if (ctxPush->status() != RGY_ERR_NONE) return ctxPush->status();
                     }
                     auto runFilter = [&]() {
                         return m_vpFilters[ifilter]->filter(&input, (RGYFrameInfo **)&outInfo, &nOutFrames, streamFilter);
@@ -4165,7 +4169,8 @@ public:
                             PrintMes(RGY_LOG_ERROR, _T("Failed to get cuda event.\n"));
                             return RGY_ERR_UNKNOWN;
                         }
-                        cudaEventRecord(*cudaEvent, streamFilter);
+                        const auto recordErr = cudaEventRecord(*cudaEvent, streamFilter);
+                        if (recordErr != cudaSuccess) return err_to_rgy(recordErr);
                     }
                     //ここでinput frameの参照を m_prevInputFrame で保持するようにして、CUDAによるフレームの処理が完了しているかを確認できるようにする
                     //これを行わないとこのフレームが再度使われてしまうことになる
@@ -4327,6 +4332,7 @@ public:
             std::shared_ptr<cudaEvent_t> cudaEvent;
             {
                 NVEncCtxPushGuard ctxPush(m_dev->cuCtx());
+                if (ctxPush.status() != RGY_ERR_NONE) return ctxPush.status();
                 // エンコードバッファのポインタを渡す
                 outInfo[0] = &frameVppOutInfo;
                 auto sts_filter = lastFilter->filter(&filterframes.front().first, (RGYFrameInfo **)&outInfo, &nOutFrames, streamLastFilter);

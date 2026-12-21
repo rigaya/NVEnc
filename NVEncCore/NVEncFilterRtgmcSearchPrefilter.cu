@@ -166,7 +166,9 @@ std::shared_ptr<CUFrameBuf> NVEncFilterRtgmcSearchPrefilter::SharedFramePool::ge
     if (hasStream) {
         // 別ストリームから再利用する場合のみ前ストリーム完了を待つ。同一FIFOストリームなら待機不要。
         if (hasLastStream && lastStream != stream) {
-            cudaStreamSynchronize(lastStream);
+            if (cudaStreamSynchronize(lastStream) != cudaSuccess) {
+                return nullptr;
+            }
         }
         lastStream = stream;
         hasLastStream = true;
