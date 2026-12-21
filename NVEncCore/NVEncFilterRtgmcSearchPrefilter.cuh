@@ -1016,7 +1016,7 @@ __global__ void kernel_rtgmc_search_prefilter_refine2_tile_cuda(
     const int groupX = blockIdx.x * tileX;
     const int groupY = blockIdx.y * tileY;
     __shared__ int smoothTile[(tileX + 8) * (tileY + 8)];
-    __shared__ float gaussHTile[(tileY + 8) * tileX];
+    __shared__ float gaussHTile[(tileY + 8) * (tileX + 1)];
     for (int i = localIndex; i < tileW * tileH; i += localCount) {
         const int tx = i % tileW;
         const int ty = i / tileW;
@@ -1039,7 +1039,7 @@ __global__ void kernel_rtgmc_search_prefilter_refine2_tile_cuda(
             (float)smoothTile[base + 6] * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
             (float)smoothTile[base + 7] * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
             (float)smoothTile[base + 8] * RTGMC_SEARCH_REFINE2_GAUSS_W4;
-        gaussHTile[i] = value;
+        gaussHTile[hy * (tileX + 1) + hx] = value;
     }
     __syncthreads();
     const int x = groupX + lx;
@@ -1049,15 +1049,15 @@ __global__ void kernel_rtgmc_search_prefilter_refine2_tile_cuda(
         const int y = groupY + row;
         if (y >= height) break;
         const float blur =
-            gaussHTile[(row + 0) * tileX + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W4 +
-            gaussHTile[(row + 1) * tileX + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
-            gaussHTile[(row + 2) * tileX + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
-            gaussHTile[(row + 3) * tileX + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
-            gaussHTile[(row + 4) * tileX + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W0 +
-            gaussHTile[(row + 5) * tileX + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
-            gaussHTile[(row + 6) * tileX + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
-            gaussHTile[(row + 7) * tileX + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
-            gaussHTile[(row + 8) * tileX + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W4;
+            gaussHTile[(row + 0) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W4 +
+            gaussHTile[(row + 1) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+            gaussHTile[(row + 2) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+            gaussHTile[(row + 3) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+            gaussHTile[(row + 4) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W0 +
+            gaussHTile[(row + 5) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+            gaussHTile[(row + 6) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+            gaussHTile[(row + 7) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+            gaussHTile[(row + 8) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W4;
         const int spatialGuideValue = (int)(rtgmc_search_prefilter_clamp_float(blur, 0.0f, (float)rtgmc_search_prefilter_pixel_max<TypePixel>()) + 0.5f);
         const int motionGuideValue = rtgmc_search_prefilter_pixel_load<TypePixel>(motionGuide, pitch, width, height, x, y);
         int value = rtgmc_search_prefilter_motion_guide_blend_value<TypePixel>(spatialGuideValue, motionGuideValue);

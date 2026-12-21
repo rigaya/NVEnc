@@ -665,7 +665,7 @@ __global__ void kernel_rtgmc_shimmer_repair_staged_tile(
     const int rangeHalf, const int maxVal
 ) {
     __shared__ uint32_t vertical[RTGMC_SHIMMER_REPAIR_TILE_V_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
-    __shared__ uint32_t local[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W];
+    __shared__ uint32_t local[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W + 1];
 
     const int lx = threadIdx.x;
     const int ly = threadIdx.y;
@@ -673,6 +673,88 @@ __global__ void kernel_rtgmc_shimmer_repair_staged_tile(
     const int y0 = blockIdx.y * RTGMC_SHIMMER_REPAIR_TILE_H;
     const uint8_t *input = (const uint8_t *)pInput;
     const uint8_t *reference = (const uint8_t *)pReference;
+
+    if constexpr (sizeof(Type) == 1) {
+        // 8bit内側タイルでは境界clampを排除し、Stage 1+2で読んだ(input, diff)を共有メモリへ保持して
+        // Stage 4のグローバル再読込を完全に撤去する。Stage 4は連続4行の縦スライディング窓でshared読込も削減する。
+        __shared__ uint16_t origInDiff[RTGMC_SHIMMER_REPAIR_TILE_H][RTGMC_SHIMMER_REPAIR_TILE_W + 1];
+        const bool fastInterior = (x0 >= 1) && (x0 + RTGMC_SHIMMER_REPAIR_TILE_W < width)
+            && (y0 >= 5) && (y0 + RTGMC_SHIMMER_REPAIR_TILE_H + 5 <= height);
+        constexpr int rows = (RTGMC_SHIMMER_REPAIR_TILE_V_H + RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y - 1) / RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y;
+        const int iyBegin = ly * rows;
+        const int iyEnd = min(iyBegin + rows, RTGMC_SHIMMER_REPAIR_TILE_V_H);
+        if (fastInterior) {
+            for (int ix = lx; ix < RTGMC_SHIMMER_REPAIR_TILE_DELTA_W; ix += RTGMC_SHIMMER_REPAIR_TILE_W) {
+                const int px = x0 - 1 + ix;
+                const uint8_t *inCol = input + px;
+                const uint8_t *refCol = reference + px;
+                const int base = y0 - 5 + iyBegin;
+                int a = clamp((int)refCol[(base + 0) * referencePitch] - (int)inCol[(base + 0) * inputPitch] + rangeHalf, 0, maxVal);
+                int b = clamp((int)refCol[(base + 1) * referencePitch] - (int)inCol[(base + 1) * inputPitch] + rangeHalf, 0, maxVal);
+                int c = clamp((int)refCol[(base + 2) * referencePitch] - (int)inCol[(base + 2) * inputPitch] + rangeHalf, 0, maxVal);
+                int d = clamp((int)refCol[(base + 3) * referencePitch] - (int)inCol[(base + 3) * inputPitch] + rangeHalf, 0, maxVal);
+                const bool saveCol = (ix >= 1 && ix <= RTGMC_SHIMMER_REPAIR_TILE_W);
+                for (int iy = iyBegin; iy < iyEnd; iy++) {
+                    const int curY = y0 - 1 + iy;
+                    const int inVal = (int)inCol[curY * inputPitch];
+                    const int refVal = (int)refCol[curY * referencePitch];
+                    const int e = clamp(refVal - inVal + rangeHalf, 0, maxVal);
+                    if (saveCol) {
+                        const int oy = iy - 1;
+                        if ((unsigned int)oy < (unsigned int)RTGMC_SHIMMER_REPAIR_TILE_H) {
+                            origInDiff[oy][ix - 1] = (uint16_t)(((uint32_t)inVal << 8) | (uint32_t)e);
+                        }
+                    }
+                    const int positive = min(min(min(a, b), min(c, d)), e);
+                    const int negative = max(max(max(a, b), max(c, d)), e);
+                    vertical[iy][ix] = ((uint32_t)negative << 16) | (uint32_t)positive;
+                    a = b; b = c; c = d; d = e;
+                }
+            }
+            __syncthreads();
+            constexpr int localRows = RTGMC_SHIMMER_REPAIR_TILE_L_H / RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y;
+            auto h3 = [&](int r) {
+                return vertical[r][lx] + vertical[r][lx + 1] + vertical[r][lx + 2];
+            };
+            uint32_t h0 = h3(ly * localRows), h1 = h3(ly * localRows + 1);
+            for (int iy = ly * localRows; iy < (ly + 1) * localRows; iy++) {
+                const uint32_t h2 = h3(iy + 2);
+                const uint32_t center = vertical[iy + 1][lx + 1];
+                uint32_t positive = center & 0xffffu, negative = center >> 16;
+                const uint32_t sum = h0 + h1 + h2;
+                positive = min(positive, (((sum & 0xffffu) + 4u) * 7282u) >> 16);
+                negative = max(negative, (((sum >> 16) + 4u) * 7282u) >> 16);
+                local[iy][lx] = (negative << 16) | positive;
+                h0 = h1; h1 = h2;
+            }
+            __syncthreads();
+            const int x = x0 + lx;
+            const int iyBase = ly * 4;
+            uint32_t w0 = local[iyBase + 0][lx];
+            uint32_t w1 = local[iyBase + 1][lx];
+            uint32_t w2 = local[iyBase + 2][lx];
+            uint32_t w3 = local[iyBase + 3][lx];
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int iy = iyBase + k;
+                const uint32_t w4 = local[iy + 4][lx];
+                const uint32_t packed = (uint32_t)origInDiff[iy][lx];
+                const int inputValue = (int)(packed >> 8);
+                int diff = (int)(packed & 0xffu);
+                if (diff >= rangeHalf + 1) {
+                    uint32_t upper = max(max(w0 & 0xffffu, w1 & 0xffffu), max(max(w2 & 0xffffu, w3 & 0xffffu), w4 & 0xffffu));
+                    diff = max((int)upper, rangeHalf);
+                } else if (diff <= rangeHalf - 1) {
+                    uint32_t lower = min(min(w0 >> 16, w1 >> 16), min(min(w2 >> 16, w3 >> 16), w4 >> 16));
+                    diff = min((int)lower, rangeHalf);
+                }
+                diff = clamp(diff, 0, maxVal);
+                pDst[(y0 + iy) * dstPitch + x] = (uint8_t)clamp(inputValue + diff - rangeHalf, 0, maxVal);
+                w0 = w1; w1 = w2; w2 = w3; w3 = w4;
+            }
+            return;
+        }
+    }
 
     // 連続行の差分をレジスタに残し、窓を1行ずつ進めて縦5画素の最小値と最大値を求める。
     const auto delta = [&](int x, int y) {

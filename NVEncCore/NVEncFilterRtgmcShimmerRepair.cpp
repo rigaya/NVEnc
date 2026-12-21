@@ -669,6 +669,8 @@ RGY_ERR NVEncFilterRtgmcShimmerRepair::processFrame(RGYFrameInfo *pOutputFrame, 
         RGYFrameInfo *positiveCorrectionGate = &m_frameBuf[RTGMC_SHIMMER_REPAIR_FRAME_POS_GATE]->frame;
         RGYFrameInfo *negativeCorrectionGate = &m_frameBuf[RTGMC_SHIMMER_REPAIR_FRAME_NEG_GATE]->frame;
 
+        // 色差プレーンは diff==range_half の早期スキップ率が高く、無条件に全画素を計算するタイル経路より
+        // 元の apply カーネルの方が高速なため、タイル経路は輝度のみとする。
         const auto err = m_useStagedThin4Pad0 && iplane == 0
             ? launchRtgmcShimmerRepairStaged(
                 pOutputFrame,
