@@ -332,7 +332,7 @@ RGY_ERR NVEncFilterRtgmcMMask::processFrame(RGYFrameInfo *pOutputFrame, const RG
     const RGYDegrainAnalyzeResult &analyzeResult, const NVEncFilterParamRtgmcMMask &prm,
     cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event) {
     std::vector<RGYCudaEvent> waitWithAnalysis = wait_events;
-    if (analyzeResult.event() != nullptr) {
+    if (analyzeResult.event.valid()) {
         waitWithAnalysis.push_back(analyzeResult.event);
     }
     auto err = rtgmcMMaskWaitEvents(stream, waitWithAnalysis);

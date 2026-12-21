@@ -886,13 +886,13 @@ void NVEncFilterRtgmc::attachStoredCompReferences(RGYFrameInfo *frame, std::vect
     }
     if (pending->backward && rtgmcGetAttachedComp(frame, RGYRtgmcCompDirection::Backward, 1) == nullptr) {
         frame->dataList.push_back(pending->backward);
-        if (wait_events && pending->backwardEvent() != nullptr) {
+        if (wait_events && pending->backwardEvent.valid()) {
             wait_events->push_back(pending->backwardEvent);
         }
     }
     if (pending->forward && rtgmcGetAttachedComp(frame, RGYRtgmcCompDirection::Forward, 1) == nullptr) {
         frame->dataList.push_back(pending->forward);
-        if (wait_events && pending->forwardEvent() != nullptr) {
+        if (wait_events && pending->forwardEvent.valid()) {
             wait_events->push_back(pending->forwardEvent);
         }
     }
@@ -985,7 +985,7 @@ const RGYFrameInfo *NVEncFilterRtgmc::findCachedSourceFrame(const RGYFrameInfo *
     if (!cached) {
         return nullptr;
     }
-    if (wait_events && cached->event() != nullptr) {
+    if (wait_events && cached->event.valid()) {
         wait_events->push_back(cached->event);
     }
     return &cached->frame->frame;
@@ -1254,7 +1254,7 @@ void NVEncFilterRtgmc::attachStoredEdiReference(RGYFrameInfo *frame, std::vector
         return;
     }
     frame->dataList.push_back(pending->edi);
-    if (wait_events && pending->event() != nullptr) {
+    if (wait_events && pending->event.valid()) {
         wait_events->push_back(pending->event);
     }
 }
@@ -1341,11 +1341,11 @@ RGY_ERR NVEncFilterRtgmc::runBorderCopy(RGYFrameInfo *pOutputFrame, const RGYFra
         }
         prevEvent = planeEvent;
         planeWaitEvents.clear();
-        if (prevEvent() != nullptr) {
+        if (prevEvent.valid()) {
             planeWaitEvents.push_back(prevEvent);
         }
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     copyFramePropWithoutRes(pOutputFrame, pInputFrame);
@@ -1397,7 +1397,7 @@ RGY_ERR NVEncFilterRtgmc::storeNoiseReference(const RGYFrameInfo *baseFrame, RGY
         return RGY_ERR_MEMORY_ALLOC;
     }
     std::vector<RGYCudaEvent> copyWaitEvents;
-    if (diffEvent() != nullptr) {
+    if (diffEvent.valid()) {
         copyWaitEvents.push_back(diffEvent);
     }
     RGYCudaEvent copyEvent;
@@ -1850,7 +1850,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
             return RGY_ERR_NONE;
         }
         auto waits = addWaitEvents;
-        if (baseRef && baseRef->event() != nullptr) {
+        if (baseRef && baseRef->event.valid()) {
             waits.push_back(baseRef->event);
         }
         int outNum = 0;
@@ -1889,7 +1889,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
             return sts;
         }
         std::vector<RGYCudaEvent> addWaitEvents;
-        if (diffEvent() != nullptr) {
+        if (diffEvent.valid()) {
             addWaitEvents.push_back(diffEvent);
         }
         for (int i = 0; i < diffOutNum; i++) {
@@ -1923,7 +1923,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
         return sts;
     }
     std::vector<RGYCudaEvent> diffWaitEvents;
-    if (sourceEvent() != nullptr) {
+    if (sourceEvent.valid()) {
         diffWaitEvents.push_back(sourceEvent);
     }
 
@@ -1939,7 +1939,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
     RGYCudaEvent adjustedEvent;
     if (pass.correctionSpatialPrepass) {
         std::vector<RGYCudaEvent> adjustWaitEvents;
-        if (diffEvent() != nullptr) {
+        if (diffEvent.valid()) {
             adjustWaitEvents.push_back(diffEvent);
         }
         sts = rtgmcRunFilterWithEvents(pass.correctionSpatialPrepass.get(), diffOutFrames[0], adjustedOutFrames, &adjustedOutNum, stream, adjustWaitEvents, &adjustedEvent);
@@ -1955,7 +1955,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
     }
 
     std::vector<RGYCudaEvent> addWaitEvents;
-    if (adjustedEvent() != nullptr) {
+    if (adjustedEvent.valid()) {
         addWaitEvents.push_back(adjustedEvent);
     }
     if (pass.fusedCorrectionApply) {
@@ -1963,7 +1963,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
             copyFramePropWithoutRes(adjustedOutFrames[i], pInputFrame);
             ppOutputFrames[(*pOutputFrameNum)++] = adjustedOutFrames[i];
         }
-        if (event && adjustedEvent() != nullptr) {
+        if (event && adjustedEvent.valid()) {
             *event = adjustedEvent;
         }
     } else if (pass.correctionTemporalFilter) {
@@ -1988,7 +1988,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
             return sts;
         }
         addWaitEvents.clear();
-        if (degrainEvent() != nullptr) {
+        if (degrainEvent.valid()) {
             addWaitEvents.push_back(degrainEvent);
         }
         for (int i = 0; i < degrainOutNum; i++) {
@@ -2011,7 +2011,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
         int enhanceOutNum = 0;
         RGYFrameInfo *enhanceOutFrames[RGY_RTGMC_MAX_OUT_FRAMES] = { 0 };
         RGYCudaEvent enhanceEvent;
-        auto enhanceWaitEvents = (event && (*event)() != nullptr) ? std::vector<RGYCudaEvent>{ *event } : std::vector<RGYCudaEvent>();
+        auto enhanceWaitEvents = (event && event->valid()) ? std::vector<RGYCudaEvent>{ *event } : std::vector<RGYCudaEvent>();
         sts = rtgmcRunFilterWithEvents(pass.correctionEnhance.get(), ppOutputFrames[0], enhanceOutFrames, &enhanceOutNum, stream, enhanceWaitEvents, &enhanceEvent);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -2020,7 +2020,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
         for (int i = 0; i < enhanceOutNum; i++) {
             ppOutputFrames[(*pOutputFrameNum)++] = enhanceOutFrames[i];
         }
-        if (event && enhanceEvent() != nullptr) {
+        if (event && enhanceEvent.valid()) {
             *event = enhanceEvent;
         }
     }
@@ -2060,7 +2060,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPasses(int firstStage, int las
             stageInFrames[i] = stageOutFrames[i];
         }
         stageWaitEvents.clear();
-        if (stageEvent() != nullptr) {
+        if (stageEvent.valid()) {
             stageWaitEvents.push_back(stageEvent);
         }
     }
@@ -2068,14 +2068,14 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPasses(int firstStage, int las
     for (int i = 0; i < stageInNum; i++) {
         ppOutputFrames[i] = stageInFrames[i];
     }
-    if (event && stageEvent() != nullptr) {
+    if (event && stageEvent.valid()) {
         *event = stageEvent;
     }
     return RGY_ERR_NONE;
 }
 
 static std::vector<RGYCudaEvent> rtgmcPropagateWaitEvents(const std::vector<RGYCudaEvent> &wait_events, const RGYCudaEvent &event) {
-    if (event() != nullptr) {
+    if (event.valid()) {
         return { event };
     }
     return wait_events;
@@ -2142,14 +2142,14 @@ RGY_ERR NVEncFilterRtgmc::runNestedFilter(size_t filterIdx, RGYFrameInfo *pInput
         const auto attachedNoise = rtgmcGetAttachedNoise(pInputFrame);
         if (attachedNoise && attachedNoise->frame() && attachedNoise->frame()->ptr[0]) {
             noiseFrame = attachedNoise->frame();
-            if (attachedNoise->event()() != nullptr) {
+            if (attachedNoise->event().valid()) {
                 addWaitEvents.push_back(attachedNoise->event());
             }
         } else {
             auto noiseRef = findNoiseReference(pInputFrame);
             if (noiseRef && noiseRef->frame && noiseRef->frame->frame.ptr[0]) {
                 noiseFrame = &noiseRef->frame->frame;
-                if (noiseRef->event() != nullptr) {
+                if (noiseRef->event.valid()) {
                     addWaitEvents.push_back(noiseRef->event);
                 }
             }
@@ -2296,7 +2296,7 @@ RGY_ERR NVEncFilterRtgmc::runNestedFilter(size_t filterIdx, RGYFrameInfo *pInput
             const auto baseRef = findPostLimitBaseReference(pInputFrame);
             if (baseRef && baseRef->frame) {
                 retouch->setSpatialLimitBaseFrame(&baseRef->frame->frame);
-                if (baseRef->event() != nullptr) {
+                if (baseRef->event.valid()) {
                     repairWaitEvents.push_back(baseRef->event);
                 }
             } else if (m_enablePostTR2Limit) {
@@ -2496,7 +2496,7 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
         attachStoredEdiReference(childOutFrames[i], &nextWaitEvents);
         if (filterIdx == RTGMC_FILTER_NOISE) {
             auto noiseWaitEvents = wait_events;
-            if (childEvent() != nullptr) {
+            if (childEvent.valid()) {
                 noiseWaitEvents.push_back(childEvent);
             }
             sts = storeNoiseReference(pInputFrame, childOutFrames[i], stream, noiseWaitEvents);
@@ -2518,7 +2518,7 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
                 if (sts != RGY_ERR_NONE) {
                     return sts;
                 }
-                if (ediRefEvent() != nullptr) {
+                if (ediRefEvent.valid()) {
                     nextWaitEvents.push_back(ediRefEvent);
                 }
             }
@@ -2612,7 +2612,7 @@ RGY_ERR NVEncFilterRtgmc::drainFrom(size_t filterIdx, RGYFrameInfo **ppOutputFra
                 if (sts != RGY_ERR_NONE) {
                     return sts;
                 }
-                if (ediRefEvent() != nullptr) {
+                if (ediRefEvent.valid()) {
                     nextWaitEvents.push_back(ediRefEvent);
                 }
                 sts = updateCompReferenceStore(childOutFrames[i], stream, childWaitEvents);
@@ -2753,7 +2753,7 @@ RGY_ERR NVEncFilterRtgmc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
                 auto intermediate = std::move(m_pendingIntermediateInputs.front());
                 m_pendingIntermediateInputs.pop_front();
                 std::vector<RGYCudaEvent> intWaitEvents;
-                if (intermediate.event() != nullptr) {
+                if (intermediate.event.valid()) {
                     intWaitEvents.push_back(intermediate.event);
                 }
                 auto sts = runThrough(RTGMC_FILTER_TR1, &intermediate.frameInfo, ppOutputFrames, pOutputFrameNum, stream, intWaitEvents, event, false);
@@ -2782,7 +2782,7 @@ RGY_ERR NVEncFilterRtgmc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
         }
         chainInputFrame = &m_borderFrame->frame;
         chainWaitEvents.clear();
-        if (borderEvent() != nullptr) {
+        if (borderEvent.valid()) {
             chainWaitEvents.push_back(borderEvent);
         }
     }
@@ -2818,7 +2818,7 @@ RGY_ERR NVEncFilterRtgmc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
             auto intermediate = std::move(m_pendingIntermediateInputs.front());
             m_pendingIntermediateInputs.pop_front();
             std::vector<RGYCudaEvent> intWaitEvents = chainWaitEvents;
-            if (intermediate.event() != nullptr) {
+            if (intermediate.event.valid()) {
                 intWaitEvents.push_back(intermediate.event);
             }
             sts = runThrough(RTGMC_FILTER_TR1, &intermediate.frameInfo, ppOutputFrames, pOutputFrameNum, stream, intWaitEvents, event, false);

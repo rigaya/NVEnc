@@ -1053,7 +1053,7 @@ RGY_ERR NVEncFilterRtgmcPrimitive::processFrame(RGYFrameInfo *pOutputFrame, cons
             return err;
         }
         planeWaitEvents.clear();
-        if (planeEvent() != nullptr) {
+        if (planeEvent.valid()) {
             planeWaitEvents.push_back(planeEvent);
         }
     }
@@ -1169,7 +1169,7 @@ RGY_ERR NVEncFilterRtgmcPrimitive::processGaussResize(RGYFrameInfo *pOutputFrame
                 iplane, get_err_mes(err));
             return err;
         }
-        if (planeEvent() != nullptr) {
+        if (planeEvent.valid()) {
             planeWaitEvents.push_back(planeEvent);
         }
     }
@@ -1222,7 +1222,7 @@ RGY_ERR NVEncFilterRtgmcPrimitive::processGaussResize(RGYFrameInfo *pOutputFrame
                     iplane, get_err_mes(err));
                 return err;
             }
-            if (copyEvent() != nullptr) {
+            if (copyEvent.valid()) {
                 copyWaitEvents.push_back(copyEvent);
             }
         }

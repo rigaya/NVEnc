@@ -2730,7 +2730,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisState(const RGYFilterDegrainFrameSet 
     std::vector<RGYCudaEvent> analysisWaitEvents = wait_events;
     if (useAnalysisLumaCache()) {
         for (const auto &analysisLumaEvent : m_analysis.analysisLumaEvents) {
-            if (analysisLumaEvent() != nullptr) {
+            if (analysisLumaEvent.valid()) {
                 analysisWaitEvents.push_back(analysisLumaEvent);
             }
         }
@@ -3125,7 +3125,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
         }
 
         std::vector<RGYCudaEvent> seedLevel1Wait = { initLevel1Event };
-        if (previousEvent() != nullptr) {
+        if (previousEvent.valid()) {
             seedLevel1Wait.push_back(previousEvent);
         }
         RGYCudaEvent seedLevel1Event;
@@ -4294,7 +4294,7 @@ RGY_ERR NVEncFilterDegrain::ensureAnalysisLumaGenerated(int targetFrame, cudaStr
             return err;
         }
         chainedWaitEvents.clear();
-        if (m_analysis.analysisLumaEvent() != nullptr) {
+        if (m_analysis.analysisLumaEvent.valid()) {
             chainedWaitEvents.push_back(m_analysis.analysisLumaEvent);
         }
     }
