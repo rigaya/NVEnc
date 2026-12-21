@@ -1555,10 +1555,17 @@ RGY_ERR NVEncFilterKfm::initRtgmc(const std::shared_ptr<NVEncFilterParamKfm>& pr
         rtgmcParam->sourceCacheFrames = 16;
     }
     // 有限窓の再投入(deint60のreset)で返却済みEDI画像を再利用する。
-    // 0(全解放)だとresetのたびに定常分(17画像x3プレーン)をcudaFree/cudaMallocPitchし直し、
-    // cudaFreeの暗黙同期も加わって遅くなる。reset時は17画像中15画像が返却済みなので、
-    // 上限16で定常分は残り、それを超える高水位の余剰だけがtrimされる。
-    rtgmcParam->ediPoolResetRetainFrames = 64;
+    // 1080p 8bit YUV420の64画像分を上限予算とし、高解像度・高ビット深度では
+    // 同程度のVRAM使用量になるよう保持枚数を減らす。
+    constexpr size_t ediPoolRetainBudget = (size_t)64 * 1920 * 1080 * 3 / 2;
+    size_t ediFrameBytes = 0;
+    const int bytesPerSample = std::max(1, (RGY_CSP_BIT_DEPTH[rtgmcParam->frameIn.csp] + 7) / 8);
+    for (int iplane = 0; iplane < RGY_CSP_PLANES[rtgmcParam->frameIn.csp]; iplane++) {
+        const auto plane = getPlane(&rtgmcParam->frameIn, (RGY_PLANE)iplane);
+        ediFrameBytes += (size_t)plane.width * plane.height * bytesPerSample;
+    }
+    rtgmcParam->ediPoolResetRetainFrames = std::max<size_t>(1,
+        std::min<size_t>(64, ediPoolRetainBudget / std::max<size_t>(1, ediFrameBytes)));
 
     rtgmc = std::make_unique<NVEncFilterRtgmc>();
     auto sts = rtgmc->init(rtgmcParam, m_pLog);
