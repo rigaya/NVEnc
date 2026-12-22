@@ -119,6 +119,18 @@ RGY_ERR NVEncFilterNvvfxEffect::initEffect(const tstring& modelDir) {
 #else
     if (!m_effect) {
         AddMessage(RGY_LOG_DEBUG, _T("initEffect %s.\n"), m_effectName.c_str());
+        if (m_effectName == NVVFX_FX_DENOISING) {
+            // ONNX用と同名でも、学習済みエンジンの復元にはモデルに対応するTensorRTが必要。
+            // SDKが依存DLLを解決する前に読み込み、SDKと同じくプロセス終了まで保持する。
+            const auto trtPath = PathCombineS(getExeDir(), _T("nvvfx\\nvinfer_10.dll"));
+            if (rgy_file_exists(trtPath)) {
+                static const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> trt(RGY_LOAD_LIBRARY(trtPath.c_str()), FreeLibrary);
+                if (!trt) {
+                    AddMessage(RGY_LOG_ERROR, _T("Failed to load \"%s\".\n"), trtPath.c_str());
+                    return RGY_ERR_NVCV_LIBRARY;
+                }
+            }
+        }
         NvVFX_Handle effHandle = nullptr;
         auto err = err_to_rgy(NvVFX_CreateEffect(m_effectName.c_str(), &effHandle));
         if (err != RGY_ERR_NONE) {
