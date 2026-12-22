@@ -17464,7 +17464,9 @@ tstring gen_cmd_help_vpp() {
     str += rgy_cmd_help_values(list_vpp_nnedi_error_type);
     str += _T("      clamp=<int>                 Output clamping mode. (default: 1, range: 0..4)\n");
 #if ENCODER_NVENC
-    str += _T("      prec=<string>               auto (default), fp32 or fp16 (Tensor Core, SM75+, 8-bit, fast/slow).\n");
+    str += _T("      prec=<string>               Calculation precision. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_fp_prec);
+    str += _T("                                  fp16 requires Tensor Core, SM75+, 8-bit, fast/slow.\n");
     str += _T("                                  auto uses fp16 when available, otherwise fp32.\n");
 #endif
     str += _T("      double_height=<bool>        Double height; supported with field=auto, top or bottom. (default: false)\n");
