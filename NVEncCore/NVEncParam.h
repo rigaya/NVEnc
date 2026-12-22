@@ -854,6 +854,7 @@ struct InEncodeVideoParam {
     int cudaSchedule;
     int cudaStreamOpt;
     int cudaMT;
+    int nvencThread;
     int sessionRetry;
     int disableNVML;
     bool disableDX11;

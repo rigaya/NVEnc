@@ -289,6 +289,7 @@
   - [--cuda-schedule \<string\>](#--cuda-schedule-string)
   - [--cuda-stream \<int\>](#--cuda-stream-int)
   - [--cuda-mt \<int\>](#--cuda-mt-int)
+  - [--nvenc-thread \<auto|0|1\>](#--nvenc-thread-auto01)
   - [--disable-nvml \<int\>](#--disable-nvml-int)
   - [--disable-dx11](#--disable-dx11)
   - [--output-buf \<int\>](#--output-buf-int)
@@ -4885,6 +4886,13 @@ CUDA制御をマルチスレッドで行う最適化を有効にする。デフ�
 - 注意
   - 有効化すると、ホスト側のCUDA制御の並列化によりわずかに高速化が見込める場合があります。
   - 一部のGPU/ドライバ環境では不安定になる可能性があります。ハングやクラッシュが発生する場合は、このオプションを無効にしてください。
+
+### --nvenc-thread &lt;auto|0|1&gt;
+NVENCへのフレーム投入とビットストリーム回収を専用スレッドで行うかを指定します。WindowsとLinuxの両方で使用できます。
+
+- auto（既定）では、`--lowlatency`指定時のみ専用スレッドを無効にします。
+- 1では常に専用スレッドを使用します。
+- 0ではメインスレッドで両方の処理を行います。VPPのフレーム解放スレッドやCUDAストリームの設定には影響しません。
 
 ### --disable-nvml &lt;int&gt;
 NVMLによるGPUモニタリングの無効化について指定する。デフォルトは0 (無効化しない)。

@@ -294,6 +294,7 @@
     - [--cuda-schedule \<string\>](#--cuda-schedule-string)
     - [--cuda-stream \<int\>](#--cuda-stream-int)
     - [--cuda-mt \<int\>](#--cuda-mt-int)
+    - [--nvenc-thread \<auto|0|1\>](#--nvenc-thread-auto01)
     - [--disable-nvml \<int\>](#--disable-nvml-int)
     - [--disable-dx11](#--disable-dx11)
     - [--output-buf \<int\>](#--output-buf-int)
@@ -4899,6 +4900,13 @@ PAL/SECAM向けのVHS修復モデルを適用し、その後にGPU版Bwdifでデ
 - 注意
   - 启用后，通过并行化主机端的 CUDA 控制可能小幅提升性能。
   - 在某些 GPU/驱动上，启用该选项可能导致不稳定。如果出现卡死或崩溃，请尝试禁用该选项。
+
+### --nvenc-thread &lt;auto|0|1&gt;
+设置在Windows和Linux上是否使用专用线程向NVENC提交帧并取回码流。
+
+- auto（默认）仅在指定`--lowlatency`时禁用专用线程。
+- 1始终使用专用线程。
+- 0在主线程执行这两项操作，不影响VPP帧释放线程或CUDA流设置。
 
 ### --disable-nvml &lt;int&gt;
 禁用 NVML GPU 监视器

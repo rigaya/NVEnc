@@ -2976,23 +2976,25 @@ protected:
     // NVENC の入力(map/NvEncEncodePicture)と回収(LockBitstream/unmap)を専用ワーカースレッド
     // (m_bEnableEncodeThread)へ集約し、メインスレッドの CUDA VPP フィルタ投入と完全に並列化する。
     // Windows (ENABLE_ASYNC=1) でも map() が CUDA ストリーム完了待ちでブロックするため、
-    // OS を問わず専用エンコードスレッドで処理する。
+    // 既定では低遅延モードを除き、OSを問わず専用エンコードスレッドで処理する。
     static const bool m_bEnableOutputThread = false;
-    static const bool m_bEnableEncodeThread = true;
+    const bool m_bEnableEncodeThread;
 public:
     PipelineTaskNVEncode(
         NVGPUInfo *dev, NVEncRunCtx *runCtx, RGY_CODEC encCodec, int encWidth, int encHeight, RGY_CSP encCsp, int encBitdepth, RGY_PICSTRUCT encPicStruct,
         const NV_ENC_CONFIG& stEncConfig, const NV_ENC_INITIALIZE_PARAMS& stCreateEncodeParams,
         RGYTimecode *timecode, RGYTimestamp *encTimestamp, rgy_rational<int> outputTimebase, const RGYHDR10Plus *hdr10plus, const DOVIRpu *doviRpu,
         std::vector<NVEncRCParam>& dynamicRC, std::vector<int>& keyFile, bool keyOnChapter, std::vector<std::unique_ptr<AVChapter>>& chapters,
-         bool lowLatency, int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log)
-        : PipelineTask(PipelineTaskType::NVENC, dev, outMaxQueueSize, m_bEnableOutputThread || m_bEnableEncodeThread, threadParam, log),
+        bool lowLatency, bool enableEncodeThread, int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log)
+        : PipelineTask(PipelineTaskType::NVENC, dev, outMaxQueueSize, m_bEnableOutputThread || enableEncodeThread, threadParam, log),
         m_runCtx(runCtx), m_encCodec(encCodec), m_encWidth(encWidth), m_encHeight(encHeight), m_encCsp(encCsp), m_encBitdepth(encBitdepth), m_encPicStruct(encPicStruct),
         m_stEncConfig(stEncConfig), m_stCreateEncodeParams(stCreateEncodeParams),
         m_timecode(timecode), m_encTimestamp(encTimestamp), m_outputTimebase(outputTimebase),
         m_bitStreamOut(), m_hdr10plus(hdr10plus), m_doviRpu(doviRpu), m_dynamicRC(dynamicRC), m_appliedDynamicRC(-1), m_keyFile(keyFile), m_keyOnChapter(keyOnChapter), m_Chapters(chapters),
         m_threadOutput(), m_threadOutputPromise(), m_threadOutputFuture(), m_threadOutputResult(), m_threadOutputAbort(false),
-        m_encodeInMtx(), m_encodeInCv(), m_encodeInSpaceCv(), m_encodeInQueue(), m_encodeInFlush(false), m_encodeThreadDone(false), m_lowLatency(lowLatency) {
+        m_encodeInMtx(), m_encodeInCv(), m_encodeInSpaceCv(), m_encodeInQueue(), m_encodeInFlush(false), m_encodeThreadDone(false), m_lowLatency(lowLatency),
+        m_bEnableEncodeThread(enableEncodeThread) {
+        PrintMes(RGY_LOG_DEBUG, _T("NVENC thread: %s.\n"), m_bEnableEncodeThread ? _T("on") : _T("off"));
         runThreadOutput();
     };
     virtual ~PipelineTaskNVEncode() {
@@ -3010,7 +3012,10 @@ public:
             }
             m_encodeInQueue.clear();
         } else {
-            flushEncoder();
+            // 通常終了時はすでにEOSを送信済み。中断時のみ残ったフレームを回収する。
+            if (!m_runCtx->qEncodeBufferUsed().empty() && !m_runCtx->stEOSOutputBfr().stOutputBfr.bEOSFlag) {
+                flushEncoder(true);
+            }
             if (m_bEnableOutputThread) {
                 m_threadOutputAbort = true;
                 getOutputThreadResult(30 * 1000);

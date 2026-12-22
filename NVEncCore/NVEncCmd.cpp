@@ -367,6 +367,8 @@ tstring encoder_help() {
         _T("       sync  : CPU will sleep when waiting GPU tasks, performance might\n")
         _T("                drop slightly, while CPU utilization will be lower,\n")
         _T("                especially on HW decode mode.\n")
+        _T("   --nvenc-thread <auto|0|1>    use a dedicated NVENC thread (default: auto).\n")
+        _T("                                  auto: off with --lowlatency, on otherwise.\n")
         _T("   --cuda-stream <int>          enable CUDA stream optimization (default: 1 = on).\n")
         _T("                                  Might improve performance, but could be unstable on some GPUs.\n")
         _T("   --cuda-mt <int>              enable multi-threaded CUDA control (default: 0 = off).\n")
@@ -1409,6 +1411,18 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
         }
         return 0;
     }
+    if (IS_OPTION("nvenc-thread")) {
+        i++;
+        if (0 == _tcsicmp(strInput[i], _T("auto"))) {
+            pParams->nvencThread = -1;
+        } else if (0 == _tcscmp(strInput[i], _T("0")) || 0 == _tcscmp(strInput[i], _T("1"))) {
+            pParams->nvencThread = strInput[i][0] - _T('0');
+        } else {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("nvenc-thread should be auto, 0, or 1."));
+            return 1;
+        }
+        return 0;
+    }
     if (IS_OPTION("cuda-mt")) {
         i++;
         int value = 0;
@@ -1826,6 +1840,7 @@ tstring gen_cmd(const InEncodeVideoParam *pParams, bool save_disabled_prm, RGYDi
     OPT_LST(_T("--cuda-schedule"), cudaSchedule, list_cuda_schedule);
     OPT_NUM(_T("--cuda-stream"), cudaStreamOpt);
     OPT_NUM(_T("--cuda-mt"), cudaMT);
+    OPT_NUM(_T("--nvenc-thread"), nvencThread);
     OPT_NUM(_T("--session-retry"), sessionRetry);
     OPT_NUM(_T("--disable-nvml"), disableNVML);
     OPT_BOOL(_T("--disable-dx11"), _T(""), disableDX11);

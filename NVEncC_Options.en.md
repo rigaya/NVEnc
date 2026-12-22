@@ -292,6 +292,7 @@
   - [--cuda-schedule \<string\>](#--cuda-schedule-string)
   - [--cuda-stream \<int\>](#--cuda-stream-int)
   - [--cuda-mt \<int\>](#--cuda-mt-int)
+  - [--nvenc-thread \<auto|0|1\>](#--nvenc-thread-auto01)
   - [--disable-nvml \<int\>](#--disable-nvml-int)
   - [--disable-dx11](#--disable-dx11)
   - [--output-buf \<int\>](#--output-buf-int)
@@ -4823,6 +4824,13 @@ Enable multi-threaded control for CUDA operations. Default is 0 (=off), and reco
 - Notes
   - When enabled, it may slightly improve performance by parallelizing CUDA control from the host.
   - On some GPUs/drivers, enabling this might cause instability. If you experience hangs or crashes, try disabling this option.
+
+### --nvenc-thread &lt;auto|0|1&gt;
+Controls frame submission to NVENC and bitstream retrieval on Windows and Linux.
+
+- auto (default) uses a dedicated thread unless `--lowlatency` is set.
+- 1 always uses a dedicated thread.
+- 0 runs both operations on the main thread. This leaves the VPP frame release thread and CUDA stream settings unchanged.
 
 ### --disable-nvml &lt;int&gt;
 Disable NVML GPU monitoring。

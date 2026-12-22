@@ -6385,10 +6385,11 @@ RGY_ERR NVEncCore::initPipeline(const InEncodeVideoParam *prm) {
     }
 #endif
     if (m_dev->encoder()) {
+        const bool enableEncodeThread = prm->nvencThread < 0 ? !prm->ctrl.lowLatency : prm->nvencThread != 0;
         m_pipelineTasks.push_back(std::make_unique<PipelineTaskNVEncode>(m_dev.get(), m_encRunCtx.get(),
             codec_guid_enc_to_rgy(m_stCodecGUID), m_uEncWidth, m_uEncHeight, GetEncoderCSP(prm), GetEncoderBitDepth(prm), picstruct_enc_to_rgy(m_stPicStruct),
             m_stEncConfig, m_stCreateEncodeParams, m_timecode.get(), m_encTimestamp.get(), m_outputTimebase, m_hdr10plus.get(), m_dovirpu.get(),
-            m_dynamicRC, m_keyFile, m_keyOnChapter, m_Chapters, prm->ctrl.lowLatency, prm->ctrl.lowLatency ? 0 : 1, prm->ctrl.threadParams.get(RGYThreadType::ENC), m_pLog));
+            m_dynamicRC, m_keyFile, m_keyOnChapter, m_Chapters, prm->ctrl.lowLatency, enableEncodeThread, prm->ctrl.lowLatency ? 0 : 1, prm->ctrl.threadParams.get(RGYThreadType::ENC), m_pLog));
         auto taskEnc = dynamic_cast<PipelineTaskNVEncode *>(m_pipelineTasks.back().get());
         if (taskLastCudaVpp) {
             taskLastCudaVpp->setEncodeTask(taskEnc);
@@ -6470,7 +6471,7 @@ RGY_ERR NVEncCore::allocatePiplelineFrames(const InEncodeVideoParam *prm) {
             }
             // KFMのバースト用にフルHD・8bitで16枚分を上限とし、高解像度では追加VRAMを抑える。
             const int64_t frameSize = (int64_t)m_uEncWidth * m_uEncHeight * (GetEncoderBitDepth(prm) > 8 ? 2 : 1);
-            const int encodeThreadExtra = (prm->vpp.kfm.enable && !prm->ctrl.lowLatency)
+            const int encodeThreadExtra = (prm->nvencThread != 0 && prm->vpp.kfm.enable && !prm->ctrl.lowLatency)
                 ? (int)std::min<int64_t>(16, 16LL * 1920 * 1080 / std::max<int64_t>(1, frameSize)) : 0;
             const int requestNumFrames = m_encodeBufferCount + t0RequestNumFrame + t1RequestNumFrame + asyncdepth + 1 + encodeThreadExtra;
             const auto allocStart = std::chrono::steady_clock::now();

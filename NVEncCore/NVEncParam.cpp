@@ -246,6 +246,7 @@ InEncodeVideoParam::InEncodeVideoParam() :
     cudaSchedule(DEFAULT_CUDA_SCHEDULE),
     cudaStreamOpt(1),
     cudaMT(0),
+    nvencThread(-1),
     sessionRetry(0),
     disableNVML(0),
     disableDX11(false),
