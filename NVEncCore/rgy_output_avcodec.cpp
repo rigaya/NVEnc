@@ -2155,7 +2155,23 @@ RGY_ERR RGYOutputAvcodec::InitOther(AVMuxOther *muxSub, AVOutputStreamPrm *input
     const auto mediaTypeStr = char_to_tstring(av_get_media_type_string(mediaType));
     AddMessage(RGY_LOG_DEBUG, _T("start initializing %s ouput...\n"), mediaTypeStr.c_str());
 
-    AVCodecID codecId = inputStream->src.stream->codecpar->codec_id;
+    const auto codecpar = inputStream->src.stream->codecpar;
+    AVCodecID codecId = codecpar->codec_id;
+    if (mediaType == AVMEDIA_TYPE_DATA) {
+        const auto formatName = m_Mux.format.formatCtx->oformat->name;
+        if (m_Mux.format.isMatroska) {
+            AddMessage(RGY_LOG_ERROR, _T("%s does not support data track #%d. Disable --data-copy or select another output format.\n"),
+                char_to_tstring(formatName).c_str(), trackID(inputStream->src.trackId));
+            return RGY_ERR_INVALID_FORMAT;
+        }
+        //FFmpegはMOV以外のMP4系コンテナにtmcdを直接コピーできないため、ヘッダー書き込み前に弾く
+        if (codecId == AV_CODEC_ID_NONE && codecpar->codec_tag == tagFromStr("tmcd")
+            && format_is_mp4(m_Mux.format.formatCtx) && _stricmp(formatName, "mov") != 0) {
+            AddMessage(RGY_LOG_ERROR, _T("Cannot copy timecode track #%d (tmcd) to %s. Disable --data-copy or use MOV with H.264/HEVC.\n"),
+                trackID(inputStream->src.trackId), char_to_tstring(formatName).c_str());
+            return RGY_ERR_INVALID_FORMAT;
+        }
+    }
 
     if (avcodecIsCopy(inputStream->encodeCodec)
         && inputStream->bsf.length() == 0
@@ -2184,8 +2200,9 @@ RGY_ERR RGYOutputAvcodec::InitOther(AVMuxOther *muxSub, AVOutputStreamPrm *input
             return RGY_ERR_INVALID_CODEC;
         }
         codecId = codec->id;
-    } else if (format_is_mp4(m_Mux.format.formatCtx)) {
-        if (avcodec_descriptor_get(codecId)->props & AV_CODEC_PROP_TEXT_SUB) {
+    } else if (mediaType == AVMEDIA_TYPE_SUBTITLE && format_is_mp4(m_Mux.format.formatCtx)) {
+        const auto codecDesc = avcodec_descriptor_get(codecId);
+        if (codecDesc && (codecDesc->props & AV_CODEC_PROP_TEXT_SUB)) {
             //mp4はmov_text形式しか使用できない
             codecId = AV_CODEC_ID_MOV_TEXT;
             if (inputStream->src.stream == nullptr) {
@@ -2223,7 +2240,8 @@ RGY_ERR RGYOutputAvcodec::InitOther(AVMuxOther *muxSub, AVOutputStreamPrm *input
     if (inputStream->asdata) {
         srcCodecParam->codec_type = AVMEDIA_TYPE_UNKNOWN;
     } else if (mediaType == AVMEDIA_TYPE_DATA) {
-        //なにもしない
+        //tmcdのタイムコードを正しいフレームレートで書き出すために必要
+        muxSub->streamOut->avg_frame_rate = inputStream->src.stream->avg_frame_rate;
     } else if (mediaType == AVMEDIA_TYPE_ATTACHMENT) {
         //srcCodecParam->codec_type = AVMEDIA_TYPE_ATTACHMENT;
         if (inputStream->src.stream) {
@@ -2897,6 +2915,10 @@ RGY_ERR RGYOutputAvcodec::AddHeaderToExtraDataAV1(const RGYBitstream *bitstream)
 }
 
 RGY_ERR RGYOutputAvcodec::WriteFileHeader(const RGYBitstream *bitstream) {
+    //ヘッダー書き込み失敗後にキューに残ったフレームで同じ出力コンテキストを再初期化しない
+    if (m_Mux.format.streamError) {
+        return RGY_ERR_UNKNOWN;
+    }
     AddMessage(RGY_LOG_DEBUG, _T("WriteFileHeader start...\n"));
     if (m_Mux.video.streamOut) {
         if (bitstream) {
