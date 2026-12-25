@@ -1884,6 +1884,30 @@ __device__ __forceinline__ T degrainMotionSearchWarpReduceAdd(T value) {
     }
 }
 
+template<typename TypePixel, int blockSize, int pel>
+static constexpr bool degrainSpatialWarp = sizeof(TypePixel) == 1 && blockSize == 32 && pel == 1;
+
+// 探索と空間再探索で同じ配置を使う。隣接2レーンで連続する2行を左右半分ずつ担当する。
+__device__ __forceinline__ void degrainMotionSearchLoadSource32(
+    uint4 (&rows)[2], const uint8_t *src, int pitch, int width, int height, int baseX, int baseY, int lane) {
+    const int x = baseX + (lane & 1) * 16;
+    const int y = baseY + (lane & ~1);
+    if (baseX + 32 <= width && baseY + 32 <= height && (((uintptr_t)src | pitch | baseX) & 15) == 0) {
+        rows[0] = *reinterpret_cast<const uint4 *>(src + y * pitch + x);
+        rows[1] = *reinterpret_cast<const uint4 *>(src + (y + 1) * pitch + x);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 2; i++) {
+            uint32_t words[4] = {};
+            #pragma unroll
+            for (int j = 0; j < 16; j++) {
+                words[j / 4] |= (uint32_t)degrainPixelLoad<uint8_t>(src, pitch, width, height, x + j, y + i) << (8 * (j % 4));
+            }
+            rows[i] = make_uint4(words[0], words[1], words[2], words[3]);
+        }
+    }
+}
+
 template<typename TypePixel, int blockSize, int pel, int subpelInterp>
 __device__ __forceinline__ uint32_t degrainMotionSearchSgblockSad(
     const TypePixel *sourceBlockPixels,
@@ -1908,10 +1932,15 @@ __device__ __forceinline__ uint32_t degrainMotionSearchSgblockSad(
             && referenceX + blockSize <= width && referenceY + blockSize <= height) {
             constexpr int loadsPerRow = blockSize / 16;
             const int x = (lane % loadsPerRow) * 16;
-            for (int y = lane / loadsPerRow; y < blockSize; y += subgroupSize / loadsPerRow) {
+            constexpr bool reg = degrainSpatialWarp<TypePixel, blockSize, pel>;
+            #pragma unroll
+            for (int row = 0; row < (reg ? 2 : (blockSize * loadsPerRow + 31) / 32); row++) {
+                const int y = reg ? (lane & ~1) + row : lane / loadsPerRow + row * (32 / loadsPerRow);
+                if (!reg && y >= blockSize) break;
                 const uint8_t *ref = fastReferencePlane + (referenceY + y) * pitch + referenceX + x;
-                const uint32_t *src = reinterpret_cast<const uint32_t *>(sourceBlockPixels + y * blockSize + x);
-                const uint4 src4 = *reinterpret_cast<const uint4 *>(sourceBlockPixels + y * blockSize + x);
+                const auto *srcBytes = sourceBlockPixels + (reg ? row * 16 : y * blockSize + x);
+                const uint32_t *src = reinterpret_cast<const uint32_t *>(srcBytes);
+                const uint4 src4 = *reinterpret_cast<const uint4 *>(srcBytes);
                 // 16byte整列の2区間が同じ行内に収まる場合だけ、参照ロードをまとめる。
                 // 4byte単位の位置合わせは分岐で行い、可変添字の配列によるlocalメモリ化を避ける。
                 if (pitch >= width && (pitch & 15) == 0
@@ -1983,10 +2012,22 @@ __device__ __forceinline__ uint32_t degrainMotionSearchSgblockSad(
             return degrainMotionSearchWarpReduceAdd(sad);
         }
     }
-    for (int sadLane = lane; sadLane < blockSize; sadLane += subgroupSize) {
-        sad += degrainMotionSearchAccumulateLumaSadLane<TypePixel, blockSize, pel, subpelInterp>(
-            sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, width, height,
-            blockGridX, blockGridY, step, motionOffsetX, motionOffsetY, sadLane);
+    if constexpr (degrainSpatialWarp<TypePixel, blockSize, pel>) {
+        // 画面外の参照だけ従来と同じ鏡映処理を行う。
+        #pragma unroll
+        for (int i = 0; i < 32; i++) {
+            const int x = (lane & 1) * 16 + i % 16;
+            const int y = (lane & ~1) + i / 16;
+            const int value = degrainMotionSearchRefSample<TypePixel, pel, subpelInterp>(
+                referencePlane, pitch, width, height, blockGridX, blockGridY, step, motionOffsetX, motionOffsetY, x, y);
+            sad = __sad((int)sourceBlockPixels[i], value, sad);
+        }
+    } else {
+        for (int sadLane = lane; sadLane < blockSize; sadLane += subgroupSize) {
+            sad += degrainMotionSearchAccumulateLumaSadLane<TypePixel, blockSize, pel, subpelInterp>(
+                sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, width, height,
+                blockGridX, blockGridY, step, motionOffsetX, motionOffsetY, sadLane);
+        }
     }
     return degrainMotionSearchWarpReduceAdd(sad);
 }
@@ -2094,7 +2135,6 @@ __device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSear
     }
 
     const int half = lane & 1;
-    const int x = half * 16;
     const int y0 = (lane >> 1) * 2;
     constexpr int radius = (offsetCount == 6) ? 2 : 1;
     const int rowAlignedX = (refBaseX - radius) & ~15;
@@ -2105,8 +2145,8 @@ __device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSear
     const uint8_t *refBaseAligned = referencePlane + rowAlignedX;
 
     // 1warp=32laneで32x32ブロックを処理するため、各laneのソースは2行(32byte)のみ。
-    const uint4 src0 = *reinterpret_cast<const uint4 *>(sourceBlockPixels + y0 * 32 + x);
-    const uint4 src1 = *reinterpret_cast<const uint4 *>(sourceBlockPixels + (y0 + 1) * 32 + x);
+    const uint4 src0 = reinterpret_cast<const uint4 *>(sourceBlockPixels)[0];
+    const uint4 src1 = reinterpret_cast<const uint4 *>(sourceBlockPixels)[1];
 
     uint32_t sad[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
     if constexpr (offsetCount == 6) {
@@ -2246,12 +2286,15 @@ __device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSear
 }
 
 // 8bitの32x32ブロックでも2乗和は最大66585600。4画素ずつ内積で集計できる。
-template<int blockSize>
+template<int blockSize, bool reg>
 __device__ __forceinline__ uint32_t degrainMotionSearchWarpVariance8(const uint8_t *src, int lane) {
     static_assert(blockSize <= 32 && blockSize % 4 == 0);
     constexpr int count = blockSize * blockSize;
     uint32_t sum = 0, sumSq = 0;
-    for (int i = lane; i < count / 4; i += 32) {
+    #pragma unroll
+    for (int j4 = 0; j4 < (reg ? 8 : count / 4); j4 += (reg ? 1 : 32)) {
+        const int i = reg ? j4 : j4 + lane;
+        if (!reg && i >= count / 4) break;
         const uint32_t v = reinterpret_cast<const uint32_t *>(src)[i];
 #if __CUDA_ARCH__ >= 610
         sum = __dp4a(v, 0x01010101u, sum);
@@ -2270,13 +2313,13 @@ __device__ __forceinline__ uint32_t degrainMotionSearchWarpVariance8(const uint8
 }
 
 // 分散ゼロなら最終結果は必ずゼロベクトルになるため、候補の探索前に判定する。
-template<typename TypePixel, int blockSize>
+template<typename TypePixel, int blockSize, int pel>
 __device__ __forceinline__ bool degrainMotionSearchSgblockFlat(
     const TypePixel *sourceBlockPixels, const int lane, const int subgroupSize) {
     const int count = blockSize * blockSize;
     uint32_t variance;
     if constexpr (sizeof(TypePixel) == 1) {
-        variance = degrainMotionSearchWarpVariance8<blockSize>(sourceBlockPixels, lane);
+        variance = degrainMotionSearchWarpVariance8<blockSize, degrainSpatialWarp<TypePixel, blockSize, pel>>(sourceBlockPixels, lane);
     } else {
         unsigned long long partialSum = 0;
         unsigned long long partialSumSq = 0;
@@ -2320,7 +2363,6 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
     const int searchParam,
     const int level,
     const int searchEarlySadThreshold) {
-    __shared__ __align__(16) TypePixel sourceBlockPixelsAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE / 32][blockSize * blockSize];
     __shared__ RGYDegrainMotionSearchContext contextAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE / 32];
 
     const int subgroupId = (int)threadIdx.x / 32;
@@ -2342,26 +2384,34 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
     if (blockGridY >= kernelBlocksY) {
         return;
     }
-    TypePixel *sourceBlockPixels = sourceBlockPixelsAll[subgroupId];
+    uint4 rows[2];
+    TypePixel *sourceBlockPixels;
     RGYDegrainMotionSearchContext *context = &contextAll[subgroupId];
 
     const int sourceBaseX = blockGridX * kernelStep;
     const int sourceBaseY = blockGridY * kernelStep;
-    // 整列した内側のブロックは16バイト単位で転送し、端のクランプだけ画素単位で行う。
-    constexpr int rowBytes = blockSize * sizeof(TypePixel);
-    if (rowBytes % 16 == 0 && sourceBaseX + blockSize <= kernelWidth && sourceBaseY + blockSize <= kernelHeight
-        && ((uintptr_t)sourcePlane | pitch | (sourceBaseX * sizeof(TypePixel))) % 16 == 0) {
-        for (int i = lane; i < blockSize * rowBytes / 16; i += subgroupSize) {
-            const int y = i * 16 / rowBytes;
-            const int x = i * 16 % rowBytes;
-            const auto *src = sourcePlane + (sourceBaseY + y) * pitch + sourceBaseX * sizeof(TypePixel) + x;
-            reinterpret_cast<uint4 *>(sourceBlockPixels)[i] = *reinterpret_cast<const uint4 *>(src);
-        }
+    if constexpr (degrainSpatialWarp<TypePixel, blockSize, pel>) {
+        degrainMotionSearchLoadSource32(rows, sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX, sourceBaseY, lane);
+        sourceBlockPixels = reinterpret_cast<TypePixel *>(rows);
     } else {
-        for (int i = lane; i < blockSize * blockSize; i += subgroupSize) {
-            const int x = i % blockSize;
-            const int y = i / blockSize;
-            sourceBlockPixels[i] = (TypePixel)degrainPixelLoad<TypePixel>(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX + x, sourceBaseY + y);
+        __shared__ __align__(16) TypePixel sourceBlockPixelsAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE / 32][blockSize * blockSize];
+        sourceBlockPixels = sourceBlockPixelsAll[subgroupId];
+        // 整列した内側のブロックは16バイト単位で転送し、端のクランプだけ画素単位で行う。
+        constexpr int rowBytes = blockSize * sizeof(TypePixel);
+        if (rowBytes % 16 == 0 && sourceBaseX + blockSize <= kernelWidth && sourceBaseY + blockSize <= kernelHeight
+            && ((uintptr_t)sourcePlane | pitch | (sourceBaseX * sizeof(TypePixel))) % 16 == 0) {
+            for (int i = lane; i < blockSize * rowBytes / 16; i += subgroupSize) {
+                const int y = i * 16 / rowBytes;
+                const int x = i * 16 % rowBytes;
+                const auto *src = sourcePlane + (sourceBaseY + y) * pitch + sourceBaseX * sizeof(TypePixel) + x;
+                reinterpret_cast<uint4 *>(sourceBlockPixels)[i] = *reinterpret_cast<const uint4 *>(src);
+            }
+        } else {
+            for (int i = lane; i < blockSize * blockSize; i += subgroupSize) {
+                const int x = i % blockSize;
+                const int y = i / blockSize;
+                sourceBlockPixels[i] = (TypePixel)degrainPixelLoad<TypePixel>(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX + x, sourceBaseY + y);
+            }
         }
     }
     const RGYDegrainMotionSearchVector initialSeed = vectors[degrainMotionSearchVecCurrentIndex(planeBase, blockCount, block)];
@@ -2371,7 +2421,7 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
     }
     __syncwarp();
 
-    if (degrainMotionSearchSgblockFlat<TypePixel, blockSize>(sourceBlockPixels, lane, subgroupSize)) {
+    if (degrainMotionSearchSgblockFlat<TypePixel, blockSize, pel>(sourceBlockPixels, lane, subgroupSize)) {
         const uint32_t sadZero = degrainMotionSearchSgblockSad<TypePixel, blockSize, pel, subpelInterp>(
             sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, kernelWidth, kernelHeight,
             blockGridX, blockGridY, kernelStep, 0, 0, lane, subgroupSize);
@@ -2520,9 +2570,6 @@ static __global__ void kernel_degrain_mv_search_parallel_cuda(
         searchEarlySadThreshold);
 }
 
-template<typename TypePixel, int blockSize, int pel>
-static constexpr bool degrainSpatialWarp = sizeof(TypePixel) == 1 && blockSize == 32 && pel == 1;
-
 template<typename TypePixel, int blockSize, int pel, int subpelInterp>
 static __global__ void kernel_degrain_mv_spatial_refine_cuda(
     const uint8_t *sourcePlane,
@@ -2557,7 +2604,8 @@ static __global__ void kernel_degrain_mv_spatial_refine_cuda(
 
     const int blockGridX = block % blocksX;
     const int blockGridY = block / blocksX;
-    __shared__ __align__(16) TypePixel sourceBlockPixels[DEGRAIN_MOTION_SEARCH_MAX_BLOCK_SIZE * DEGRAIN_MOTION_SEARCH_MAX_BLOCK_SIZE];
+    uint4 rows[2];
+    TypePixel *sourceBlockPixels;
     __shared__ RGYDegrainMotionSearchContext context;
     __shared__ RGYDegrainMotionSearchCandidate candidate[5];
     __shared__ RGYDegrainMotionSearchCandidateCost candidateCosts[DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS];
@@ -2568,10 +2616,17 @@ static __global__ void kernel_degrain_mv_spatial_refine_cuda(
 
     const int sourceBaseX = blockGridX * step;
     const int sourceBaseY = blockGridY * step;
-    for (int i = localThreadId; i < blockSize * blockSize; i += localSize) {
-        const int x = i % blockSize;
-        const int y = i / blockSize;
-        sourceBlockPixels[i] = (TypePixel)degrainPixelLoad<TypePixel>(sourcePlane, pitch, width, height, sourceBaseX + x, sourceBaseY + y);
+    if constexpr (degrainSpatialWarp<TypePixel, blockSize, pel>) {
+        degrainMotionSearchLoadSource32(rows, sourcePlane, pitch, width, height, sourceBaseX, sourceBaseY, localThreadId);
+        sourceBlockPixels = reinterpret_cast<TypePixel *>(rows);
+    } else {
+        __shared__ __align__(16) TypePixel sharedPixels[DEGRAIN_MOTION_SEARCH_MAX_BLOCK_SIZE * DEGRAIN_MOTION_SEARCH_MAX_BLOCK_SIZE];
+        sourceBlockPixels = sharedPixels;
+        for (int i = localThreadId; i < blockSize * blockSize; i += localSize) {
+            const int x = i % blockSize;
+            const int y = i / blockSize;
+            sourceBlockPixels[i] = (TypePixel)degrainPixelLoad<TypePixel>(sourcePlane, pitch, width, height, sourceBaseX + x, sourceBaseY + y);
+        }
     }
 
     if (localThreadId == 0) {
@@ -2589,7 +2644,7 @@ static __global__ void kernel_degrain_mv_spatial_refine_cuda(
     // 平坦ブロックは検索段階で zero MV と正しい SAD に確定済みなので、近傍 MV を使う再探索を省略する。
     uint32_t variance;
     if constexpr (degrainSpatialWarp<TypePixel, blockSize, pel>) {
-        variance = degrainMotionSearchWarpVariance8<blockSize>(sourceBlockPixels, localThreadId);
+        variance = degrainMotionSearchWarpVariance8<blockSize, true>(sourceBlockPixels, localThreadId);
     } else {
         variance = degrainMotionSearchSourceBlockVarianceParallel<TypePixel, blockSize>(sourceBlockPixels, candidateLaneSums, localThreadId);
     }
