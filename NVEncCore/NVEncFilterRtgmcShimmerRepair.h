@@ -13,14 +13,23 @@ enum class RGYRtgmcShimmerRepairStage {
     PostTR2,
 };
 
+struct RtgmcRepairChromaPlane {
+    uint8_t *dst;
+    int dstPitch;
+    const uint8_t *input;
+    int inputPitch;
+    const uint8_t *reference;
+    int referencePitch;
+};
+
 bool launchRtgmcShimmerRepairApplyU8(
     int thinLevel, int padLevel, dim3 gridSize, dim3 blockSize, cudaStream_t stream,
     uint8_t *pDst, int dstPitch, const uint8_t *pInput, int inputPitch, const uint8_t *pReference, int referencePitch,
-    int width, int height, int rangeHalf, int maxVal);
+    int width, int height, int rangeHalf, int maxVal, RtgmcRepairChromaPlane planeV = {});
 bool launchRtgmcShimmerRepairApplyU16(
     int thinLevel, int padLevel, dim3 gridSize, dim3 blockSize, cudaStream_t stream,
     uint8_t *pDst, int dstPitch, const uint8_t *pInput, int inputPitch, const uint8_t *pReference, int referencePitch,
-    int width, int height, int rangeHalf, int maxVal);
+    int width, int height, int rangeHalf, int maxVal, RtgmcRepairChromaPlane planeV = {});
 bool launchRtgmcShimmerRepairCopyU8(
     dim3 gridSize, dim3 blockSize, cudaStream_t stream,
     uint8_t *pDst, int dstPitch, const uint8_t *pSrc, int srcPitch,

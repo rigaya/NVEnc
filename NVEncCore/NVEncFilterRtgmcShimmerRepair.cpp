@@ -665,6 +665,30 @@ RGY_ERR NVEncFilterRtgmcShimmerRepair::processFrame(RGYFrameInfo *pOutputFrame, 
             continue;
         }
 
+        if (iplane == 1 && planes == 3 && !m_lumaDumpEnabled && RGY_CSP_BIT_DEPTH[pOutputFrame->csp] == 8) {
+            const auto u = getPlane(pOutputFrame, RGY_PLANE_U);
+            const auto v = getPlane(pOutputFrame, RGY_PLANE_V);
+            const auto iu = getPlane(pInputFrame, RGY_PLANE_U);
+            const auto iv = getPlane(pInputFrame, RGY_PLANE_V);
+            const auto ru = getPlane(pRefFrame, RGY_PLANE_U);
+            const auto rv = getPlane(pRefFrame, RGY_PLANE_V);
+            const auto usable = [&](const RGYFrameInfo &p) {
+                return p.width == u.width && p.height == u.height && p.ptr[0]
+                    && (((uintptr_t)p.ptr[0] | p.pitch[0]) & 3) == 0;
+            };
+            if (usable(u) && usable(v) && usable(iu) && usable(iv) && usable(ru) && usable(rv)) {
+                const dim3 block(RTGMC_SHIMMER_REPAIR_BLOCK_X, RTGMC_SHIMMER_REPAIR_BLOCK_Y);
+                const dim3 grid(divCeil(u.width, 4 * block.x), divCeil(u.height, block.y), 2);
+                const auto profile = prm.repairProfile;
+                if (!launchRtgmcShimmerRepairApplyU8(profile.thinRejectLevel, profile.restorePaddingLevel, grid, block, stream,
+                    u.ptr[0], u.pitch[0], iu.ptr[0], iu.pitch[0], ru.ptr[0], ru.pitch[0], u.width, u.height, 128, 255,
+                    { v.ptr[0], v.pitch[0], iv.ptr[0], iv.pitch[0], rv.ptr[0], rv.pitch[0] })) return RGY_ERR_INVALID_PARAM;
+                const auto err = err_to_rgy(cudaGetLastError());
+                if (err != RGY_ERR_NONE) return err;
+                break;
+            }
+        }
+
         RGYFrameInfo *correctionDelta = &m_frameBuf[RTGMC_SHIMMER_REPAIR_FRAME_DELTA]->frame;
         RGYFrameInfo *positiveCorrectionGate = &m_frameBuf[RTGMC_SHIMMER_REPAIR_FRAME_POS_GATE]->frame;
         RGYFrameInfo *negativeCorrectionGate = &m_frameBuf[RTGMC_SHIMMER_REPAIR_FRAME_NEG_GATE]->frame;

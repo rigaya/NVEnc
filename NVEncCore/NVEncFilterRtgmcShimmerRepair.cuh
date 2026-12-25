@@ -951,6 +951,40 @@ __global__ void kernel_rtgmc_shimmer_repair_apply_fused(
 }
 
 #if !defined(NVENC_RTGMC_SHIMMER_REPAIR_BUILD_FUSED)
+// 同じ座標の4画素がすべて一致すれば補正を省略する。端数は有効画素だけを扱う。
+template<int THIN_LEVEL, int PAD_LEVEL>
+__global__ void kernel_rtgmc_shimmer_repair_apply_uv_u8x4(
+    RtgmcRepairChromaPlane u, RtgmcRepairChromaPlane v, int width, int height) {
+    const int x = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+    const auto p = blockIdx.z ? v : u;
+    auto dst = p.dst + y * p.dstPitch + x;
+    const auto in = p.input + y * p.inputPitch + x;
+    const auto ref = p.reference + y * p.referencePitch + x;
+    const bool full = x + 4 <= width;
+    const uint32_t a = full ? *reinterpret_cast<const uint32_t *>(in) : 0;
+    const uint32_t b = full ? *reinterpret_cast<const uint32_t *>(ref) : 0;
+    uint32_t out = a;
+    if (!full || a != b) {
+        #pragma unroll 1
+        for (int i = 0; i < min(4, width - x); i++) {
+            const int shift = i * 8;
+            const int src = full ? ((a >> shift) & 255u) : in[i];
+            const int val = full ? ((b >> shift) & 255u) : ref[i];
+            int result = src;
+            if (src != val) {
+                const int diff = rtgmcRepairLimitedDelta<uint8_t, THIN_LEVEL, PAD_LEVEL>(
+                    p.input, p.inputPitch, p.reference, p.referencePitch, x + i, y, width, height, 128, 255);
+                result = clamp(src + diff - 128, 0, 255);
+            }
+            if (full) out = (out & ~(255u << shift)) | ((uint32_t)result << shift);
+            else dst[i] = (uint8_t)result;
+        }
+    }
+    if (full) *reinterpret_cast<uint32_t *>(dst) = out;
+}
+
 template<typename Type, int THIN_LEVEL, int PAD_LEVEL>
 static bool launchRtgmcShimmerRepairApplyByProfile(
     const int thinLevel, const int padLevel,
@@ -959,8 +993,16 @@ static bool launchRtgmcShimmerRepairApplyByProfile(
     const uint8_t *pInput, const int inputPitch,
     const uint8_t *pReference, const int referencePitch,
     const int width, const int height,
-    const int rangeHalf, const int maxVal) {
+    const int rangeHalf, const int maxVal, RtgmcRepairChromaPlane planeV) {
     if (thinLevel == THIN_LEVEL && padLevel == PAD_LEVEL) {
+        if constexpr (sizeof(Type) == 1) {
+            if (planeV.dst) {
+                const RtgmcRepairChromaPlane planeU = { pDst, dstPitch, pInput, inputPitch, pReference, referencePitch };
+                kernel_rtgmc_shimmer_repair_apply_uv_u8x4<THIN_LEVEL, PAD_LEVEL><<<gridSize, blockSize, 0, stream>>>(
+                    planeU, planeV, width, height);
+                return true;
+            }
+        }
         kernel_rtgmc_shimmer_repair_apply<Type, THIN_LEVEL, PAD_LEVEL><<<gridSize, blockSize, 0, stream>>>(
             pDst, dstPitch,
             pInput, inputPitch,
@@ -973,12 +1015,12 @@ static bool launchRtgmcShimmerRepairApplyByProfile(
         return launchRtgmcShimmerRepairApplyByProfile<Type, THIN_LEVEL, PAD_LEVEL + 1>(
             thinLevel, padLevel, gridSize, blockSize, stream,
             pDst, dstPitch, pInput, inputPitch, pReference, referencePitch,
-            width, height, rangeHalf, maxVal);
+            width, height, rangeHalf, maxVal, planeV);
     } else if constexpr (THIN_LEVEL < RGY_RTGMC_REPAIR_MAX_THIN_REJECT_LEVEL) {
         return launchRtgmcShimmerRepairApplyByProfile<Type, THIN_LEVEL + 1, RGY_RTGMC_REPAIR_MIN_RESTORE_PADDING_LEVEL>(
             thinLevel, padLevel, gridSize, blockSize, stream,
             pDst, dstPitch, pInput, inputPitch, pReference, referencePitch,
-            width, height, rangeHalf, maxVal);
+            width, height, rangeHalf, maxVal, planeV);
     } else {
         return false;
     }
@@ -1207,9 +1249,9 @@ bool NVENC_RTGMC_SHIMMER_REPAIR_COPY_LAUNCH_NAME(
 bool NVENC_RTGMC_SHIMMER_REPAIR_LAUNCH_NAME(
     const int thinLevel, const int padLevel, const dim3 gridSize, const dim3 blockSize, cudaStream_t stream,
     uint8_t *pDst, const int dstPitch, const uint8_t *pInput, const int inputPitch, const uint8_t *pReference, const int referencePitch,
-    const int width, const int height, const int rangeHalf, const int maxVal) {
+    const int width, const int height, const int rangeHalf, const int maxVal, RtgmcRepairChromaPlane planeV) {
     return launchRtgmcShimmerRepairApplyByProfile<NVENC_RTGMC_SHIMMER_REPAIR_TYPE, RGY_RTGMC_REPAIR_MIN_THIN_REJECT_LEVEL, RGY_RTGMC_REPAIR_MIN_RESTORE_PADDING_LEVEL>(
-        thinLevel, padLevel, gridSize, blockSize, stream, pDst, dstPitch, pInput, inputPitch, pReference, referencePitch, width, height, rangeHalf, maxVal);
+        thinLevel, padLevel, gridSize, blockSize, stream, pDst, dstPitch, pInput, inputPitch, pReference, referencePitch, width, height, rangeHalf, maxVal, planeV);
 }
 #else
 bool NVENC_RTGMC_SHIMMER_REPAIR_LAUNCH_NAME(
