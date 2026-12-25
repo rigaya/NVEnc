@@ -3990,7 +3990,7 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
     if (m_staticFlag->frame.csp == RGY_CSP_YV12) {
         auto sts = kfmWaitEvents(stream, sourceWaitEvents);
         if (sts != RGY_ERR_NONE) return sts;
-        sts = run_kfm_static_420(&m_staticFlag->frame, staticSources, &m_staticWorkFrames[0]->frame, &m_staticWorkFrames[4]->frame, stream);
+        sts = run_kfm_static_420(&m_staticFlag->frame, staticSources, stream);
         if (sts != RGY_ERR_UNSUPPORTED) {
             if (sts != RGY_ERR_NONE) return sts;
             sts = kfmRecordEvent(stream, &m_staticFlagCacheEvent);

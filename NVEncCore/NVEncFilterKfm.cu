@@ -780,38 +780,26 @@ __device__ __forceinline__ void kfm_static_apply(KfmCopyPlanes flag, int x, int 
     ((uchar4 *)(flag.ptr[2] + y * flag.pitch[2]))[x] = uv;
 }
 
-struct KfmStaticWork {
-    uint8_t *c, *d;
-    int cp, dp;
-
-    __device__ void store(int x, int y, KfmStaticRow r) const {
-        ((KfmStaticY *)(c + y * cp))[x] = r.combe;
-        ((KfmStaticY *)(d + y * dp))[x] = r.diff;
+// 上下各1行の色差に対応する判定値を共有し、中央14行だけを出力する。
+__global__ void kernel_kfm_static_all_420(KfmCopyPlanes flag, KfmStaticSources src, int w, int h) {
+    __shared__ KfmStaticRow rows[32][16];
+    const int lx = threadIdx.x, ly = threadIdx.y;
+    const int x = blockIdx.x * 16 + lx;
+    const int y = (int)blockIdx.y * 14 + ly - 1;
+    const int r = 2 * ly;
+    if (x < w) {
+        KfmStaticRow top, bottom;
+        kfm_static_rows(src, x, clamp(y, 0, h - 1), h, top, bottom);
+        rows[r][lx] = top;
+        rows[r + 1][lx] = bottom;
     }
-    __device__ KfmStaticRow load(int x, int y) const {
-        return { ((const KfmStaticY *)(c + y * cp))[x], ((const KfmStaticY *)(d + y * dp))[x] };
-    }
-};
-
-__global__ void kernel_kfm_static_combe_diff_merged_420(KfmStaticWork work, KfmStaticSources src, int w, int h) {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= w || y >= h) return;
-    KfmStaticRow top, bottom;
-    kfm_static_rows(src, x, y, h, top, bottom);
-    work.store(x, 2 * y, top);
-    work.store(x, 2 * y + 1, bottom);
+    __syncthreads();
+    if (x >= w || ly == 0 || ly == 15 || y >= h) return;
+    kfm_static_apply(flag, x, y, rows[y == 0 ? r : r - 1][lx], rows[r][lx],
+        rows[r + 1][lx], rows[y == h - 1 ? r + 1 : r + 2][lx]);
 }
 
-__global__ void kernel_kfm_static_extend_and_apply_420(KfmCopyPlanes flag, KfmStaticWork work, int w, int h) {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= w || y >= h) return;
-    kfm_static_apply(flag, x, y, work.load(x, max(2 * y - 1, 0)), work.load(x, 2 * y),
-        work.load(x, 2 * y + 1), work.load(x, min(2 * y + 2, 2 * h - 1)));
-}
-
-RGY_ERR run_kfm_static_420(RGYFrameInfo *flag, const RGYFrameInfo *const *frames, RGYFrameInfo *c, RGYFrameInfo *d, cudaStream_t stream) {
+RGY_ERR run_kfm_static_420(RGYFrameInfo *flag, const RGYFrameInfo *const *frames, cudaStream_t stream) {
     const int w = flag->width, h = flag->height;
     KfmCopyPlanes out;
     KfmStaticSources src;
@@ -819,13 +807,8 @@ RGY_ERR run_kfm_static_420(RGYFrameInfo *flag, const RGYFrameInfo *const *frames
     for (int i = 0; i < 7; i++) {
         if (!kfm_static_planes(src.frame[i], frames[i], w, h, 8)) return RGY_ERR_UNSUPPORTED;
     }
-    const KfmStaticWork work = { c->ptr[0], d->ptr[0], c->pitch[0], d->pitch[0] };
-    if (((uintptr_t)work.c | (uintptr_t)work.d | work.cp | work.dp) & 7) return RGY_ERR_UNSUPPORTED;
-    const dim3 block(32, 8), grid(divCeil(w / 8, 32), divCeil(h / 2, 8));
-    kernel_kfm_static_combe_diff_merged_420<<<grid, block, 0, stream>>>(work, src, w / 8, h / 2);
-    const auto sts = err_to_rgy(cudaGetLastError());
-    if (sts != RGY_ERR_NONE) return sts;
-    kernel_kfm_static_extend_and_apply_420<<<grid, block, 0, stream>>>(out, work, w / 8, h / 2);
+    const dim3 block(16, 16), grid(divCeil(w / 8, 16), divCeil(h / 2, 14));
+    kernel_kfm_static_all_420<<<grid, block, 0, stream>>>(out, src, w / 8, h / 2);
     return err_to_rgy(cudaGetLastError());
 }
 
