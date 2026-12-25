@@ -3961,6 +3961,7 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
         }
     }
 
+    const RGYFrameInfo *staticSources[7];
     std::array<int, 3> cacheKey = { sourceIndex, 0, 0 };
     std::vector<RGYCudaEvent> sourceWaitEvents = wait_events;
     for (int offset = -3; offset <= 3; offset++) {
@@ -3968,6 +3969,7 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
         if (!src || !src->frame || !src->frame->frame.ptr[0]) {
             return clearStaticFlag(stream, wait_events, event);
         }
+        staticSources[offset + 3] = &src->frame->frame;
         if (offset == -3) cacheKey[1] = src->sourceIndex;
         if (offset == 3) cacheKey[2] = src->sourceIndex;
         if (src->event.valid()) {
@@ -3985,6 +3987,20 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
     }
 
     const auto planes = RGY_CSP_PLANES[m_staticFlag->frame.csp];
+    if (m_staticFlag->frame.csp == RGY_CSP_YV12) {
+        auto sts = kfmWaitEvents(stream, sourceWaitEvents);
+        if (sts != RGY_ERR_NONE) return sts;
+        sts = run_kfm_static_420(&m_staticFlag->frame, staticSources, &m_staticWorkFrames[0]->frame, &m_staticWorkFrames[4]->frame, stream);
+        if (sts != RGY_ERR_UNSUPPORTED) {
+            if (sts != RGY_ERR_NONE) return sts;
+            sts = kfmRecordEvent(stream, &m_staticFlagCacheEvent);
+            if (sts != RGY_ERR_NONE) return sts;
+            m_staticFlagCacheKey = cacheKey;
+            m_staticFlagCacheValid = true;
+            if (event) *event = m_staticFlagCacheEvent;
+            return RGY_ERR_NONE;
+        }
+    }
     const auto runCalcCombe = [&](RGYFrameInfo *dstFrame, const RGYFrameInfo *srcFrame, const std::vector<RGYCudaEvent>& waits, RGYCudaEvent *outEvent) -> RGY_ERR {
         RGYCudaEvent prevEvent;
         for (int iplane = 0; iplane < planes; iplane++) {

@@ -664,6 +664,171 @@ __device__ int4 kfm_static_calc_combe4(
     return kfm_i4_abs(diff);
 }
 
+static bool kfm_static_planes(KfmCopyPlanes& out, const RGYFrameInfo *frame, int width, int height, int alignment) {
+    if (frame->csp != RGY_CSP_YV12 || frame->width != width || frame->height != height) return false;
+    for (int i = 0; i < 3; i++) {
+        const auto p = getPlane(frame, (RGY_PLANE)i);
+        if (!p.ptr[0] || p.pitch[0] < p.width || (((uintptr_t)p.ptr[0] | p.pitch[0]) & (alignment - 1))) return false;
+        out.ptr[i] = p.ptr[0];
+        out.pitch[i] = p.pitch[0];
+    }
+    return true;
+}
+
+struct KfmStaticSources {
+    KfmCopyPlanes frame[7];
+};
+
+struct alignas(8) KfmStaticY {
+    uchar4 v[2];
+};
+
+struct KfmStaticRow {
+    KfmStaticY combe, diff;
+};
+
+using KfmStaticVec = KfmVec4Traits<uint8_t>;
+
+__device__ __forceinline__ int4 kfm_static_diff4(uchar4 a, uchar4 b, uchar4 c, uchar4 d, uchar4 e, uchar4 f, uchar4 g) {
+    const int4 v0 = KfmStaticVec::to_int4(a);
+    const int4 v1 = KfmStaticVec::to_int4(b);
+    const int4 v2 = KfmStaticVec::to_int4(c);
+    const int4 v3 = KfmStaticVec::to_int4(d);
+    const int4 v4 = KfmStaticVec::to_int4(e);
+    const int4 v5 = KfmStaticVec::to_int4(f);
+    const int4 v6 = KfmStaticVec::to_int4(g);
+    const int4 lo = kfm_i4_min(v2, kfm_i4_min(v3, v4));
+    const int4 hi = kfm_i4_max(v2, kfm_i4_max(v3, v4));
+    const auto range = [&](int4 p, int4 q) {
+        return kfm_i4_sub(kfm_i4_max(hi, kfm_i4_max(p, q)), kfm_i4_min(lo, kfm_i4_min(p, q)));
+    };
+    return kfm_i4_min(range(v0, v1), kfm_i4_min(range(v1, v5), range(v5, v6)));
+}
+
+__device__ __forceinline__ int4 kfm_static_combe8(uchar4 a, uchar4 b, uchar4 c, uchar4 d, uchar4 e) {
+    return kfm_i4_shr(kfm_static_calc_combe4<uint8_t>(a, b, c, d, e), 2);
+}
+
+// 1スレッドで色差4画素と対応する輝度8×2画素を処理し、現フレームの読み込みを共有する。
+__device__ __forceinline__ void kfm_static_rows(const KfmStaticSources& src, int x, int y, int h, KfmStaticRow& top, KfmStaticRow& bottom) {
+    int4 uc = make_int4(0, 0, 0, 0), ud = uc;
+    #pragma unroll
+    for (int p = 1; p <= 2; p++) {
+        const auto load = [&](int i, int row) {
+            const auto& s = src.frame[i];
+            return ((const uchar4 *)(s.ptr[p] + row * s.pitch[p]))[x];
+        };
+        const auto cur = load(3, y);
+        uc = kfm_i4_max(uc, kfm_static_combe8(load(3, kfm_mirror_index(y - 2, h)), load(3, kfm_mirror_index(y - 1, h)),
+            cur, load(3, kfm_mirror_index(y + 1, h)), load(3, kfm_mirror_index(y + 2, h))));
+        ud = kfm_i4_max(ud, kfm_static_diff4(load(0, y), load(1, y), load(2, y), cur, load(4, y), load(5, y), load(6, y)));
+    }
+    const auto loadY = [&](int i, int row) {
+        const auto& s = src.frame[i];
+        return ((const KfmStaticY *)(s.ptr[0] + row * s.pitch[0]))[x];
+    };
+    KfmStaticY cur[6];
+    #pragma unroll
+    for (int j = 0; j < 6; j++) {
+        cur[j] = loadY(3, kfm_mirror_index(2 * y + j - 2, 2 * h));
+    }
+    #pragma unroll
+    for (int j = 0; j < 2; j++) {
+        auto& out = j ? bottom : top;
+        const int row = 2 * y + j;
+        #pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const auto expand = [&](int4 v) { return k ? make_int4(v.z, v.z, v.w, v.w) : make_int4(v.x, v.x, v.y, v.y); };
+            const auto c = kfm_static_combe8(cur[j].v[k], cur[j+1].v[k], cur[j+2].v[k], cur[j+3].v[k], cur[j+4].v[k]);
+            const auto d = kfm_static_diff4(loadY(0, row).v[k], loadY(1, row).v[k], loadY(2, row).v[k], cur[j+2].v[k],
+                loadY(4, row).v[k], loadY(5, row).v[k], loadY(6, row).v[k]);
+            out.combe.v[k] = KfmStaticVec::to_type4(kfm_i4_max(c, expand(uc)));
+            out.diff.v[k] = KfmStaticVec::to_type4(kfm_i4_max(d, expand(ud)));
+        }
+    }
+}
+
+__device__ __forceinline__ void kfm_static_apply(KfmCopyPlanes flag, int x, int y,
+    KfmStaticRow prev, KfmStaticRow top, KfmStaticRow bottom, KfmStaticRow next) {
+    KfmStaticY a, b;
+    #pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const int4 c = kfm_i4_max(KfmStaticVec::to_int4(top.combe.v[k]), KfmStaticVec::to_int4(bottom.combe.v[k]));
+        const int4 d = kfm_i4_max(KfmStaticVec::to_int4(top.diff.v[k]), KfmStaticVec::to_int4(bottom.diff.v[k]));
+        const auto apply = [&](KfmStaticRow neighbor) {
+            const int4 ec = kfm_i4_max(c, KfmStaticVec::to_int4(neighbor.combe.v[k]));
+            const int4 ed = kfm_i4_max(d, KfmStaticVec::to_int4(neighbor.diff.v[k]));
+            const auto coef = [](int cv, int dv) {
+                const float cf = clamp(cv * (1.0f / 30.0f) - 1.0f, -0.5f, 0.5f);
+                const float df = clamp(dv * (-1.0f / 15.0f) + 1.0f, -0.5f, 0.5f);
+                return (uint8_t)(max(cf + df, 0.0f) * 128.0f + 0.5f);
+            };
+            return make_uchar4(coef(ec.x, ed.x), coef(ec.y, ed.y), coef(ec.z, ed.z), coef(ec.w, ed.w));
+        };
+        a.v[k] = apply(prev);
+        b.v[k] = apply(next);
+    }
+    ((KfmStaticY *)(flag.ptr[0] + (2 * y) * flag.pitch[0]))[x] = a;
+    ((KfmStaticY *)(flag.ptr[0] + (2 * y + 1) * flag.pitch[0]))[x] = b;
+    const auto avg = [](uchar4 t, uchar4 u) {
+        return make_uchar2((t.x + t.y + u.x + u.y + 2) >> 2, (t.z + t.w + u.z + u.w + 2) >> 2);
+    };
+    const auto lo = avg(a.v[0], b.v[0]);
+    const auto hi = avg(a.v[1], b.v[1]);
+    const auto uv = make_uchar4(lo.x, lo.y, hi.x, hi.y);
+    ((uchar4 *)(flag.ptr[1] + y * flag.pitch[1]))[x] = uv;
+    ((uchar4 *)(flag.ptr[2] + y * flag.pitch[2]))[x] = uv;
+}
+
+struct KfmStaticWork {
+    uint8_t *c, *d;
+    int cp, dp;
+
+    __device__ void store(int x, int y, KfmStaticRow r) const {
+        ((KfmStaticY *)(c + y * cp))[x] = r.combe;
+        ((KfmStaticY *)(d + y * dp))[x] = r.diff;
+    }
+    __device__ KfmStaticRow load(int x, int y) const {
+        return { ((const KfmStaticY *)(c + y * cp))[x], ((const KfmStaticY *)(d + y * dp))[x] };
+    }
+};
+
+__global__ void kernel_kfm_static_combe_diff_merged_420(KfmStaticWork work, KfmStaticSources src, int w, int h) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    KfmStaticRow top, bottom;
+    kfm_static_rows(src, x, y, h, top, bottom);
+    work.store(x, 2 * y, top);
+    work.store(x, 2 * y + 1, bottom);
+}
+
+__global__ void kernel_kfm_static_extend_and_apply_420(KfmCopyPlanes flag, KfmStaticWork work, int w, int h) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    kfm_static_apply(flag, x, y, work.load(x, max(2 * y - 1, 0)), work.load(x, 2 * y),
+        work.load(x, 2 * y + 1), work.load(x, min(2 * y + 2, 2 * h - 1)));
+}
+
+RGY_ERR run_kfm_static_420(RGYFrameInfo *flag, const RGYFrameInfo *const *frames, RGYFrameInfo *c, RGYFrameInfo *d, cudaStream_t stream) {
+    const int w = flag->width, h = flag->height;
+    KfmCopyPlanes out;
+    KfmStaticSources src;
+    if (w < 8 || (w & 7) || h < 4 || (h & 1) || !kfm_static_planes(out, flag, w, h, 8)) return RGY_ERR_UNSUPPORTED;
+    for (int i = 0; i < 7; i++) {
+        if (!kfm_static_planes(src.frame[i], frames[i], w, h, 8)) return RGY_ERR_UNSUPPORTED;
+    }
+    const KfmStaticWork work = { c->ptr[0], d->ptr[0], c->pitch[0], d->pitch[0] };
+    if (((uintptr_t)work.c | (uintptr_t)work.d | work.cp | work.dp) & 7) return RGY_ERR_UNSUPPORTED;
+    const dim3 block(32, 8), grid(divCeil(w / 8, 32), divCeil(h / 2, 8));
+    kernel_kfm_static_combe_diff_merged_420<<<grid, block, 0, stream>>>(work, src, w / 8, h / 2);
+    const auto sts = err_to_rgy(cudaGetLastError());
+    if (sts != RGY_ERR_NONE) return sts;
+    kernel_kfm_static_extend_and_apply_420<<<grid, block, 0, stream>>>(out, work, w / 8, h / 2);
+    return err_to_rgy(cudaGetLastError());
+}
+
 template<typename Type>
 __global__ void kernel_kfm_zero(
     uint8_t *dst,

@@ -86,6 +86,7 @@ RGY_ERR run_kfm_analyze_count_cmflags_clean(
     uchar4 *clean, cudaStream_t stream);
 RGY_ERR run_kfm_clean_super_cached(RGYFrameInfo *dst, const uchar4 *first, const uchar4 *second, int parity, cudaStream_t stream);
 RGY_ERR run_kfm_zero_plane(RGYFrameInfo *pOutputFrame, cudaStream_t stream);
+RGY_ERR run_kfm_static_420(RGYFrameInfo *flag, const RGYFrameInfo *const *frames, RGYFrameInfo *c, RGYFrameInfo *d, cudaStream_t stream);
 RGY_ERR run_kfm_static_calc_combe_plane(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, int srcYOffset, cudaStream_t stream);
 RGY_ERR run_kfm_temporal_min_diff5_3_plane(
     RGYFrameInfo *pOutputFrame,
