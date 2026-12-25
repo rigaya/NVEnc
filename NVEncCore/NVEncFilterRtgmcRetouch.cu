@@ -837,6 +837,84 @@ __global__ void kernel_rtgmc_retouch_detail_boost_fused(
 }
 
 // 縦3画素から作るdetail_refをhalo込みで一度だけ求め、3x3二項平均で共有する。
+// 1ワープで左右4画素ずつを含めて読み、縦方向の補正結果だけを共有する。
+template<bool PRECISE, typename Store>
+__device__ __forceinline__ void rtgmcRetouchDetailTileU8x4(
+    const uint8_t *src, int srcPitch, int width, int height, float detailGain, Store store) {
+    __shared__ uint32_t detail[18][32];
+    const int lx = threadIdx.x, ly = threadIdx.y;
+    const int x = (int)blockIdx.x * 120 + (lx - 1) * 4;
+    const int y0 = blockIdx.y * 16;
+    const int start = ly * 4;
+    const auto load = [&](int y) {
+        const auto row = src + clamp(y, 0, height - 1) * srcPitch;
+        if (x >= 0 && x + 4 <= width) return *reinterpret_cast<const uint32_t *>(row + x);
+        uint32_t packed = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) packed |= (uint32_t)row[clamp(x + i, 0, width - 1)] << (8 * i);
+        return packed;
+    };
+    const auto adjust = [](uint32_t a, uint32_t b, uint32_t c) {
+        const uint32_t avg = __vavgu4(__vminu4(__vminu4(a, b), c), __vmaxu4(__vmaxu4(a, b), c));
+        if constexpr (PRECISE) {
+            // 各バイトは中央画素の方向へ1だけ動くため、隣のバイトへの桁上がりはない。
+            return avg + (__vcmpltu4(avg, b) & 0x01010101u) - (__vcmpgtu4(avg, b) & 0x01010101u);
+        }
+        return avg;
+    };
+    uint32_t saved[4];
+    uint32_t prev = load(y0 + start - 1), cur = load(y0 + start);
+    if (ly == 0) detail[0][lx] = adjust(load(y0 - 2), prev, cur);
+    #pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const uint32_t next = load(y0 + start + k + 1);
+        detail[start + k + 1][lx] = adjust(prev, cur, next);
+        saved[k] = cur;
+        prev = cur; cur = next;
+    }
+    if (ly == 3) detail[17][lx] = adjust(prev, cur, load(y0 + 17));
+    __syncthreads();
+    if (lx == 0 || lx == 31 || x >= width) return;
+    const auto horizontal = [&](int r) {
+        const uint32_t mid = detail[r][lx];
+        const uint32_t left = __byte_perm(detail[r][lx - 1], mid, 0x6543);
+        const uint32_t right = __byte_perm(mid, detail[r][lx + 1], 0x4321);
+        constexpr uint32_t mask = 0x00ff00ffu;
+        return make_uint2((left & mask) + 2 * (mid & mask) + (right & mask),
+            ((left >> 8) & mask) + 2 * ((mid >> 8) & mask) + ((right >> 8) & mask));
+    };
+    uint2 h0 = horizontal(start), h1 = horizontal(start + 1);
+    #pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int y = y0 + start + k;
+        if (y >= height) break;
+        const uint2 h2 = horizontal(start + k + 2);
+        const uint32_t even = h0.x + 2 * h1.x + h2.x, odd = h0.y + 2 * h1.y + h2.y;
+        uint32_t out = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int pix = (saved[k] >> (8 * i)) & 255;
+            const int sum = (((i & 1) ? odd : even) >> (16 * (i / 2))) & 65535;
+            const int blur = (x + i <= 0 || x + i >= width - 1 || y == 0 || y == height - 1)
+                ? (int)((detail[start + k + 1][lx] >> (8 * i)) & 255) : (sum + 8) >> 4;
+            const float value = (float)pix + (float)(pix - blur) * detailGain;
+            out |= (uint32_t)rtgmc_retouch_round_clamp(value, 255) << (8 * i);
+        }
+        store(x, y, out);
+        h0 = h1; h1 = h2;
+    }
+}
+
+template<bool PRECISE>
+__global__ void kernel_rtgmc_retouch_detail_boost_ref_blur_tile_u8x4(
+    uint8_t *dst, int dstPitch, const uint8_t *src, int srcPitch, int width, int height, float detailGain) {
+    rtgmcRetouchDetailTileU8x4<PRECISE>(src, srcPitch, width, height, detailGain, [&](int x, int y, uint32_t out) {
+        auto p = dst + y * dstPitch + x;
+        if (x + 4 <= width) *reinterpret_cast<uint32_t *>(p) = out;
+        else for (int i = 0; i < width - x; i++) p[i] = (uint8_t)(out >> (8 * i));
+    });
+}
+
 #define RTGMC_RETOUCH_TILE_W 64
 #define RTGMC_RETOUCH_TILE_H 16
 #define RTGMC_RETOUCH_TILE_LOCAL_Y 4
@@ -2273,6 +2351,19 @@ RGY_ERR NVEncFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const 
             return !(value && value[0] == '0' && value[1] == '\0');
         }();
         if (prm.rtgmc_retouch.smode == 2 && tileEnabled) {
+            if (bitdepth == 8 && (((uintptr_t)dstPlane.ptr[0] | (uintptr_t)srcPlane.ptr[0]
+                | dstPlane.pitch[0] | srcPlane.pitch[0]) & 3) == 0) {
+                const dim3 grid(divCeil(dstPlane.width, 120), divCeil(dstPlane.height, 16));
+                const dim3 block(32, 4);
+                if (prm.rtgmc_retouch.precise) {
+                    kernel_rtgmc_retouch_detail_boost_ref_blur_tile_u8x4<true><<<grid, block, 0, stream>>>(
+                        dstPlane.ptr[0], dstPlane.pitch[0], srcPlane.ptr[0], srcPlane.pitch[0], dstPlane.width, dstPlane.height, detailGain);
+                } else {
+                    kernel_rtgmc_retouch_detail_boost_ref_blur_tile_u8x4<false><<<grid, block, 0, stream>>>(
+                        dstPlane.ptr[0], dstPlane.pitch[0], srcPlane.ptr[0], srcPlane.pitch[0], dstPlane.width, dstPlane.height, detailGain);
+                }
+                return checkLaunch("kernel_rtgmc_retouch_detail_boost_ref_blur_tile_u8x4", iplane);
+            }
             kernelName = "kernel_rtgmc_retouch_detail_boost_ref_blur_tile";
             const dim3 tileBlock(RTGMC_RETOUCH_TILE_W, RTGMC_RETOUCH_TILE_LOCAL_Y);
             const dim3 tileGrid(divCeil(dstPlane.width, RTGMC_RETOUCH_TILE_W), divCeil(dstPlane.height, RTGMC_RETOUCH_TILE_H));
