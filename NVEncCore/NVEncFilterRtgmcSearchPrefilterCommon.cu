@@ -174,11 +174,20 @@ RGY_ERR launchRtgmcSearchPrefilterStabilizedSearchU16(
 
 
 
+RGY_ERR launchRtgmcSearchPrefilterScenechangeForward(
+    const RGYFrameInfo &prev2, const RGYFrameInfo &prev, const RGYFrameInfo &cur, const RGYFrameInfo &next, const RGYFrameInfo &next2,
+    uint32_t *partial, int groupCount, int smoothRadius, cudaStream_t stream) {
+    const auto launch = RGY_CSP_BIT_DEPTH[cur.csp] > 8 ? launchRtgmcSearchPrefilterScenechangeTyped<uint16_t, true>
+        : launchRtgmcSearchPrefilterScenechangeTyped<uint8_t, true>;
+    return launch(prev2, prev, cur, next, next2, partial, groupCount, smoothRadius, stream);
+}
+
 // 4方向を各256スレッドで集約し、部分和をCPUへ読み戻さずに判定する。
 __global__ void kernel_rtgmc_search_prefilter_scenechange_reduce_cuda(
-    uint32_t *state, const int groupCount, const uint64_t sceneThreshold, const int smoothRadius) {
+    uint32_t *state, const int groupCount, const uint64_t sceneThreshold, const int smoothRadius, uint32_t *history, int slot, bool forward) {
     const int lid = threadIdx.x;
-    const int direction = blockIdx.x;
+    // 前方だけを集約する場合、各ブロックの先頭で対応する過去の判定を転記する。
+    const int direction = forward ? 2 * blockIdx.x + 1 : blockIdx.x;
     __shared__ uint64_t sums[256];
     uint64_t sum = 0;
     if (smoothRadius >= 1 && (direction < 2 || smoothRadius >= 2)) {
@@ -194,12 +203,17 @@ __global__ void kernel_rtgmc_search_prefilter_scenechange_reduce_cuda(
     }
     if (lid == 0) {
         state[direction] = (smoothRadius >= 1 && (direction < 2 || smoothRadius >= 2) && sums[0] >= sceneThreshold) ? 1u : 0u;
+        if (history) history[4 * slot + direction] = state[direction];
+        if (forward) {
+            const int distance = direction == 1 ? 1 : 2;
+            state[direction - 1] = smoothRadius >= distance ? history[4 * ((slot + 4 - distance) & 3) + direction] : 0u;
+        }
     }
 }
 
 RGY_ERR launchRtgmcSearchPrefilterScenechangeReduce(uint32_t *state, const int groupCount,
-    const uint64_t sceneThreshold, const int smoothRadius, cudaStream_t stream) {
-    kernel_rtgmc_search_prefilter_scenechange_reduce_cuda<<<4, 256, 0, stream>>>(state, groupCount, sceneThreshold, smoothRadius);
+    const uint64_t sceneThreshold, const int smoothRadius, uint32_t *history, int slot, bool forward, cudaStream_t stream) {
+    kernel_rtgmc_search_prefilter_scenechange_reduce_cuda<<<forward ? 2 : 4, 256, 0, stream>>>(state, groupCount, sceneThreshold, smoothRadius, history, slot, forward);
     return err_to_rgy(cudaGetLastError());
 }
 

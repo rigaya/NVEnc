@@ -851,7 +851,7 @@ void NVEncFilterRtgmcSearchPrefilter::recycleSceneChangeBuffer(std::unique_ptr<C
     if (buf) m_sceneChangeBufferPool.push_back({ std::move(buf), readyEvent });
 }
 
-RGY_ERR NVEncFilterRtgmcSearchPrefilter::submitSceneChangePlane(PendingSceneChangePlane *pending,
+RGY_ERR NVEncFilterRtgmcSearchPrefilter::submitSceneChangePlane(PendingSceneChangePlane *pending, int currentFrame,
     const RGYFrameInfo *prev2, const RGYFrameInfo *prev, const RGYFrameInfo *cur, const RGYFrameInfo *next, const RGYFrameInfo *next2,
     const RGY_PLANE plane, const TCHAR *planeName, const int smoothRadius, cudaStream_t stream) {
     if (!pending) {
@@ -872,6 +872,29 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::submitSceneChangePlane(PendingSceneChan
         return sts;
     }
 
+    // 同じフレーム対の逆向きの判定を再利用する。CPU照合時は全方向の部分和が必要。
+    const char *check = std::getenv("RGY_RTGMC_SEARCH_SCENE_CHECK");
+    const bool enabled = (!check || check[0] == '0') && (plane == RGY_PLANE_Y || plane == RGY_PLANE_U || plane == RGY_PLANE_V);
+    auto& history = m_sceneHistory[plane == RGY_PLANE_Y ? 0 : (plane == RGY_PLANE_U ? 1 : 2)];
+    const int slot = currentFrame & 3;
+    const auto matches = [&](int distance, const RGYFrameInfo *ref) {
+        const auto& pair = history.pairs[(slot + 4 - distance) & 3];
+        return pair.index == currentFrame - distance && pair.radius >= distance
+            && pair.width == cur->width && pair.height == cur->height && pair.cur == ref->ptr[0]
+            && (distance == 1 ? pair.next : pair.next2) == cur->ptr[0];
+    };
+    const bool forward = enabled && matches(1, prev) && (smoothRadius < 2 || matches(2, prev2));
+    if (enabled && !history.flags) {
+        auto buf = std::make_unique<CUMemBuf>(16 * sizeof(uint32_t));
+        sts = buf->alloc();
+        if (sts != RGY_ERR_NONE) return sts;
+        history.flags = std::move(buf);
+    }
+    if (enabled && history.ready.valid()) {
+        sts = history.ready.waitOnStream(stream);
+        if (sts != RGY_ERR_NONE) return sts;
+    }
+    history.pairs[slot] = ScenePair{};
     const int groupCountX = divCeil(cur->width, RTGMC_SEARCH_PREFILTER_BLOCK_X * rtgmcScenePixels(*cur));
     const int groupCountY = divCeil(cur->height, RTGMC_SEARCH_PREFILTER_BLOCK_Y);
     const int groupCount = std::max(groupCountX * groupCountY, 1);
@@ -886,16 +909,24 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::submitSceneChangePlane(PendingSceneChan
         const auto waitErr = pending->readyEvent.waitOnStream(stream);
         if (waitErr != RGY_ERR_NONE) return waitErr;
     }
-    auto err = rtgmcSearchPrefilterLaunchFuncs(*cur, smoothRadius)->scenechange(*prev2, *prev, *cur, *next, *next2,
+    const auto launch = forward ? launchRtgmcSearchPrefilterScenechangeForward
+        : rtgmcSearchPrefilterLaunchFuncs(*cur, smoothRadius)->scenechange;
+    auto err = launch(*prev2, *prev, *cur, *next, *next2,
         (uint32_t *)pending->partial->ptr, groupCount, smoothRadius, stream);
     if (err == RGY_ERR_NONE) {
         err = launchRtgmcSearchPrefilterScenechangeReduce((uint32_t *)pending->partial->ptr, groupCount,
-            pending->sceneThreshold, smoothRadius, stream);
+            pending->sceneThreshold, smoothRadius, enabled ? (uint32_t *)history.flags->ptr : nullptr, slot, forward, stream);
     }
     // 途中失敗時も、投入済みの部分和カーネルまでを保護する。
     RGYCudaEvent ready;
     ready.recordStream(stream);
     pending->readyEvent = ready;
+    if (enabled) {
+        history.ready = ready;
+        if (err == RGY_ERR_NONE) {
+            history.pairs[slot] = ScenePair{ currentFrame, cur->width, cur->height, smoothRadius, cur->ptr[0], next->ptr[0], next2->ptr[0] };
+        }
+    }
     if (err != RGY_ERR_NONE) {
         recycleSceneChangeBuffer(std::move(pending->partial), ready);
         return err;
@@ -1534,7 +1565,7 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::submitPendingSearchPrefilterFrame(const
     const auto planeNext = getPlane(next, RGY_PLANE_Y);
     const auto planeNext2 = getPlane(next2, RGY_PLANE_Y);
     PendingSceneChangePlane lumaScene;
-    auto err = submitSceneChangePlane(&lumaScene,
+    auto err = submitSceneChangePlane(&lumaScene, currentFrame,
         &planePrev2, &planePrev, &planeCur, &planeNext, &planeNext2,
         RGY_PLANE_Y, _T("Y"), prm->tr0, stream);
     if (err != RGY_ERR_NONE) {
@@ -1553,7 +1584,7 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::submitPendingSearchPrefilterFrame(const
             const auto planeNextC = getPlane(next, (RGY_PLANE)iplane);
             const auto planeNext2C = getPlane(next2, (RGY_PLANE)iplane);
             PendingSceneChangePlane chromaScene;
-            err = submitSceneChangePlane(&chromaScene,
+            err = submitSceneChangePlane(&chromaScene, currentFrame,
                 &planePrev2C, &planePrevC, &planeCurC, &planeNextC, &planeNext2C,
                 (RGY_PLANE)iplane, planeName.c_str(), prm->tr0, stream);
             if (err != RGY_ERR_NONE) {
@@ -1659,6 +1690,7 @@ RGY_ERR NVEncFilterRtgmcSearchPrefilter::run_filter(const RGYFrameInfo *pInputFr
 }
 
 void NVEncFilterRtgmcSearchPrefilter::resetTemporalState() {
+    for (auto& history : m_sceneHistory) history.pairs = {};
     // 未消費の判定バッファを完了イベント付きで回収する。
     clearPendingSearchPrefilterFrames();
     // NOTE: Keep the m_cacheFrames ring-buffer slots and their pooled GPU allocations intact.
@@ -1693,6 +1725,7 @@ void NVEncFilterRtgmcSearchPrefilter::close() {
     m_searchLumaDumpFrameCount = 0;
     m_searchLumaDumpMaxFrames = 0;
     m_buildOptions.clear();
+    m_sceneHistory = {};
     m_sceneChangeBufferPool.clear();
     if (m_searchLumaPool) {
         m_searchLumaPool->clear();

@@ -86,7 +86,8 @@ const NVEncRtgmcSearchPrefilterLaunchFuncs *getNVEncRtgmcSearchPrefilterU8TRP();
 const NVEncRtgmcSearchPrefilterLaunchFuncs *getNVEncRtgmcSearchPrefilterU16TR0();
 const NVEncRtgmcSearchPrefilterLaunchFuncs *getNVEncRtgmcSearchPrefilterU16TRP();
 
-RGY_ERR launchRtgmcSearchPrefilterScenechangeReduce(uint32_t *state, int groupCount, uint64_t sceneThreshold, int smoothRadius, cudaStream_t stream);
+RGY_ERR launchRtgmcSearchPrefilterScenechangeReduce(uint32_t *state, int groupCount, uint64_t sceneThreshold, int smoothRadius, uint32_t *history, int slot, bool forward, cudaStream_t stream);
+RGY_ERR launchRtgmcSearchPrefilterScenechangeForward(const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, uint32_t *, int, int, cudaStream_t);
 RGY_ERR launchRtgmcSearchPrefilterScenechangeU8(const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, uint32_t *, int, int, cudaStream_t);
 RGY_ERR launchRtgmcSearchPrefilterScenechangeU16(const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, uint32_t *, int, int, cudaStream_t);
 RGY_ERR launchRtgmcSearchPrefilterRefine2TileU8(const RGYFrameInfo&, const RGYFrameInfo&, int, cudaStream_t);
@@ -463,7 +464,7 @@ __device__ __forceinline__ int rtgmc_search_prefilter_to_full_range(const int va
     return value;
 }
 
-template<typename TypePixel, bool farFrames>
+template<typename TypePixel, bool farFrames, bool forward = false>
 __global__ void kernel_rtgmc_search_prefilter_scenechange_cuda(
     const uint8_t *prev2, const uint8_t *prev, const uint8_t *cur, const uint8_t *next, const uint8_t *next2,
     const int src_pitch, uint32_t *partial, const int groupCount, const int width, const int height) {
@@ -491,22 +492,22 @@ __global__ void kernel_rtgmc_search_prefilter_scenechange_cuda(
             }
             return sum;
         };
-        diff[0] = sad(prev);
+        if constexpr (!forward) diff[0] = sad(prev);
         diff[1] = sad(next);
         if constexpr (farFrames) {
-            diff[2] = sad(prev2);
+            if constexpr (!forward) diff[2] = sad(prev2);
             diff[3] = sad(next2);
         }
     }
     #pragma unroll
-    for (int d = 0; d < (farFrames ? 4 : 2); d++) {
+    for (int d = forward ? 1 : 0; d < (farFrames ? 4 : 2); d += (forward ? 2 : 1)) {
         for (int offset = 16; offset > 0; offset >>= 1) diff[d] += __shfl_down_sync(0xffffffff, diff[d], offset);
         if (lane == 0) sums[d][warp] = diff[d];
     }
     __syncthreads();
     if (warp == 0) {
         #pragma unroll
-        for (int d = 0; d < (farFrames ? 4 : 2); d++) {
+        for (int d = forward ? 1 : 0; d < (farFrames ? 4 : 2); d += (forward ? 2 : 1)) {
             uint32_t sum = lane < warpCount ? sums[d][lane] : 0;
             for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xffffffff, sum, offset);
             if (lane == 0 && groupIndex < groupCount) partial[4 + groupIndex + groupCount * d] = sum;
@@ -1112,16 +1113,16 @@ static dim3 rtgmcSearchPrefilterGrid(const RGYFrameInfo &frame) {
     return dim3(divCeil(frame.width, RTGMC_SEARCH_PREFILTER_BLOCK_X), divCeil(frame.height, RTGMC_SEARCH_PREFILTER_BLOCK_Y));
 }
 
-template<typename TypePixel>
+template<typename TypePixel, bool forward = false>
 static RGY_ERR launchRtgmcSearchPrefilterScenechangeTyped(
     const RGYFrameInfo &prev2, const RGYFrameInfo &prev, const RGYFrameInfo &cur, const RGYFrameInfo &next, const RGYFrameInfo &next2,
     uint32_t *partial, const int groupCount, const int smoothRadius, cudaStream_t stream) {
     const auto block = rtgmcSearchPrefilterBlock();
     const dim3 grid(divCeil(cur.width, block.x * rtgmcScenePixels(cur)), divCeil(cur.height, block.y));
     if (smoothRadius >= 2) {
-        kernel_rtgmc_search_prefilter_scenechange_cuda<TypePixel, true><<<grid, block, 0, stream>>>(prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0], partial, groupCount, cur.width, cur.height);
+        kernel_rtgmc_search_prefilter_scenechange_cuda<TypePixel, true, forward><<<grid, block, 0, stream>>>(prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0], partial, groupCount, cur.width, cur.height);
     } else {
-        kernel_rtgmc_search_prefilter_scenechange_cuda<TypePixel, false><<<grid, block, 0, stream>>>(prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0], partial, groupCount, cur.width, cur.height);
+        kernel_rtgmc_search_prefilter_scenechange_cuda<TypePixel, false, forward><<<grid, block, 0, stream>>>(prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0], partial, groupCount, cur.width, cur.height);
     }
     return err_to_rgy(cudaGetLastError());
 }

@@ -245,6 +245,15 @@ protected:
         void recycle(CUFrameBuf *frame);
         void clear();
     };
+    struct ScenePair {
+        int index = -1, width = 0, height = 0, radius = 0;
+        const uint8_t *cur = nullptr, *next = nullptr, *next2 = nullptr;
+    };
+    struct SceneHistory {
+        std::array<ScenePair, 4> pairs = {};
+        std::unique_ptr<CUMemBuf> flags;
+        RGYCudaEvent ready;
+    };
     struct SceneChangeBufferEntry {
         std::unique_ptr<CUMemBuf> buffer;
         RGYCudaEvent readyEvent;
@@ -302,7 +311,7 @@ protected:
         const RGYFrameInfo *prev2, const RGYFrameInfo *prev, const RGYFrameInfo *cur, const RGYFrameInfo *next, const RGYFrameInfo *next2);
     std::unique_ptr<CUMemBuf> getSceneChangeBuffer(size_t requiredSize, RGYCudaEvent *readyEvent);
     void recycleSceneChangeBuffer(std::unique_ptr<CUMemBuf> &&buf, const RGYCudaEvent &readyEvent);
-    RGY_ERR submitSceneChangePlane(PendingSceneChangePlane *pending,
+    RGY_ERR submitSceneChangePlane(PendingSceneChangePlane *pending, int currentFrame,
         const RGYFrameInfo *prev2, const RGYFrameInfo *prev, const RGYFrameInfo *cur, const RGYFrameInfo *next, const RGYFrameInfo *next2,
         RGY_PLANE plane, const TCHAR *planeName, int smoothRadius, cudaStream_t stream);
     RGY_ERR checkSceneChangePlane(PendingSceneChangePlane *pending, int currentFrame, cudaStream_t stream);
@@ -325,6 +334,7 @@ protected:
     int drainFrameCount() const;
 
     std::array<std::shared_ptr<CUFrameBuf>, RTGMC_SEARCH_PREFILTER_CACHE_SIZE> m_cacheFrames;
+    std::array<SceneHistory, 3> m_sceneHistory;
     std::deque<SceneChangeBufferEntry> m_sceneChangeBufferPool;
     std::deque<PendingSearchPrefilterFrame> m_pendingSearchPrefilterFrames;
     std::array<SearchRefine1PlaneResources, 2> m_searchRefine1PlaneResources;
