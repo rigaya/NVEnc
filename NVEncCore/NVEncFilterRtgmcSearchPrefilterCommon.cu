@@ -100,7 +100,7 @@ RGY_ERR launchRtgmcSearchPrefilterRefine2TileU8(
     const RGYFrameInfo &motionGuide, const RGYFrameInfo &dst, const int fullRangeMode, cudaStream_t stream) {
     if ((((uintptr_t)motionGuide.ptr[0] | (uintptr_t)dst.ptr[0] | motionGuide.pitch[0] | dst.width) & 3) == 0
         && motionGuide.pitch[0] == dst.pitch[0]) {
-        constexpr int blockY = 4;
+        constexpr int blockY = 8;
         const dim3 block(32, blockY), grid(divCeil(dst.width, 120), divCeil(dst.height, 16));
         kernel_rtgmc_search_prefilter_refine2_tile_u8x4<blockY><<<grid, block, 0, stream>>>(
             motionGuide.ptr[0], motionGuide.pitch[0], dst.ptr[0], dst.width, dst.height, fullRangeMode);
