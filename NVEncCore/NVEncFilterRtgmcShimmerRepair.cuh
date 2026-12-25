@@ -1037,6 +1037,96 @@ static bool launchRtgmcShimmerRepairFusedByProfile(
 
 #if defined(NVENC_RTGMC_SHIMMER_REPAIR_KERNEL_ONLY)
 #if defined(NVENC_RTGMC_SHIMMER_REPAIR_BUILD_APPLY)
+// 32レーンで左右4画素ずつを含む128画素を読み、中央120画素を出力する。
+static __global__ void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
+    uint8_t *dst, int dstPitch, const uint8_t *input, int inputPitch,
+    const uint8_t *reference, int referencePitch, int width, int height) {
+    __shared__ uint32_t pos[22][32], neg[22][32];
+    __shared__ uint32_t upper[20][30], lower[20][30];
+    __shared__ uint32_t original[16][30], delta[16][30];
+    constexpr uint32_t bias = 0x80808080u;
+    const int lx = threadIdx.x, ly = threadIdx.y;
+    const int x = (int)blockIdx.x * 120 + (lx - 1) * 4;
+    const int y0 = blockIdx.y * 16;
+    const auto load = [&](const uint8_t *src, int pitch, int y) {
+        const auto row = src + clamp(y, 0, height - 1) * pitch;
+        if (x >= 0 && x + 4 <= width) return *reinterpret_cast<const uint32_t *>(row + x);
+        uint32_t v = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) v |= (uint32_t)row[clamp(x + i, 0, width - 1)] << (8 * i);
+        return v;
+    };
+    // 符号ビットを反転して符号付き飽和減算を行い、差分を128中心に戻す。
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    for (int r = ly * 6 - 4; r < min(ly * 6 + 6, 22); r++) {
+        const uint32_t in = load(input, inputPitch, y0 + r - 1);
+        const uint32_t ref = load(reference, referencePitch, y0 + r - 1);
+        const uint32_t e = __vsubss4(ref ^ bias, in ^ bias) ^ bias;
+        if (r >= ly * 6) {
+            pos[r][lx] = __vminu4(__vminu4(a, b), __vminu4(__vminu4(c, d), e));
+            neg[r][lx] = __vmaxu4(__vmaxu4(a, b), __vmaxu4(__vmaxu4(c, d), e));
+            if (lx > 0 && lx < 31 && r >= 1 && r <= 16) {
+                original[r - 1][lx - 1] = in;
+                delta[r - 1][lx - 1] = e;
+            }
+        }
+        a = b; b = c; c = d; d = e;
+    }
+    __syncthreads();
+
+    const int col = lx - 1;
+    if (lx > 0 && lx < 31) {
+        // 偶数列と奇数列を各16bitに広げて加算し、3行の合計後に丸める。
+        const auto horizontal = [&](const uint32_t *row) {
+            const uint32_t mid = row[lx];
+            const uint32_t left = __byte_perm(row[lx - 1], mid, 0x6543);
+            const uint32_t right = __byte_perm(mid, row[lx + 1], 0x4321);
+            constexpr uint32_t mask = 0x00ff00ffu;
+            return make_uint2((left & mask) + (mid & mask) + (right & mask),
+                ((left >> 8) & mask) + ((mid >> 8) & mask) + ((right >> 8) & mask));
+        };
+        const auto filter = [&](const uint32_t tile[][32], uint32_t out[][30], bool positive) {
+            uint2 h0 = horizontal(tile[ly * 5]), h1 = horizontal(tile[ly * 5 + 1]);
+            #pragma unroll
+            for (int r = ly * 5; r < ly * 5 + 5; r++) {
+                const uint2 h2 = horizontal(tile[r + 2]);
+                const uint32_t even = h0.x + h1.x + h2.x, odd = h0.y + h1.y + h2.y;
+                const int y = y0 + r - 2;
+                uint32_t mean = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const uint32_t sum = (((i & 1) ? odd : even) >> (16 * (i / 2))) & 65535u;
+                    const bool inside = x + i > 0 && x + i < width - 1 && y > 0 && y < height - 1;
+                    mean |= (inside ? (sum + 4) / 9 : (positive ? 255u : 0u)) << (8 * i);
+                }
+                const uint32_t center = tile[r + 1][lx];
+                out[r][col] = positive ? __vminu4(center, mean) : __vmaxu4(center, mean);
+                h0 = h1; h1 = h2;
+            }
+        };
+        filter(pos, upper, true);
+        filter(neg, lower, false);
+    }
+    __syncthreads();
+    if (lx == 0 || lx == 31 || x >= width) return;
+    #pragma unroll
+    for (int r = ly * 4; r < ly * 4 + 4; r++) {
+        if (y0 + r >= height) break;
+        uint32_t hi = bias, lo = bias;
+        #pragma unroll
+        for (int j = 0; j < 5; j++) {
+            hi = __vmaxu4(hi, upper[r + j][col]);
+            lo = __vminu4(lo, lower[r + j][col]);
+        }
+        const uint32_t diff = delta[r][col];
+        const uint32_t correction = (__vcmpgtu4(diff, bias) & (hi ^ bias)) | (__vcmpltu4(diff, bias) & (lo ^ bias));
+        const uint32_t result = __vaddss4(original[r][col] ^ bias, correction) ^ bias;
+        auto p = dst + (y0 + r) * dstPitch + x;
+        if (x + 4 <= width) *reinterpret_cast<uint32_t *>(p) = result;
+        else for (int i = 0; i < width - x; i++) p[i] = (uint8_t)(result >> (8 * i));
+    }
+}
+
 bool NVENC_RTGMC_SHIMMER_REPAIR_STAGED_LAUNCH_NAME(
     const dim3 gridSize, const dim3 stagedGridSize, const dim3 blockSize, cudaStream_t stream,
     uint8_t *pDst, const int dstPitch,
@@ -1061,6 +1151,15 @@ bool NVENC_RTGMC_SHIMMER_REPAIR_STAGED_LAUNCH_NAME(
         return !(value && value[0] == '0' && value[1] == '\0');
     }();
     if (!fused && tileEnabled) {
+        if constexpr (sizeof(NVENC_RTGMC_SHIMMER_REPAIR_TYPE) == 1) {
+            if (maxVal == 255 && (((uintptr_t)pDst | (uintptr_t)pInput | (uintptr_t)pReference
+                | dstPitch | inputPitch | referencePitch) & 3) == 0) {
+                const dim3 grid((width + 119) / 120, (height + 15) / 16);
+                kernel_rtgmc_shimmer_repair_staged_tile_u8x4<<<grid, dim3(32, 4), 0, stream>>>(
+                    pDst, dstPitch, pInput, inputPitch, pReference, referencePitch, width, height);
+                return true;
+            }
+        }
         const dim3 tileBlock(RTGMC_SHIMMER_REPAIR_TILE_W, RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y);
         const dim3 tileGrid((width + RTGMC_SHIMMER_REPAIR_TILE_W - 1) / RTGMC_SHIMMER_REPAIR_TILE_W,
             (height + RTGMC_SHIMMER_REPAIR_TILE_H - 1) / RTGMC_SHIMMER_REPAIR_TILE_H);
