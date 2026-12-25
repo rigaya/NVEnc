@@ -998,9 +998,7 @@ std::shared_ptr<CUFrameBuf> NVEncFilterKfm::SharedFramePool::acquire(const RGYFr
     for (auto& frame : m_pool) {
         if (frame && frame.use_count() == 1
             && matchesInfo(frame)) {
-            // KFM pool frames are never returned outside this filter; emitOutputFrame()
-            // copies them to the normal output ring first. All KFM users run on the
-            // filter stream, so stream ordering makes reuse safe without host sync.
+            // 外部へ渡した画像は出力リングでも保持し、参照がプールだけになってから再利用する。
             resetFrameState(frame->frame);
             return frame;
         }
@@ -1860,6 +1858,7 @@ RGY_ERR NVEncFilterKfm::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGY
     m_before60Lane.reset();
     m_after60Lane.reset();
     m_deint60IntermediateQueue.clear();
+    m_sharedOutputs.clear();
     m_outputBufferIndex = 0;
     setFilterInfo(prm->print());
     m_param = prm;
@@ -6339,6 +6338,16 @@ RGY_ERR NVEncFilterKfm::queueVfrOutputFrame(const RGYFrameInfo *pFrame, cudaStre
             AddMessage(RGY_LOG_ERROR, _T("KFM VFR出力バッファ枠%dは予約済みです。\n"), pending.outputFrameIndex);
             return RGY_ERR_INVALID_CALL;
         }
+        if (!m_sharedOutputs.empty()) {
+            auto& slot = m_sharedOutputs[pending.outputFrameIndex];
+            if (pFrame == &slot.info) {
+                pending.event = frameEvent;
+                nextOutputFrame();
+                m_pendingVfrOutputs.push_back(std::move(pending));
+                return RGY_ERR_NONE;
+            }
+            slot.owner.reset();
+        }
         // 完成画像を持つwork枠と予約済みoutput枠の所有権を交換する。
         // pending中は出力枠に画像を保持し、完了イベントもコピーせず引き継ぐ。
         const auto work = std::find_if(m_workFrameBuf.begin(), m_workFrameBuf.end(), [pFrame](const auto& frame) {
@@ -6389,7 +6398,8 @@ RGY_ERR NVEncFilterKfm::emitPendingVfrOutput(RGYFrameInfo **ppOutputFrames, int 
         if (pending.outputFrameIndex >= (int)m_frameBuf.size() || !m_frameBuf[pending.outputFrameIndex]) {
             return RGY_ERR_INVALID_CALL;
         }
-        auto outputFrame = &m_frameBuf[pending.outputFrameIndex]->frame;
+        auto outputFrame = !m_sharedOutputs.empty() && m_sharedOutputs[pending.outputFrameIndex].owner
+            ? &m_sharedOutputs[pending.outputFrameIndex].info : &m_frameBuf[pending.outputFrameIndex]->frame;
         return emitOutputFrame(outputFrame, ppOutputFrames, pOutputFrameNum, stream, pending.event, event, outputFrame);
     }
     if (!pending.frame || !pending.frame->frame.ptr[0]) {
@@ -8227,22 +8237,30 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                 if (sts != RGY_ERR_NONE) {
                     return sts;
                 }
-                const auto *deint60 = findDeint60Frame(outputTiming.start60, &copyWaitEvents);
-                if (!deint60 || !deint60->ptr[0]) {
+                const auto *entry = findCachedDeint60Frame(m_deint60Lane, outputTiming.start60, &copyWaitEvents);
+                if (!entry || !entry->frame || !entry->frame->frame.ptr[0]) {
                     break;
                 }
-                if (prm->kfm.ucf) {
-                    deint60 = selectUcfDecomb60Frame(outputTiming.start60, deint60, &copyWaitEvents);
+                if (prm->kfm.ucf && ucf60Plan.n60 >= 0 && ucf60Plan.lane != KFM_UCF_LANE_NONE) {
+                    const auto& lane = ucf60Plan.lane == KFM_UCF_LANE_BEFORE ? m_before60Lane : m_after60Lane;
+                    const auto *selected = findCachedDeint60Frame(lane, ucf60Plan.n60, &copyWaitEvents);
+                    if (selected && selected->frame && selected->frame->frame.ptr[0]) entry = selected;
                 }
-                out = nextWorkFrame();
-                if (!out) {
-                    return RGY_ERR_INVALID_CALL;
+                const auto *deint60 = &entry->frame->frame;
+                if (!m_nrFilter && !m_frameBuf.empty()) {
+                    if (m_sharedOutputs.empty()) m_sharedOutputs.resize(m_frameBuf.size());
+                    auto& slot = m_sharedOutputs[m_outputBufferIndex];
+                    slot.owner = entry->frame;
+                    slot.info = *deint60;
+                    out = &slot.info;
+                    outputEvent = entry->event;
+                } else {
+                    out = nextWorkFrame();
+                    if (!out) return RGY_ERR_INVALID_CALL;
+                    sts = copyFrameWithEvent(out, deint60, copyWaitEvents, &outputEvent, _T("deint60 output"));
+                    if (sts != RGY_ERR_NONE) return sts;
+                    copyFramePropWithoutRes(out, deint60);
                 }
-                sts = copyFrameWithEvent(out, deint60, copyWaitEvents, &outputEvent, _T("deint60 output"));
-                if (sts != RGY_ERR_NONE) {
-                    return sts;
-                }
-                copyFramePropWithoutRes(out, deint60);
             } else if (outputTiming.baseType == KFM_FRAME_30) {
                 if (!source || !source->frame || !source->frame->frame.ptr[0]) {
                     break;
@@ -9477,6 +9495,7 @@ void NVEncFilterKfm::close() {
     m_patchCombeBufferIndex = 0;
     m_stageDumpMaxFrames = 0;
     m_timecodeFrameIndex = 0;
+    m_sharedOutputs.clear();
     m_outputBufferIndex = 0;
     m_workBufferIndex = 0;
     m_workFrameBuf.clear();

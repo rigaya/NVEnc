@@ -870,6 +870,12 @@ protected:
     int m_patchCombeBufferIndex;
     int m_stageDumpMaxFrames;
     int m_timecodeFrameIndex;
+    // 出力リングと同じ期間だけ画像を保持し、時刻などの属性はキャッシュと分離する。
+    struct SharedOutput {
+        std::shared_ptr<CUFrameBuf> owner;
+        RGYFrameInfo info;
+    };
+    std::vector<SharedOutput> m_sharedOutputs;
     int m_outputBufferIndex;
     std::vector<std::unique_ptr<CUFrameBuf>> m_workFrameBuf;
     int m_workBufferIndex;
