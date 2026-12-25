@@ -726,14 +726,6 @@ RGY_ERR NVEncFilterRtgmcEdi::init(shared_ptr<NVEncFilterParam> pParam, shared_pt
             AddMessage(RGY_LOG_ERROR, _T("failed to allocate rtgmc-edi input source buffer: %s.\n"), get_err_mes(sts));
             return sts;
         }
-    } else if (prm->mode == VppRtgmcEdiMode::NNEDI3) {
-        m_bobSource.clear();
-        m_ediSource.clear();
-        sts = m_inputSource.alloc(prm->sourceFrameIn);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to allocate rtgmc-edi NNEDI source buffer: %s.\n"), get_err_mes(sts));
-            return sts;
-        }
     } else {
         m_bobSource.clear();
         m_ediSource.clear();
@@ -844,13 +836,8 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, cons
             chroma ? _T("chroma") : _T("main"));
         return RGY_ERR_INVALID_CALL;
     }
-    const int sourceIndex = m_inputSource.findIndexForOutputFrame(pBobInputFrame);
-    if (sourceIndex < 0) {
-        AddMessage(RGY_LOG_ERROR, _T("rtgmc-edi %s NNEDI adapter source frame is missing for Bob inputFrameId=%d.\n"),
-            chroma ? _T("chroma") : _T("main"), pBobInputFrame->inputFrameId);
-        return RGY_ERR_INVALID_CALL;
-    }
-    const auto *pNnediSourceFrame = &m_inputSource.get(sourceIndex)->frame;
+    // 上流が保持する元フレームを直接読み、2フィールド目は処理済み画像を再利用する。
+    const auto *pNnediSourceFrame = pSourceInputFrame;
     const FrameKey sourceKey(pNnediSourceFrame);
     if (!state.cacheValid || !state.cachedKey.matches(pNnediSourceFrame)) {
         RGYFrameInfo *nnediOut[2] = { nullptr, nullptr };
@@ -1021,6 +1008,51 @@ RGY_ERR NVEncFilterRtgmcEdi::runTemporalYadif(const RGYFrameInfo *pBobInputFrame
     return RGY_ERR_NONE;
 }
 
+struct EdiCopyPlane {
+    uint8_t *dst;
+    const uint8_t *src;
+    int dstPitch, srcPitch;
+};
+
+__global__ void kernel_rtgmc_nnedi_merge(EdiCopyPlane y, EdiCopyPlane u, EdiCopyPlane v, int width16, int height) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width16 || row >= height + height / 2) return;
+    const bool chroma = row >= height;
+    const bool right = chroma && x >= width16 / 2;
+    const auto plane = chroma ? (right ? v : u) : y;
+    const int col = x - (right ? width16 / 2 : 0);
+    const int iy = row - (chroma ? height : 0);
+    ((uint4 *)(plane.dst + iy * plane.dstPitch))[col] = ((const uint4 *)(plane.src + iy * plane.srcPitch))[col];
+}
+
+static RGY_ERR mergeNnediPlanes(RGYFrameInfo *dst, const RGYFrameInfo *y, const RGYFrameInfo *uv, cudaStream_t stream) {
+    const int planes = std::min(3, (int)RGY_CSP_PLANES[dst->csp]);
+    EdiCopyPlane copy[3] = {};
+    uintptr_t alignment = 0;
+    for (int i = 0; dst->csp == RGY_CSP_YV12 && i < planes; i++) {
+        const auto d = getPlane(dst, (RGY_PLANE)i);
+        const auto s = getPlane(i ? uv : y, (RGY_PLANE)i);
+        if (!d.ptr[0] || !s.ptr[0]) return RGY_ERR_INVALID_CALL;
+        copy[i] = { d.ptr[0], s.ptr[0], d.pitch[0], s.pitch[0] };
+        alignment |= (uintptr_t)d.ptr[0] | (uintptr_t)s.ptr[0] | d.pitch[0] | s.pitch[0];
+    }
+    if (dst->csp == RGY_CSP_YV12 && y->csp == dst->csp && uv->csp == dst->csp
+        && !(alignment & 15) && !(dst->width & 31) && !(dst->height & 1)) {
+        const dim3 grid(divCeil(dst->width / 16, 32), divCeil(dst->height * 3 / 2, 8));
+        kernel_rtgmc_nnedi_merge<<<grid, dim3(32, 8), 0, stream>>>(copy[0], copy[1], copy[2], dst->width / 16, dst->height);
+        return err_to_rgy(cudaGetLastError());
+    }
+    for (int i = 0; i < planes; i++) {
+        auto d = getPlane(dst, (RGY_PLANE)i);
+        const auto s = getPlane(i ? uv : y, (RGY_PLANE)i);
+        if (!d.ptr[0] || !s.ptr[0]) continue;
+        auto err = copyPlaneAsync(&d, &s, stream);
+        if (err != RGY_ERR_NONE) return err;
+    }
+    return RGY_ERR_NONE;
+}
+
 RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,
     RGYFrameInfo *pDirectOutputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
     cudaStream_t stream,
@@ -1034,21 +1066,6 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame,
         AddMessage(RGY_LOG_ERROR, _T("rtgmc-edi nnedi3 requires original source input frame.\n"));
         return RGY_ERR_INVALID_CALL;
     }
-    if (pSourceInputFrame && pSourceInputFrame->ptr[0]
-        && m_inputSource.findIndexByFrameIdentity(pSourceInputFrame) < 0) {
-        auto err = m_inputSource.add(pSourceInputFrame, stream, prm.chromaEdi == VppRtgmcChromaEdiMode::NNEDI3);
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to add rtgmc-edi NNEDI source frame: %s.\n"), get_err_mes(err));
-            return err;
-        }
-    }
-    const int sourceIndex = m_inputSource.findIndexForOutputFrame(pBobInputFrame);
-    if (sourceIndex < 0) {
-        AddMessage(RGY_LOG_ERROR, _T("rtgmc-edi NNEDI adapter source frame is missing for Bob inputFrameId=%d.\n"),
-            pBobInputFrame->inputFrameId);
-        return RGY_ERR_INVALID_CALL;
-    }
-
     const bool useDirectOutput = pDirectOutputFrame && pDirectOutputFrame->ptr[0]
         && !cmpFrameInfoCspResolution(pDirectOutputFrame, pBobInputFrame)
         && RGY_CSP_BIT_DEPTH[pDirectOutputFrame->csp] == RGY_CSP_BIT_DEPTH[pBobInputFrame->csp];
@@ -1069,43 +1086,8 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame,
         }
     }
 
-    auto dstY = getPlane(pOutFrameInfo, RGY_PLANE_Y);
-    const auto srcY = getPlane(mainFrame, RGY_PLANE_Y);
-    auto err = copyPlaneAsync(&dstY, &srcY, stream);
-    if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-edi NNEDI adapter luma output: %s.\n"), get_err_mes(err));
-        return err;
-    }
-
-    if (useChroma) {
-        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrameInfo->csp]);
-        for (int iplane = 1; iplane < chromaPlanes; iplane++) {
-            auto dstPlane = getPlane(pOutFrameInfo, (RGY_PLANE)iplane);
-            const auto srcPlane = getPlane(chromaFrame, (RGY_PLANE)iplane);
-            if (dstPlane.ptr[0] == nullptr || srcPlane.ptr[0] == nullptr) {
-                continue;
-            }
-            err = copyPlaneAsync(&dstPlane, &srcPlane, stream);
-            if (err != RGY_ERR_NONE) {
-                AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-edi NNEDI chroma plane %d: %s.\n"), iplane, get_err_mes(err));
-                return err;
-            }
-        }
-    } else {
-        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrameInfo->csp]);
-        for (int iplane = 1; iplane < chromaPlanes; iplane++) {
-            auto dstPlane = getPlane(pOutFrameInfo, (RGY_PLANE)iplane);
-            const auto srcPlane = getPlane(pBobInputFrame, (RGY_PLANE)iplane);
-            if (dstPlane.ptr[0] == nullptr || srcPlane.ptr[0] == nullptr) {
-                continue;
-            }
-            err = copyPlaneAsync(&dstPlane, &srcPlane, stream);
-            if (err != RGY_ERR_NONE) {
-                AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-edi bob chroma plane %d: %s.\n"), iplane, get_err_mes(err));
-                return err;
-            }
-        }
-    }
+    sts = mergeNnediPlanes(pOutFrameInfo, mainFrame, useChroma ? chromaFrame : pBobInputFrame, stream);
+    if (sts != RGY_ERR_NONE) return sts;
 
     m_nnediAdapterCopyEvent.reset();
     sts = recordCudaEvent(stream, &m_nnediAdapterCopyEvent);
