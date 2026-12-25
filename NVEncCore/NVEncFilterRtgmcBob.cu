@@ -142,6 +142,46 @@ __global__ void kernel_rtgmc_bob(
     }
 }
 
+struct BobPlane {
+    uint8_t *dst;
+    const uint8_t *src;
+    int dstPitch, srcPitch, width, height;
+};
+
+// Yの下に左右に並べたU/Vを配置し、保存行と補間行で同じ入力を共有する。
+__global__ void kernel_rtgmc_bob_yv12(BobPlane y, BobPlane u, BobPlane v, int parity) {
+    const int x = (blockIdx.x * blockDim.x + threadIdx.x) * 16;
+    const int row = (blockIdx.y * blockDim.y + threadIdx.y) * 2;
+    const bool chroma = row >= y.height;
+    const auto plane = chroma ? (x < u.width ? u : v) : y;
+    const int col = (x - (chroma && x >= u.width ? u.width : 0)) / 16;
+    const int pair = row - (chroma ? y.height : 0);
+    if (x >= y.width || pair >= plane.height) return;
+    const int copyY = pair + parity;
+    const int interpY = pair + 1 - parity;
+    const auto load = [&](int sy) { return ((const uint4 *)(plane.src + sy * plane.srcPitch))[col]; };
+    const uint4 saved = load(copyY);
+    ((uint4 *)(plane.dst + copyY * plane.dstPitch))[col] = saved;
+    const int last = plane.height / 2 - 1;
+    const float pos = clamp(0.5f * interpY - 0.5f * parity, 0.0f, (float)last);
+    const int first = max(0, min((int)(pos + 2.0f), last) - 3);
+    float sums[16] = {};
+    float weights = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < 4; t++) {
+        const int sy = parity + 2 * (first + t);
+        const uint4 val = sy == copyY ? saved : load(sy);
+        const float w = mitchell_netravali_weight(first + t - pos, 0.0f, 0.5f);
+        weights += w;
+        #pragma unroll
+        for (int i = 0; i < 16; i++) sums[i] += ((const uint8_t *)&val)[i] * w;
+    }
+    uint4 out;
+    #pragma unroll
+    for (int i = 0; i < 16; i++) ((uint8_t *)&out)[i] = (uint8_t)clamp((int)(sums[i] / weights + 0.5f), 0, 255);
+    ((uint4 *)(plane.dst + interpY * plane.dstPitch))[col] = out;
+}
+
 tstring NVEncFilterParamRtgmcBob::print() const {
     const TCHAR *orderStr = _T("auto");
     if (order == RGYRtgmcBobFieldOrder::TFF) {
@@ -244,6 +284,24 @@ bool NVEncFilterRtgmcBob::getInputTff(const RGYFrameInfo *frame) const {
 RGY_ERR NVEncFilterRtgmcBob::processFrame(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const int preservedParity,
     const int phaseQuarter,
     cudaStream_t stream) {
+    if (pInputFrame->csp == RGY_CSP_YV12 && pOutputFrame->csp == RGY_CSP_YV12
+        && pInputFrame->width % 32 == 0 && pInputFrame->height % 4 == 0 && pInputFrame->height >= 16
+        && phaseQuarter == 1 - 2 * preservedParity) {
+        BobPlane planes[3];
+        uintptr_t alignment = 0;
+        for (int i = 0; i < 3; i++) {
+            const auto src = getPlane(pInputFrame, (RGY_PLANE)i);
+            const auto dst = getPlane(pOutputFrame, (RGY_PLANE)i);
+            planes[i] = { dst.ptr[0], src.ptr[0], dst.pitch[0], src.pitch[0], src.width, src.height };
+            alignment |= (uintptr_t)src.ptr[0] | (uintptr_t)dst.ptr[0] | src.pitch[0] | dst.pitch[0];
+        }
+        if ((alignment & 15) == 0) {
+            const dim3 block(32, 4);
+            const dim3 grid(divCeil(planes[0].width, 16 * 32), divCeil(planes[0].height + planes[1].height, 8));
+            kernel_rtgmc_bob_yv12<<<grid, block, 0, stream>>>(planes[0], planes[1], planes[2], preservedParity);
+            return err_to_rgy(cudaGetLastError());
+        }
+    }
     const char *kernelName = "kernel_rtgmc_bob";
     const int planes = RGY_CSP_PLANES[pInputFrame->csp];
     for (int iplane = 0; iplane < planes; iplane++) {
