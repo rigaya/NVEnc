@@ -1241,6 +1241,47 @@ __global__ void kernel_rtgmc_retouch_gauss_soft_delta(
     rtgmc_retouch_write_pix<Type>(dst, ix, iy, dstPitch, (int)(clamp(clr, 0.0f, (float)maxVal) + 0.5f), maxVal);
 }
 
+struct RtgmcRetouchTemporalPlane {
+    uint8_t *dst;
+    int dstPitch;
+    const uint8_t *src;
+    int srcPitch;
+    const uint8_t *ref;
+    int refPitch;
+    const uint8_t *back;
+    int backPitch;
+    const uint8_t *forw;
+    int forwPitch;
+};
+
+// 色差2面の強調と時間方向の制限をまとめ、丸め後の強調結果をそのまま制限する。
+template<bool PRECISE>
+__global__ void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4(
+    RtgmcRetouchTemporalPlane u, RtgmcRetouchTemporalPlane v, int width, int height, float detailGain, int sovs) {
+    const auto p = blockIdx.z ? v : u;
+    const uint32_t margin = (uint32_t)sovs * 0x01010101u;
+    rtgmcRetouchDetailTileU8x4<PRECISE>(p.src, p.srcPitch, width, height, detailGain, [&](int x, int y, uint32_t boosted) {
+        const auto load = [&](const uint8_t *src, int pitch) {
+            const auto ptr = src + y * pitch + x;
+            if (x + 4 <= width) return *reinterpret_cast<const uint32_t *>(ptr);
+            uint32_t value = 0;
+            for (int i = 0; i < width - x; i++) value |= (uint32_t)ptr[i] << (8 * i);
+            return value;
+        };
+        const uint32_t ref = load(p.ref, p.refPitch);
+        uint32_t lo = ref, hi = ref;
+        if (p.back != p.ref || p.forw != p.ref || p.backPitch != p.refPitch || p.forwPitch != p.refPitch) {
+            const uint32_t back = load(p.back, p.backPitch), forw = load(p.forw, p.forwPitch);
+            lo = __vminu4(ref, __vminu4(back, forw));
+            hi = __vmaxu4(ref, __vmaxu4(back, forw));
+        }
+        const uint32_t result = __vminu4(__vmaxu4(boosted, __vsubus4(lo, margin)), __vaddus4(hi, margin));
+        auto dst = p.dst + y * p.dstPitch + x;
+        if (x + 4 <= width) *reinterpret_cast<uint32_t *>(dst) = result;
+        else for (int i = 0; i < width - x; i++) dst[i] = (uint8_t)(result >> (8 * i));
+    });
+}
+
 // 8bit時間方向リミット専用の4画素一括処理カーネル (出力はkernel_rtgmc_retouch_limitと完全一致)。
 __global__ void kernel_rtgmc_retouch_limit_temporal_u8x4(
     uint8_t *__restrict__ dst, const int dstPitch,
@@ -2339,6 +2380,10 @@ RGY_ERR NVEncFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const 
             maxVal);
         return checkLaunch(kernelName, iplane);
     };
+    static const bool tileEnabled = []() {
+        const auto value = std::getenv("NVENC_RTGMC_RETOUCH_DETAIL_TILE");
+        return !(value && value[0] == '0' && value[1] == '\0');
+    }();
     auto launchDetailBoostFused = [&](const RGYFrameInfo *dstFrame, const RGYFrameInfo *srcFrame, const int iplane,
         const std::vector<RGYCudaEvent> &wait) {
         const char *kernelName = "kernel_rtgmc_retouch_detail_boost_fused";
@@ -2346,10 +2391,6 @@ RGY_ERR NVEncFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const 
         if (err != RGY_ERR_NONE) return err;
         const auto dstPlane = getPlane(dstFrame, (RGY_PLANE)iplane);
         const auto srcPlane = getPlane(srcFrame, (RGY_PLANE)iplane);
-        static const bool tileEnabled = []() {
-            const auto value = std::getenv("NVENC_RTGMC_RETOUCH_DETAIL_TILE");
-            return !(value && value[0] == '0' && value[1] == '\0');
-        }();
         if (prm.rtgmc_retouch.smode == 2 && tileEnabled) {
             if (bitdepth == 8 && (((uintptr_t)dstPlane.ptr[0] | (uintptr_t)srcPlane.ptr[0]
                 | dstPlane.pitch[0] | srcPlane.pitch[0]) & 3) == 0) {
@@ -2577,6 +2618,52 @@ RGY_ERR NVEncFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const 
                 return err;
             }
             continue;
+        }
+
+        // 中間段のダンプと色差のインライン動き補償が不要な場合だけ融合できる。
+        if (iplane == 1 && planes == 3 && prm.processChroma && bitdepth == 8 && !disableFusion
+            && prm.rtgmc_retouch.smode == 2 && hasTemporalLimitFrames
+            && !(m_temporalLimitFrames.useInlineComp && m_temporalLimitFrames.inlineCompChroma)
+            && (prm.rtgmc_retouch.slmode == 2 || prm.rtgmc_retouch.slmode == 4)
+            && scaledSovs >= 0 && scaledSovs <= 255 && plan.nodes.size() == 2
+            && plan.nodes[0].kind == RtgmcRetouchNodeKind::DetailBoost
+            && plan.nodes[1].kind == RtgmcRetouchNodeKind::TemporalOvershootGuard && tileEnabled) {
+            const auto shape = getPlane(pOutputFrame, RGY_PLANE_U);
+            const auto usable = [&](const RGYFrameInfo &p) {
+                return p.ptr[0] && p.width == shape.width && p.height == shape.height
+                    && (((uintptr_t)p.ptr[0] | p.pitch[0]) & 3) == 0;
+            };
+            const auto prepare = [&](RGY_PLANE id, RtgmcRetouchTemporalPlane &plane) {
+                const auto dst = getPlane(pOutputFrame, id);
+                const auto src = getPlane(pInputFrame, id);
+                const auto ref = getPlane(refFrame, id);
+                const auto back = getPlane(motionBackFrame ? motionBackFrame : refFrame, id);
+                const auto forw = getPlane(motionForwFrame ? motionForwFrame : refFrame, id);
+                if (!usable(dst) || !usable(src) || !usable(ref) || !usable(back) || !usable(forw)) return false;
+                plane = { dst.ptr[0], dst.pitch[0], src.ptr[0], src.pitch[0], ref.ptr[0], ref.pitch[0],
+                    back.ptr[0], back.pitch[0], forw.ptr[0], forw.pitch[0] };
+                return true;
+            };
+            RtgmcRetouchTemporalPlane u, v;
+            if (prepare(RGY_PLANE_U, u) && prepare(RGY_PLANE_V, v)) {
+                const char *name = "kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4";
+                auto err = launchCommon(name, iplane, waitHere);
+                if (err != RGY_ERR_NONE) return err;
+                const dim3 grid(divCeil(shape.width, 120), divCeil(shape.height, 16), 2);
+                const dim3 block(32, 4);
+                if (prm.rtgmc_retouch.precise) {
+                    kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4<true><<<grid, block, 0, stream>>>(
+                        u, v, shape.width, shape.height, detailGain, scaledSovs);
+                } else {
+                    kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4<false><<<grid, block, 0, stream>>>(
+                        u, v, shape.width, shape.height, detailGain, scaledSovs);
+                }
+                err = checkLaunch(name, iplane);
+                if (err != RGY_ERR_NONE) return err;
+                err = rtgmcRetouchRecordEvent(stream, event);
+                if (err != RGY_ERR_NONE) return err;
+                break;
+            }
         }
 
         const RGYFrameInfo *curFrame = pInputFrame;
