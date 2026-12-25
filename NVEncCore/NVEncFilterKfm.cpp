@@ -1368,6 +1368,8 @@ RGY_ERR NVEncFilterKfm::initAnalyzer(const NVEncFilterParamKfm& prm) {
     m_after60Lane.reset();
     m_ucfNoiseCache.clear();
     m_pendingUcfNoiseResults.clear();
+    m_ucfPartials.reset();
+    m_ucfPartialsReady.reset();
     m_ucfNoiseResultBufPool.clear();
     m_ucfNoiseResultCache.clear();
     m_pendingUcfNoiseDump = KfmUcfNoiseDumpRecord();
@@ -6633,6 +6635,13 @@ RGY_ERR NVEncFilterKfm::analyzeUcfNoiseDebug(cudaStream_t stream) {
     return RGY_ERR_NONE;
 }
 
+RGY_ERR NVEncFilterKfm::KfmPendingUcfNoiseResult::Batch::readback(cudaStream_t stream) {
+    auto sts = err_to_rgy(cudaMemcpyAsync(buf->ptrHost, buf->ptrDevice, sizeof(RGYKFM::NoiseResult) * 2 * count, cudaMemcpyDeviceToHost, stream));
+    if (sts != RGY_ERR_NONE) return sts;
+    // CPUから参照するので、ストリームの記録だけではなく転送完了イベントを用意する。
+    return ready.recordSync(stream);
+}
+
 RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, const KfmCachedUcfNoise& noise1, const KfmCachedUcfNoise& noise2,
     const KfmCachedSource& source0, const KfmCachedSource& source1, cudaStream_t stream) {
     if ((!noise0.frame && !noise0.constantNoise) || (!noise1.frame && !noise1.constantNoise)
@@ -6681,11 +6690,23 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
                 capacity += divCeil(std::max(nw4, dw4), 128) * divCeil(std::max(n.height, height), 8);
             }
         }
-        pending.partialBuf = acquireUcfNoiseResultBuf(sizeof(RGYKFM::NoiseResult) * capacity);
-        pending.resultBuf = acquireUcfNoiseResultBuf(sizeof(RGYKFM::NoiseResult) * 2);
-        if (!pending.partialBuf || !pending.resultBuf) return RGY_ERR_MEMORY_ALLOC;
-        auto sts = kfmWaitEvents(stream, { noise0.event, noise1.event, noise2.event, source0.paddedEvent, source1.paddedEvent });
+        // 部分和は縮約後に不要になるので、同じストリーム内では直ちに使い回す。
+        auto sts = kfmWaitEvents(stream, { noise0.event, noise1.event, noise2.event, source0.paddedEvent, source1.paddedEvent, m_ucfPartialsReady });
         if (sts != RGY_ERR_NONE) return sts;
+        const auto bytes = sizeof(RGYKFM::NoiseResult) * capacity;
+        if (!m_ucfPartials || m_ucfPartials->nSize < bytes) {
+            m_ucfPartials = std::make_unique<CUMemBuf>(bytes);
+            sts = m_ucfPartials->alloc();
+            if (sts != RGY_ERR_NONE) return sts;
+        }
+        using Batch = KfmPendingUcfNoiseResult::Batch;
+        if (!m_pendingUcfNoiseResults.empty()) pending.batch = m_pendingUcfNoiseResults.back().batch;
+        if (!pending.batch || pending.batch->resolved || pending.batch->count == Batch::capacity) {
+            pending.batch = std::make_shared<Batch>();
+            pending.batch->buf = acquireUcfNoiseResultBuf(sizeof(RGYKFM::NoiseResult) * 2 * Batch::capacity);
+            if (!pending.batch->buf) return RGY_ERR_MEMORY_ALLOC;
+        }
+        auto& batch = *pending.batch;
         int offset = 0, lumaCount = 0;
         for (int i = 0; i < planes; i++) {
             const auto plane = (RGY_PLANE)i;
@@ -6699,19 +6720,24 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
             const int nw4 = (n0.width & 3) ? 0 : n0.width >> 2;
             const int dw4 = (d0.width & 3) ? 0 : d0.width >> 2;
             if (std::max(nw4, dw4) <= 0 || std::max(n0.height, height) <= 0) continue;
-            sts = run_kfm_ucf_analyze_fused((RGYKFM::NoiseResult *)pending.partialBuf->ptrDevice, offset, &n0, &n1, &n2, &d0, &d1, nw4, dw4, height, vpad, stream);
+            sts = run_kfm_ucf_analyze_fused((RGYKFM::NoiseResult *)m_ucfPartials->ptr, offset, &n0, &n1, &n2, &d0, &d1, nw4, dw4, height, vpad, stream);
             if (sts != RGY_ERR_NONE) return sts;
             offset += divCeil(std::max(nw4, dw4), 128) * divCeil(std::max(n0.height, height), 8);
             if (i == 0) lumaCount = offset;
         }
-        sts = run_kfm_ucf_reduce((RGYKFM::NoiseResult *)pending.resultBuf->ptrDevice, (const RGYKFM::NoiseResult *)pending.partialBuf->ptrDevice, lumaCount, offset - lumaCount, stream);
+        const int base = 2 * batch.count;
+        sts = run_kfm_ucf_reduce((RGYKFM::NoiseResult *)batch.buf->ptrDevice + base, (const RGYKFM::NoiseResult *)m_ucfPartials->ptr, lumaCount, offset - lumaCount, stream);
         if (sts != RGY_ERR_NONE) return sts;
-        pending.segments.push_back({0, 1, 0});
-        pending.segments.push_back({1, 1, 1});
-        sts = err_to_rgy(cudaMemcpyAsync(pending.resultBuf->ptrHost, pending.resultBuf->ptrDevice, sizeof(RGYKFM::NoiseResult) * 2, cudaMemcpyDeviceToHost, stream));
-        if (sts != RGY_ERR_NONE) return sts;
-        sts = kfmRecordEvent(stream, &pending.event);
-        if (sts != RGY_ERR_NONE) return sts;
+        m_ucfPartialsReady.recordStream(stream);
+        pending.segments.push_back({base, 1, 0});
+        pending.segments.push_back({base + 1, 1, 1});
+        // 満杯なら先行転送し、端数は最初に結果が必要になった時点でまとめて転送する。
+        if (++batch.count == Batch::capacity) {
+            sts = batch.readback(stream);
+            if (sts != RGY_ERR_NONE) return sts;
+        } else {
+            batch.ready.recordStream(stream);
+        }
         m_pendingUcfNoiseResults.push_back(std::move(pending));
         return RGY_ERR_NONE;
     }
@@ -6874,18 +6900,28 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
 }
 
 RGY_ERR NVEncFilterKfm::resolveUcfNoiseResult(KfmPendingUcfNoiseResult& pending, cudaStream_t stream) {
-    UNREFERENCED_PARAMETER(stream);
-    if (!pending.resultBuf) {
-        return RGY_ERR_NULL_PTR;
+    if (pending.batch && !pending.batch->resolved) {
+        auto& batch = *pending.batch;
+        if (!batch.ready()) {
+            auto sts = batch.ready.waitOnStream(stream);
+            if (sts != RGY_ERR_NONE) return sts;
+            sts = batch.readback(stream);
+            if (sts != RGY_ERR_NONE) return sts;
+        }
+        const auto sts = batch.ready.synchronize();
+        if (sts != RGY_ERR_NONE) return sts;
+        batch.resolved = true;
     }
-    if (pending.event() != nullptr) {
-        const auto waitSts = err_to_rgy(cudaEventSynchronize(pending.event()));
-        if (waitSts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM UCF noise result copy event: %s.\n"), get_err_mes(waitSts));
-            return waitSts;
+    const auto& buf = pending.batch ? pending.batch->buf : pending.resultBuf;
+    if (!buf) return RGY_ERR_NULL_PTR;
+    if (pending.event()) {
+        const auto sts = pending.event.synchronize();
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM UCF noise result copy event: %s.\n"), get_err_mes(sts));
+            return sts;
         }
     }
-    const auto *partials = reinterpret_cast<const RGYKFM::NoiseResult *>(pending.resultBuf->ptrHost);
+    const auto *partials = reinterpret_cast<const RGYKFM::NoiseResult *>(buf->ptrHost);
     if (!partials) {
         return RGY_ERR_NULL_PTR;
     }
@@ -6903,7 +6939,7 @@ RGY_ERR NVEncFilterKfm::resolveUcfNoiseResult(KfmPendingUcfNoiseResult& pending,
         }
     }
     pushUcfNoiseResultDump(pending.sourceIndex, results, pending.meta);
-    releaseUcfNoiseResultBuf(std::move(pending.partialBuf));
+    if (pending.batch && pending.batch.use_count() == 1) releaseUcfNoiseResultBuf(std::move(pending.batch->buf));
     releaseUcfNoiseResultBuf(std::move(pending.resultBuf));
     return RGY_ERR_NONE;
 }
@@ -9362,6 +9398,8 @@ void NVEncFilterKfm::close() {
         m_kfmFramePool->clear();
     }
     m_pendingUcfNoiseResults.clear();
+    m_ucfPartials.reset();
+    m_ucfPartialsReady.reset();
     m_ucfNoiseResultBufPool.clear();
     m_ucfNoiseResultCache.clear();
     m_pendingVfrOutputs.clear();

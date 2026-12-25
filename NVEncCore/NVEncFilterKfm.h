@@ -597,7 +597,15 @@ protected:
         };
         int sourceIndex;
         std::unique_ptr<CUMemBufPair> resultBuf;
-        std::unique_ptr<CUMemBufPair> partialBuf;
+        struct Batch {
+            RGY_ERR readback(cudaStream_t stream);
+            static constexpr int capacity = 16;
+            std::unique_ptr<CUMemBufPair> buf;
+            int count = 0;
+            bool resolved = false;
+            RGYCudaEvent ready;
+        };
+        std::shared_ptr<Batch> batch;
         std::vector<Segment> segments;
         RGYCudaEvent event;
         RGYKFM::UCFNoiseMeta meta;
@@ -780,6 +788,8 @@ protected:
     std::deque<KfmMainIntermediateGroup> m_deint60IntermediateQueue;
     std::deque<KfmCachedUcfNoise> m_ucfNoiseCache;
     std::deque<KfmPendingUcfNoiseResult> m_pendingUcfNoiseResults;
+    std::unique_ptr<CUMemBuf> m_ucfPartials;
+    RGYCudaEvent m_ucfPartialsReady;
     std::deque<std::unique_ptr<CUMemBufPair>> m_fmCountBufPool;
     std::deque<std::unique_ptr<CUMemBufPair>> m_ucfNoiseResultBufPool;
     std::deque<KfmUcfNoiseDumpRecord> m_ucfNoiseResultCache;
