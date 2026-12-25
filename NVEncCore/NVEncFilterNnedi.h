@@ -107,9 +107,9 @@ protected:
     RGY_ERR initParams(const std::shared_ptr<NVEncFilterParamNnedi> prm);
     bool getInputTff(const RGYFrameInfo *frame) const;
     void setDoubleRateTimestamp(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames) const;
-    RGY_ERR prepareFieldReference(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream);
-    RGY_ERR classifyPixelsAndSeedOutput(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream);
-    RGY_ERR resolveClassifiedPixels(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream);
+    RGY_ERR prepareFieldReference(const RGYFrameInfo *pInputFrame, int outputSlot, RGYFrameInfo *pOutputFrame, const RGYNnediFrameMap& frameMap, cudaStream_t stream);
+    RGY_ERR classifyPixelsAndSeedOutput(const RGYFrameInfo *pInputFrame, int outputSlot, RGYFrameInfo *pOutputFrame, const RGYNnediFrameMap& frameMap, cudaStream_t stream);
+    RGY_ERR resolveClassifiedPixels(const RGYFrameInfo *pInputFrame, int outputSlot, RGYFrameInfo *pOutputFrame, const RGYNnediFrameMap& frameMap, cudaStream_t stream);
 
     std::shared_ptr<const std::vector<uint8_t>> m_weights;
     RGYFilterNnediTransformedWeights m_transformedWeights;

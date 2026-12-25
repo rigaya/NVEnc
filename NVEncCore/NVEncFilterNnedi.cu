@@ -926,7 +926,7 @@ void NVEncFilterNnedi::setDoubleRateTimestamp(const RGYFrameInfo *pInputFrame, R
     ppOutputFrames[1]->inputFrameId = pInputFrame->inputFrameId;
 }
 
-RGY_ERR NVEncFilterNnedi::prepareFieldReference(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream) {
+RGY_ERR NVEncFilterNnedi::prepareFieldReference(const RGYFrameInfo *pInputFrame, int outputSlot, RGYFrameInfo *pOutputFrame, const RGYNnediFrameMap& frameMap, cudaStream_t stream) {
     if (outputSlot < 0 || outputSlot >= (int)m_frameBuf.size() || outputSlot >= (int)m_refBuf.size()) {
         return RGY_ERR_INVALID_PARAM;
     }
@@ -936,7 +936,6 @@ RGY_ERR NVEncFilterNnedi::prepareFieldReference(const RGYFrameInfo *pInputFrame,
         return RGY_ERR_INVALID_PARAM;
     }
     const bool doubleHeight = prm->nnedi.doubleHeight;
-    auto pOutputFrame = &m_frameBuf[outputSlot]->frame;
     const auto planes = RGY_CSP_PLANES[pInputFrame->csp];
     for (int iplane = 0; iplane < planes; iplane++) {
         if (!nnediPlaneEnabled(prm->nnedi, iplane)) {
@@ -966,7 +965,7 @@ RGY_ERR NVEncFilterNnedi::prepareFieldReference(const RGYFrameInfo *pInputFrame,
     return RGY_ERR_NONE;
 }
 
-RGY_ERR NVEncFilterNnedi::classifyPixelsAndSeedOutput(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream) {
+RGY_ERR NVEncFilterNnedi::classifyPixelsAndSeedOutput(const RGYFrameInfo *pInputFrame, int outputSlot, RGYFrameInfo *pOutputFrame, const RGYNnediFrameMap& frameMap, cudaStream_t stream) {
     if (!m_prescreenerWeightBuf || outputSlot < 0 || outputSlot >= (int)m_frameBuf.size() || outputSlot >= (int)m_refBuf.size()) {
         return RGY_ERR_INVALID_PARAM;
     }
@@ -975,7 +974,6 @@ RGY_ERR NVEncFilterNnedi::classifyPixelsAndSeedOutput(const RGYFrameInfo *pInput
     if (!prm) {
         return RGY_ERR_INVALID_PARAM;
     }
-    auto pOutputFrame = &m_frameBuf[outputSlot]->frame;
     const auto planes = RGY_CSP_PLANES[pInputFrame->csp];
     for (int iplane = 0; iplane < planes; iplane++) {
         if (!nnediPlaneEnabled(prm->nnedi, iplane)) {
@@ -1012,7 +1010,7 @@ RGY_ERR NVEncFilterNnedi::classifyPixelsAndSeedOutput(const RGYFrameInfo *pInput
     return RGY_ERR_NONE;
 }
 
-RGY_ERR NVEncFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream) {
+RGY_ERR NVEncFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFrame, int outputSlot, RGYFrameInfo *pOutputFrame, const RGYNnediFrameMap& frameMap, cudaStream_t stream) {
     if (!m_predictorWeightBuf || outputSlot < 0 || outputSlot >= (int)m_frameBuf.size() || outputSlot >= (int)m_refBuf.size()) {
         return RGY_ERR_INVALID_PARAM;
     }
@@ -1022,7 +1020,6 @@ RGY_ERR NVEncFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFram
         return RGY_ERR_INVALID_PARAM;
     }
 
-    auto pOutputFrame = &m_frameBuf[outputSlot]->frame;
     const auto planes = RGY_CSP_PLANES[pInputFrame->csp];
     for (int iplane = 0; iplane < planes; iplane++) {
         if (!nnediPlaneEnabled(prm->nnedi, iplane)) {
@@ -1087,6 +1084,7 @@ RGY_ERR NVEncFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFram
 
 RGY_ERR NVEncFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) {
     *pOutputFrameNum = 0;
+    auto firstOutput = ppOutputFrames[0];
     ppOutputFrames[0] = nullptr;
     ppOutputFrames[1] = nullptr;
     if (pInputFrame == nullptr || pInputFrame->ptr[0] == nullptr) {
@@ -1148,19 +1146,21 @@ RGY_ERR NVEncFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
         if (err != RGY_ERR_NONE) {
             return err;
         }
-        err = prepareFieldReference(pInputFrame, i, frameMap, stream);
+        // RTGMCの輝度専用経路だけ、先頭フィールドを指定先へ直接生成する。
+        auto pOut = i == 0 && prm->skipUnprocessedChromaCopy && firstOutput
+            ? firstOutput : &m_frameBuf[i]->frame;
+        err = prepareFieldReference(pInputFrame, i, pOut, frameMap, stream);
         if (err != RGY_ERR_NONE) {
             return err;
         }
-        err = classifyPixelsAndSeedOutput(pInputFrame, i, frameMap, stream);
+        err = classifyPixelsAndSeedOutput(pInputFrame, i, pOut, frameMap, stream);
         if (err != RGY_ERR_NONE) {
             return err;
         }
-        err = resolveClassifiedPixels(pInputFrame, i, frameMap, stream);
+        err = resolveClassifiedPixels(pInputFrame, i, pOut, frameMap, stream);
         if (err != RGY_ERR_NONE) {
             return err;
         }
-        auto pOut = &m_frameBuf[i]->frame;
         copyFramePropWithoutRes(pOut, pInputFrame);
         pOut->picstruct = RGY_PICSTRUCT_FRAME;
         ppOutputFrames[i] = pOut;

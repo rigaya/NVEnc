@@ -130,7 +130,7 @@ protected:
         const NVEncFilterParamRtgmcEdi &prm);
     RGY_ERR initNnediAdapterState(NnediAdapterState &state, const std::shared_ptr<NVEncFilterParamRtgmcEdi> &prm, const bool chroma);
     RGY_ERR runNnediAdapterState(NnediAdapterState &state, const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,
-        RGYFrameInfo **ppOutputFrame, const RGYFrameInfo **ppSelectedFrame,
+        RGYFrameInfo **ppOutputFrame, const RGYFrameInfo **ppSelectedFrame, RGYFrameInfo *direct,
         cudaStream_t stream,
         const NVEncFilterParamRtgmcEdi &prm, const bool chroma);
     RGY_ERR runNnediAdapter(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,

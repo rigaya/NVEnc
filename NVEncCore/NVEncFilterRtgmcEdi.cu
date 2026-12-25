@@ -813,7 +813,7 @@ RGY_ERR NVEncFilterRtgmcEdi::initNnediAdapterState(NnediAdapterState &state, con
 }
 
 RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,
-    RGYFrameInfo **ppOutputFrame, const RGYFrameInfo **ppSelectedFrame,
+    RGYFrameInfo **ppOutputFrame, const RGYFrameInfo **ppSelectedFrame, RGYFrameInfo *direct,
     cudaStream_t stream,
     const NVEncFilterParamRtgmcEdi &prm, const bool chroma) {
     UNREFERENCED_PARAMETER(prm);
@@ -839,8 +839,9 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, cons
     // 上流が保持する元フレームを直接読み、2フィールド目は処理済み画像を再利用する。
     const auto *pNnediSourceFrame = pSourceInputFrame;
     const FrameKey sourceKey(pNnediSourceFrame);
-    if (!state.cacheValid || !state.cachedKey.matches(pNnediSourceFrame)) {
-        RGYFrameInfo *nnediOut[2] = { nullptr, nullptr };
+    const bool first = FrameKey(pNnediSourceFrame).matchesFrameIdentity(pBobInputFrame);
+    if (!state.cacheValid || !state.cachedKey.matches(pNnediSourceFrame) || (first && !state.cachedFrames[0])) {
+        RGYFrameInfo *nnediOut[2] = { first && !state.outputCsp ? direct : nullptr, nullptr };
         int nnediOutNum = 0;
         auto sts = state.filter->filter(const_cast<RGYFrameInfo *>(pNnediSourceFrame), nnediOut, &nnediOutNum, stream);
         if (sts != RGY_ERR_NONE) {
@@ -889,6 +890,8 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, cons
         }
         return RGY_ERR_INVALID_CALL;
     }
+    // 呼び出し側の画像は次回まで保持しない。
+    if (selected == direct) state.cachedFrames[0] = nullptr;
     if (ppSelectedFrame) {
         *ppSelectedFrame = selected;
     }
@@ -1014,9 +1017,9 @@ struct EdiCopyPlane {
     int dstPitch, srcPitch;
 };
 
-__global__ void kernel_rtgmc_nnedi_merge(EdiCopyPlane y, EdiCopyPlane u, EdiCopyPlane v, int width16, int height) {
+__global__ void kernel_rtgmc_nnedi_merge(EdiCopyPlane y, EdiCopyPlane u, EdiCopyPlane v, int width16, int height, bool direct) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int row = blockIdx.y * blockDim.y + threadIdx.y;
+    const int row = blockIdx.y * blockDim.y + threadIdx.y + (direct ? height : 0);
     if (x >= width16 || row >= height + height / 2) return;
     const bool chroma = row >= height;
     const bool right = chroma && x >= width16 / 2;
@@ -1027,6 +1030,7 @@ __global__ void kernel_rtgmc_nnedi_merge(EdiCopyPlane y, EdiCopyPlane u, EdiCopy
 }
 
 static RGY_ERR mergeNnediPlanes(RGYFrameInfo *dst, const RGYFrameInfo *y, const RGYFrameInfo *uv, cudaStream_t stream) {
+    const bool direct = dst == y;
     const int planes = std::min(3, (int)RGY_CSP_PLANES[dst->csp]);
     EdiCopyPlane copy[3] = {};
     uintptr_t alignment = 0;
@@ -1039,11 +1043,11 @@ static RGY_ERR mergeNnediPlanes(RGYFrameInfo *dst, const RGYFrameInfo *y, const 
     }
     if (dst->csp == RGY_CSP_YV12 && y->csp == dst->csp && uv->csp == dst->csp
         && !(alignment & 15) && !(dst->width & 31) && !(dst->height & 1)) {
-        const dim3 grid(divCeil(dst->width / 16, 32), divCeil(dst->height * 3 / 2, 8));
-        kernel_rtgmc_nnedi_merge<<<grid, dim3(32, 8), 0, stream>>>(copy[0], copy[1], copy[2], dst->width / 16, dst->height);
+        const dim3 grid(divCeil(dst->width / 16, 32), divCeil(direct ? dst->height / 2 : dst->height * 3 / 2, 8));
+        kernel_rtgmc_nnedi_merge<<<grid, dim3(32, 8), 0, stream>>>(copy[0], copy[1], copy[2], dst->width / 16, dst->height, direct);
         return err_to_rgy(cudaGetLastError());
     }
-    for (int i = 0; i < planes; i++) {
+    for (int i = direct ? 1 : 0; i < planes; i++) {
         auto d = getPlane(dst, (RGY_PLANE)i);
         const auto s = getPlane(i ? uv : y, (RGY_PLANE)i);
         if (!d.ptr[0] || !s.ptr[0]) continue;
@@ -1072,7 +1076,7 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame,
     RGYFrameInfo *pOutFrameInfo = useDirectOutput ? pDirectOutputFrame : &m_frameBuf[0]->frame;
     RGYFrameInfo *mainFrame = nullptr;
     const RGYFrameInfo *mainSelected = nullptr;
-    auto sts = runNnediAdapterState(m_nnediStates[0], pBobInputFrame, pSourceInputFrame, &mainFrame, &mainSelected, stream, prm, false);
+    auto sts = runNnediAdapterState(m_nnediStates[0], pBobInputFrame, pSourceInputFrame, &mainFrame, &mainSelected, pOutFrameInfo, stream, prm, false);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
@@ -1080,7 +1084,7 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame,
     RGYFrameInfo *chromaFrame = nullptr;
     const bool useChroma = prm.chromaEdi == VppRtgmcChromaEdiMode::NNEDI3;
     if (useChroma) {
-        sts = runNnediAdapterState(m_nnediStates[1], pBobInputFrame, pSourceInputFrame, &chromaFrame, nullptr, stream, prm, true);
+        sts = runNnediAdapterState(m_nnediStates[1], pBobInputFrame, pSourceInputFrame, &chromaFrame, nullptr, nullptr, stream, prm, true);
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
