@@ -3198,7 +3198,7 @@ Non local meansを用いたノイズ除去フィルタ。Windowsでは64bit版�
   ```
 
 ### --vpp-bm3d [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
-ブロックマッチングと3次元協調フィルタリングによるBM3Dノイズ除去。ハードしきい値による基本推定の後、Wienerフィルタで最終推定を行う。12bit以下のplanar YUV形式に対応する。
+ブロックマッチングと3次元協調フィルタリングによるBM3Dノイズ除去。ハードしきい値による基本推定の後、Wienerフィルタで最終推定を行う。内部形式が8bitまたは16bitのplanar YUVに対応する。
 
 - **パラメータ**
   - profile=&lt;string&gt; (default=fast)

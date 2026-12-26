@@ -3138,7 +3138,7 @@ Non local means noise reduction filter. Only supported in 64bit binary.
   ```
 
 ### --vpp-bm3d [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
-BM3D denoising using block matching and collaborative 3D filtering. The filter runs a hard-threshold basic estimate followed by a Wiener final estimate. Planar YUV formats up to 12-bit are supported.
+BM3D denoising using block matching and collaborative 3D filtering. The filter runs a hard-threshold basic estimate followed by a Wiener final estimate. The filter supports planar YUV with 8-bit or 16-bit storage.
 
 - **Parameters**
   - profile=&lt;string&gt; (default=fast)  

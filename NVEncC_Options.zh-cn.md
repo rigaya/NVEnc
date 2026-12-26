@@ -3110,7 +3110,7 @@ Non Local Means（非局部均值）降噪滤镜。仅支持 64 位程序。
   ```
 
 ### --vpp-bm3d [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
-使用块匹配与协同三维滤波的 BM3D 降噪过滤器。先进行硬阈值 (hard-threshold) 处理的初步估计，再进行 Wiener 滤波的最终估计。支持最高 12bit 的平面 YUV 格式。
+使用块匹配与协同三维滤波的 BM3D 降噪过滤器。先进行硬阈值 (hard-threshold) 处理的初步估计，再进行 Wiener 滤波的最终估计。支持以 8 位或 16 位存储的平面 YUV 格式。
 
 - **参数**
   - profile=&lt;string&gt; (default=fast)  
