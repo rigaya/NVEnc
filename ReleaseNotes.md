@@ -1,5 +1,19 @@
 # NVEnc Release Notes
 
+## 9.45
+
+- Add [--vpp-mosquitonr](./NVEncC_Options.en.md#--vpp-mosquitonr-param1value1param2value2) to reduce mosquito noise around edges.
+- Use Tensor Cores by default in [--vpp-nnedi](./NVEncC_Options.en.md#--vpp-nnedi-param1value1param2value2) and add Turing (SM75) support for 8-bit input.
+- Optimize [--vpp-kfm](./NVEncC_Options.en.md#--vpp-kfm-param1value1param2value2) and reduce GPU buffer usage according to resolution and bit depth.
+- Optimize [--vpp-rtgmc](./NVEncC_Options.en.md#--vpp-rtgmc-param1value1).
+- Optimize [--vpp-degrain](./NVEncC_Options.en.md#--vpp-degrain-param1value1).
+- Optimize [--vpp-bm3d](./NVEncC_Options.en.md#--vpp-bm3d-param1value1param2value2).
+- Prefer the model-specific TensorRT runtime in [--vpp-nvvfx-denoise](./NVEncC_Options.en.md#--vpp-nvvfx-denoise-param1value1param2value2).
+- Improve parallel operation of VPP and NVENC. Add [--nvenc-thread](./NVEncC_Options.en.md#--nvenc-thread-auto01) to control the dedicated NVENC thread.
+- Fix a crash with [--data-copy](./NVEncC_Options.en.md#--data-copy-intstringintstring) when the input contains a tmcd track. ( #829 )
+- Fix overflow of near-maximum values when converting 16-bit to lower bit depth.
+- Fix a hang on encode thread shutdown when the input queue is full.
+
 ## 9.44
 
 - Add [--video-disp-rotation](./NVEncC_Options.en.md#--video-disp-rotation-autoclearint) to set display rotation metadata without rotating pixels. ( #825 )
