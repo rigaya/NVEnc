@@ -126,7 +126,7 @@ __global__ void kernel_resize_texture(uint8_t *__restrict__ pDst, const int dstP
         const float y = (float)iy + 0.5f;
 
         Type *ptr = (Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-        ptr[0] = (Type)(tex2D<float>(texObj, x * ratioX, y * ratioY) * (float)((1<<bit_depth)-1));
+        ptr[0] = (Type)(tex2D<float>(texObj, x * ratioX, y * ratioY) * (float)((1<<bit_depth)-1) + 0.5f);
     }
 }
 
@@ -377,7 +377,7 @@ __global__ void kernel_resize(uint8_t *__restrict__ pDst, const int dstPitch, co
         }
 
 		Type* ptr = (Type*)(pDst + iy * dstPitch + ix * sizeof(Type));
-		ptr[0] = (Type)clamp(clr / weightSum, 0.0f, (1 << bit_depth) - 0.1f);
+		ptr[0] = (Type)(clamp(clr / weightSum, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
     }
 }
 
@@ -582,7 +582,7 @@ __global__ void kernel_fsr1_easu(uint8_t *__restrict__ pDst, const int dstPitch,
     const float dered = fminf(mx4, fmaxf(mn4, pix));
     const float clamped = fsr_clamp(dered, 0.0f, 1.0f);
     auto ptr = (Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-    ptr[0] = (Type)(clamped * (float)((1 << bit_depth) - 1));
+    ptr[0] = (Type)(clamped * (float)((1 << bit_depth) - 1) + 0.5f);
 }
 
 template<typename Type, int bit_depth>
@@ -615,7 +615,7 @@ __global__ void kernel_fsr1_rcas(uint8_t *__restrict__ pDst, const int dstPitch,
 
     const float result = fsr_clamp(pix, 0.0f, 1.0f);
     auto ptr = (Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-    ptr[0] = (Type)(result * (float)((1 << bit_depth) - 1));
+    ptr[0] = (Type)(result * (float)((1 << bit_depth) - 1) + 0.5f);
 }
 
 template<typename Type, int bit_depth>
@@ -881,7 +881,7 @@ __global__ void kernel_resize_jinc(uint8_t *__restrict__ pDst, const int dstPitc
     }
     const float v = (wsum > 0.0f) ? (sum / wsum) : 0.0f;
     Type *ptr = (Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-    ptr[0] = (Type)clamp(v, 0.0f, (float)((1 << bit_depth) - 1) - 0.1f);
+    ptr[0] = (Type)(clamp(v, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
 }
 
 template<typename Type, int bit_depth, int radius>
