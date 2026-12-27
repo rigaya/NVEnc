@@ -646,7 +646,7 @@ RGY_ERR NVEncFilterDecimate::init(shared_ptr<NVEncFilterParam> pParam, shared_pt
         }
 
         const int max_value = (1 << RGY_CSP_BIT_DEPTH[prm->frameIn.csp]) - 1;
-        m_pathThrough &= (~(FILTER_PATHTHROUGH_TIMESTAMP));
+        m_pathThrough &= ~(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_DATA);
         m_threSceneChange = (int64_t)(((double)max_value * prm->frameIn.width * prm->frameIn.height * (double)prm->decimate.threSceneChange) / 100);
         m_threDuplicate = (int64_t)(((double)max_value * prm->decimate.blockX * prm->decimate.blockY * (double)prm->decimate.threDuplicate) / 100);
         m_frameLastDropped = -1;

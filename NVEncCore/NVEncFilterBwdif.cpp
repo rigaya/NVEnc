@@ -75,7 +75,7 @@ RGY_ERR NVEncFilterBwdif::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<R
     }
 
     prm->frameOut.picstruct = RGY_PICSTRUCT_FRAME;
-    m_pathThrough &= ~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_TIMESTAMP);
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
     if (prm->bwdif.isbob()) {
         prm->baseFps *= 2;
     }

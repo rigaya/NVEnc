@@ -395,8 +395,7 @@ RGY_ERR NVEncFilterOnnx::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RG
             return RGY_ERR_UNSUPPORTED;
         }
         m_io = OnnxIO::RGB;
-        m_pathThrough = (FILTER_PATHTHROUGH_FRAMEINFO)(m_pathThrough &
-            (~(uint32_t)(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS)));
+        m_pathThrough = FILTER_PATHTHROUGH_NONE;
     } else if (m_inC == 1 && m_outC == 1) m_io = OnnxIO::LumaSR;
     else if (m_inC == 2 && m_outC == 1) m_io = OnnxIO::GrayNoise;
     else if (m_inC == 3 && m_outC == 2) m_io = OnnxIO::Chroma;

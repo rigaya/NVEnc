@@ -228,7 +228,7 @@ RGY_ERR NVEncFilterRtgmcBob::init(shared_ptr<NVEncFilterParam> pParam, shared_pt
     }
 
     prm->frameOut.picstruct = RGY_PICSTRUCT_FRAME;
-    m_pathThrough &= ~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_TIMESTAMP);
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
     pParam->baseFps *= 2;
 
     auto prmPrev = std::dynamic_pointer_cast<NVEncFilterParamRtgmcBob>(m_param);

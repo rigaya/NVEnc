@@ -96,7 +96,7 @@ RGY_ERR NVEncFilterRff::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGY
         m_prevInputFlags = RGY_FRAME_FLAG_NONE;
     }
 
-    m_pathThrough &= (~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_TIMESTAMP));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
 
     setFilterInfo(pParam->print());
     m_param = pParam;
@@ -225,6 +225,7 @@ RGY_ERR NVEncFilterRff::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
             ppOutputFrames[1]->duration = input_duration - m_ptsOffset - ppOutputFrames[0]->duration;
             ppOutputFrames[1]->timestamp = ppOutputFrames[0]->timestamp + ppOutputFrames[0]->duration;
             ppOutputFrames[1]->inputFrameId = ppOutputFrames[0]->inputFrameId;
+            ppOutputFrames[1]->dataList = ppOutputFrames[0]->dataList;
             m_ptsOffset = 0;
 
             const auto log_mes_len = log_mes.length();

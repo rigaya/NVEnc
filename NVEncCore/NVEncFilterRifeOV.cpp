@@ -202,8 +202,7 @@ RGY_ERR NVEncFilterRifeOV::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<
     // Multi-out filter (1-in / multi-out): the framework's auto path-through for
     // timestamp / picstruct / flags only works for 1-in/1-out, so clear those bits;
     // run_filter stamps timestamp / duration / picstruct / inputFrameId per output.
-    m_pathThrough = (FILTER_PATHTHROUGH_FRAMEINFO)(m_pathThrough &
-        (~(uint32_t)(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS)));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
 
     m_fpsConv = prm->fps.is_valid() && prm->fps.n() > 0 && prm->fps.d() > 0;
     if (m_fpsConv) {
@@ -464,6 +463,7 @@ RGY_ERR NVEncFilterRifeOV::runCuda(const RGYFrameInfo *input, RGYFrameInfo **out
             : input->duration;
         outputs[0]->picstruct = input->picstruct;
         outputs[0]->inputFrameId = input->inputFrameId;
+        outputs[0]->dataList = input->dataList;
         *outputCount = 1;
         m_inIdx = 0;
         m_outIdx = 1;
@@ -474,6 +474,7 @@ RGY_ERR NVEncFilterRifeOV::runCuda(const RGYFrameInfo *input, RGYFrameInfo **out
             m_prevYuv->frame.duration = input->duration;
             m_prevYuv->frame.picstruct = input->picstruct;
             m_prevYuv->frame.inputFrameId = input->inputFrameId;
+            m_prevYuv->frame.dataList = input->dataList;
         }
         m_prevTimestamp = input->timestamp;
         m_prevDuration = input->duration;
@@ -512,6 +513,7 @@ RGY_ERR NVEncFilterRifeOV::runCuda(const RGYFrameInfo *input, RGYFrameInfo **out
             output->duration = outDuration;
             output->picstruct = input->picstruct;
             output->inputFrameId = input->inputFrameId;
+            output->dataList = input->dataList;
             outputs[k] = output;
         }
         *outputCount = nOut;
@@ -521,6 +523,7 @@ RGY_ERR NVEncFilterRifeOV::runCuda(const RGYFrameInfo *input, RGYFrameInfo **out
         m_prevYuv->frame.duration = input->duration;
         m_prevYuv->frame.picstruct = input->picstruct;
         m_prevYuv->frame.inputFrameId = input->inputFrameId;
+        m_prevYuv->frame.dataList = input->dataList;
         const auto cudaerr = cudaMemcpyAsync(m_inputDevice->ptr,
             (uint8_t *)m_inputDevice->ptr + 3 * planeBytes, 3 * planeBytes,
             cudaMemcpyDeviceToDevice, stream);
@@ -548,6 +551,7 @@ RGY_ERR NVEncFilterRifeOV::runCuda(const RGYFrameInfo *input, RGYFrameInfo **out
         output->duration = (spanDuration > 0) ? (spanDuration / m_multi) : input->duration;
         output->picstruct = input->picstruct;
         output->inputFrameId = input->inputFrameId;
+        output->dataList = input->dataList;
         outputs[k - 1] = output;
     }
     auto passthrough = &m_frameBuf[m_multi - 1]->frame;
@@ -557,6 +561,7 @@ RGY_ERR NVEncFilterRifeOV::runCuda(const RGYFrameInfo *input, RGYFrameInfo **out
     passthrough->duration = (spanDuration > 0) ? (spanDuration / m_multi) : input->duration;
     passthrough->picstruct = input->picstruct;
     passthrough->inputFrameId = input->inputFrameId;
+    passthrough->dataList = input->dataList;
     outputs[m_multi - 1] = passthrough;
     const auto cudaerr = cudaMemcpyAsync(m_inputDevice->ptr,
         (uint8_t *)m_inputDevice->ptr + 3 * planeBytes, 3 * planeBytes,
@@ -583,6 +588,7 @@ RGY_ERR NVEncFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
                 out->duration = (int64_t)((double)m_prevDuration * (double)m_ratioNum / (double)m_ratioDen + 0.5);
                 out->picstruct = m_prevYuv->frame.picstruct;
                 out->inputFrameId = m_prevYuv->frame.inputFrameId;
+                out->dataList = m_prevYuv->frame.dataList;
                 ppOutputFrames[0] = out;
                 *pOutputFrameNum = 1;
                 m_outIdx++;
@@ -618,6 +624,7 @@ RGY_ERR NVEncFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
             : pInputFrame->duration;
         ppOutputFrames[0]->picstruct = pInputFrame->picstruct;
         ppOutputFrames[0]->inputFrameId = pInputFrame->inputFrameId;
+        ppOutputFrames[0]->dataList = pInputFrame->dataList;
         *pOutputFrameNum = 1;
         m_inIdx = 0;
         m_outIdx = 1;
@@ -628,6 +635,7 @@ RGY_ERR NVEncFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
             m_prevYuv->frame.duration = pInputFrame->duration;
             m_prevYuv->frame.picstruct = pInputFrame->picstruct;
             m_prevYuv->frame.inputFrameId = pInputFrame->inputFrameId;
+            m_prevYuv->frame.dataList = pInputFrame->dataList;
         }
         m_prevRGB = m_currRGB;
         m_prevTimestamp = pInputFrame->timestamp;
@@ -661,6 +669,7 @@ RGY_ERR NVEncFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
             out->duration = outDur;
             out->picstruct = pInputFrame->picstruct;
             out->inputFrameId = pInputFrame->inputFrameId;
+            out->dataList = pInputFrame->dataList;
             ppOutputFrames[k] = out;
         }
         *pOutputFrameNum = nOut;
@@ -670,6 +679,7 @@ RGY_ERR NVEncFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
         m_prevYuv->frame.duration = pInputFrame->duration;
         m_prevYuv->frame.picstruct = pInputFrame->picstruct;
         m_prevYuv->frame.inputFrameId = pInputFrame->inputFrameId;
+        m_prevYuv->frame.dataList = pInputFrame->dataList;
         m_prevRGB.swap(m_currRGB);
         m_prevTimestamp = pInputFrame->timestamp;
         m_prevDuration = pInputFrame->duration;
@@ -688,6 +698,7 @@ RGY_ERR NVEncFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
         out->duration  = (spanDur > 0) ? (spanDur / m_multi) : pInputFrame->duration;
         out->picstruct = pInputFrame->picstruct;
         out->inputFrameId = pInputFrame->inputFrameId;
+        out->dataList = pInputFrame->dataList;
         ppOutputFrames[k - 1] = out;
     }
     // passthrough of the current frame (copied unchanged, no RGB round-trip).
@@ -698,6 +709,7 @@ RGY_ERR NVEncFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
     passthru->duration  = (spanDur > 0) ? (spanDur / m_multi) : pInputFrame->duration;
     passthru->picstruct = pInputFrame->picstruct;
     passthru->inputFrameId = pInputFrame->inputFrameId;
+    passthru->dataList = pInputFrame->dataList;
     ppOutputFrames[m_multi - 1] = passthru;
 
     *pOutputFrameNum = m_multi;

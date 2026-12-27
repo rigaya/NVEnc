@@ -359,7 +359,7 @@ RGY_ERR NVEncFilterYadif::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<R
     prmYadif->frameOut.picstruct = RGY_PICSTRUCT_FRAME;
     m_nFrame = 0;
     m_pts = 0;
-    m_pathThrough &= (~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_TIMESTAMP));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
     if (prmYadif->yadif.mode & VPP_YADIF_MODE_BOB) {
         prmYadif->baseFps *= 2;
     }

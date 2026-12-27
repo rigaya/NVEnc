@@ -294,8 +294,7 @@ RGY_ERR NVEncFilterOnnxDeint::init(shared_ptr<NVEncFilterParam> pParam, shared_p
     prm->frameOut.width = m_width;
     prm->frameOut.height = m_height;
     prm->frameOut.picstruct = RGY_PICSTRUCT_FRAME;
-    m_pathThrough = (FILTER_PATHTHROUGH_FRAMEINFO)(m_pathThrough &
-        (~(uint32_t)(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS)));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
     const int outputCount = (m_mode == VppOnnxDeintMode::Bob) ? 2 : 1;
     if (m_mode == VppOnnxDeintMode::Bob) {
         prm->baseFps *= 2;
