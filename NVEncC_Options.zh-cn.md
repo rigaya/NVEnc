@@ -3491,6 +3491,7 @@ npp dll可以在[这里](https://github.com/rigaya/NVEnc/releases/tag/8.01) (npp
       | mitchell       | Mitchell-Netravali 滤波器                                  |
       | catmull-rom    | Catmull-Rom 滤波器                                  |
       | hermite        | Hermite 滤波器                                             |
+      | gauss          | 高斯插值（半径4，p=2.0）                                  |
       | jinc36         | EWA Jinc 插值 (radius=3)                             |
       | jinc64         | EWA Jinc 插值 (radius=4)                             |
       | jinc144        | EWA Jinc 插值 (radius=6)                             |

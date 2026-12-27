@@ -3471,6 +3471,7 @@ nppc64_11.dll, nppif64_11.dll, nppig64_11.dllをNVEncC64と同じフォルダに
       | mitchell      | Mitchell-Netravali補間                      |
       | catmull-rom   | Catmull-Rom補間                             |
       | hermite       | Hermite補間                                 |
+      | gauss         | ガウス補間（半径4、p=2.0）                 |
       | jinc36        | EWA Jinc補間 (radius=3)                     |
       | jinc64        | EWA Jinc補間 (radius=4)                     |
       | jinc144       | EWA Jinc補間 (radius=6)                     |

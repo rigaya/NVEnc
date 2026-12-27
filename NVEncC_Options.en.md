@@ -3406,6 +3406,7 @@ Specify the resizing algorithm.
       | mitchell       | Mitchell-Netravali filter                                  |
       | catmull-rom    | Catmull-Rom filter                                         |
       | hermite        | Hermite filter                                             |
+      | gauss          | Gaussian interpolation (radius=4, p=2.0)                  |
       | jinc36         | EWA Jinc resampling (radius=3)                             |
       | jinc64         | EWA Jinc resampling (radius=4)                             |
       | jinc144        | EWA Jinc resampling (radius=6)                             |

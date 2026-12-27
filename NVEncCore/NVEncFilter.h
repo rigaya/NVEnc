@@ -186,6 +186,7 @@ public:
         case RGY_VPP_RESIZE_NEAREST:
         case RGY_VPP_RESIZE_BILINEAR:
         case RGY_VPP_RESIZE_BICUBIC:
+        case RGY_VPP_RESIZE_GAUSS:
         case RGY_VPP_RESIZE_SPLINE16:
         case RGY_VPP_RESIZE_SPLINE36:
         case RGY_VPP_RESIZE_SPLINE64:
@@ -213,6 +214,8 @@ protected:
     virtual void close() override;
 
     bool m_bInterlacedWarn;
+    struct ResizePlan;
+    std::unique_ptr<ResizePlan> m_resizePlan;
     std::unique_ptr<CUMemBuf> m_weightSpline;
     RGY_VPP_RESIZE_ALGO m_weightSplineAlgo;
     std::unique_ptr<CUFrameBuf> m_fsr1Easu;

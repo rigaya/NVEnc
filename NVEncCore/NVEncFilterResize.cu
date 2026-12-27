@@ -84,6 +84,7 @@ enum RESIZE_WEIGHT_TYPE {
     WEIGHT_BICUBIC_CATMULL_ROM, // tunable bicubic preset B=0,   C=1/2
     WEIGHT_BICUBIC_HERMITE,     // tunable bicubic preset B=0,   C=0
     WEIGHT_BILINEAR,
+    WEIGHT_GAUSS,
     WEIGHT_AREA
 };
 
@@ -243,7 +244,7 @@ template<int radius>
 __inline__ __device__
 float factor_lanczos(const float x) {
     if (fabs(x) >= (float)radius) return 0.0f;
-    if (x == 0.0f) return 1.0f;
+    if (fabsf(x) < 1.0e-4f) return 1.0f;
     return sinc(x) * sinc(x * (1.0f / radius));
 }
 
@@ -277,6 +278,7 @@ void __inline__ __device__ calc_weight(
         case WEIGHT_BICUBIC_CATMULL_ROM: weight = factor_bicubic<radius>(delta, 0.0f, 0.5f); break;
         case WEIGHT_BICUBIC_HERMITE:     weight = factor_bicubic<radius>(delta, 0.0f, 0.0f); break;
         case WEIGHT_BILINEAR: weight = factor_bilinear<radius>(delta); break;
+        case WEIGHT_GAUSS:    weight = fabsf(delta) <= radius ? exp2f(-0.2f * delta * delta) : 0.0f; break;
         case WEIGHT_AREA:     weight = factor_area(delta, ratioClamped); break;
         default:
             break;
@@ -757,6 +759,7 @@ static RGY_ERR resize_frame(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInp
     case RGY_VPP_RESIZE_BILINEAR: return resize_frame<Type, bit_depth, WEIGHT_BILINEAR, 1>(pOutputFrame, pInputFrame, pgFactor, stream);
     case RGY_VPP_RESIZE_AREA:     return resize_frame<Type, bit_depth, WEIGHT_AREA,     1>(pOutputFrame, pInputFrame, pgFactor, stream);
     case RGY_VPP_RESIZE_BICUBIC:  return resize_frame<Type, bit_depth, WEIGHT_BICUBIC,  2>(pOutputFrame, pInputFrame, pgFactor, stream);
+    case RGY_VPP_RESIZE_GAUSS:    return resize_frame<Type, bit_depth, WEIGHT_GAUSS,    4>(pOutputFrame, pInputFrame, pgFactor, stream);
     case RGY_VPP_RESIZE_SPLINE16: return resize_frame<Type, bit_depth, WEIGHT_SPLINE,   2>(pOutputFrame, pInputFrame, pgFactor, stream);
     case RGY_VPP_RESIZE_SPLINE36: return resize_frame<Type, bit_depth, WEIGHT_SPLINE,   3>(pOutputFrame, pInputFrame, pgFactor, stream);
     case RGY_VPP_RESIZE_SPLINE64: return resize_frame<Type, bit_depth, WEIGHT_SPLINE,   4>(pOutputFrame, pInputFrame, pgFactor, stream);
@@ -1256,6 +1259,185 @@ RGY_ERR NVEncFilterResize::resizeNppiYUV444(RGYFrameInfo *pOutputFrame, const RG
 #endif
 }
 
+// 各座標の入力開始位置を並べ、その後ろに正規化済み係数をtapごとに連続配置する。
+// 端では参照窓ごと内側へ移し、範囲外の係数をゼロにして端画素の重複を防ぐ。
+static void appendResizeWeights(std::vector<float>& table, int src, int dst, int radius, int taps,
+    const std::vector<float> *spline, bool gauss) {
+    const size_t base = table.size();
+    table.resize(base + (size_t)dst * (taps + 1));
+    const float ratio = (float)dst / src;
+    const float scale = std::min(ratio, 1.0f);
+    const float inv = 1.0f / ratio;
+    // Gaussは半径ちょうどの画素も含む。中心と半径を2*dst倍した整数で比較し、
+    // 縮小時に浮動小数点の丸めで片側の端だけが抜けるのを防ぐ。
+    const int64_t step = 2LL * dst;
+    const int64_t unit = 2LL * std::max(src, dst);
+    for (int i = 0; i < dst; i++) {
+        const float pos = (i + 0.5f) * inv;
+        const int64_t center = (2LL * i + 1) * src - dst;
+        const int start = gauss
+            ? (int)((std::max<int64_t>(0, center - radius * unit) + step - 1) / step)
+            : (int)std::floor(pos - 0.5f - radius / scale) + 1;
+        const int first = std::min(std::max(start, 0), src - taps);
+        table[base + i] = (float)first;
+        float sum = 0.0f;
+        for (int k = 0; k < taps; k++) {
+            const int64_t distance = std::abs((first + k) * step - center);
+            const float x = gauss ? (float)distance / (float)unit : std::abs((first + k + 0.5f - pos) * scale);
+            float w = 0.0f;
+            if (gauss) {
+                if (distance <= radius * unit) {
+                    w = std::exp2(-0.2f * x * x);
+                }
+            } else if (x < radius) {
+                if (spline) {
+                    const float *c = spline->data() + 4 * (int)x;
+                    w = c[3] + x * c[2] + x * x * c[1] + x * x * x * c[0];
+                } else {
+                    const double t = M_PI * x;
+                    w = x == 0.0f ? 1.0f : (float)((std::sin(t) / t) * (std::sin(t / radius) / (t / radius)));
+                }
+            }
+            table[base + (k + 1) * dst + i] = w;
+            sum += w;
+        }
+        for (int k = 0; k < taps; k++) {
+            table[base + (k + 1) * dst + i] /= sum;
+        }
+    }
+}
+
+// 縦の積和をブロック内で共有し、横方向まで一度に処理する。
+// 2倍拡大では出力行(2n-1, 2n)の参照開始位置が同じになるため、入力と横係数を共有できる。
+template<typename Type, int taps, bool pairRows>
+__global__ void kernel_resize_separable(uint8_t *__restrict__ dst, int dstPitch, int width, int height,
+    const uint8_t *__restrict__ src, int srcPitch, const float *__restrict__ weights, int tapsX, int tapsY, int tileWidth) {
+    extern __shared__ float tmp[];
+    const int tx = taps ? taps : tapsX;
+    const int ty = taps ? taps : tapsY;
+    const int first = blockIdx.x * tileWidth;
+    const int end = min(first + tileWidth, width);
+    const int base = (int)weights[first];
+    const int cols = (int)weights[end - 1] - base + tx;
+    const int row = (int)blockIdx.y;
+    const int y = pairRows ? max(2 * row - 1, 0) : row;
+    const int y2 = min(2 * row, height - 1);
+    const float *wy = weights + (tx + 1) * width;
+    const int firstY = (int)wy[y];
+    for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+        float a = 0.0f, b = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < ty; k++) {
+            const Type *line = (const Type *)(src + (size_t)(firstY + k) * srcPitch);
+            const float value = line[base + col];
+            a = fmaf(value, wy[(k + 1) * height + y], a);
+            if (pairRows) b = fmaf(value, wy[(k + 1) * height + y2], b);
+        }
+        tmp[col] = a;
+        if (pairRows) tmp[cols + col] = b;
+    }
+    __syncthreads();
+    for (int x = first + threadIdx.x; x < end; x += blockDim.x) {
+        const int offset = (int)weights[x] - base;
+        float a = 0.0f, b = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < tx; k++) {
+            const float weight = weights[(k + 1) * width + x];
+            a = fmaf(tmp[offset + k], weight, a);
+            if (pairRows) b = fmaf(tmp[cols + offset + k], weight, b);
+        }
+        constexpr float limit = (float)((1u << (sizeof(Type) * 8)) - 1);
+        ((Type *)(dst + (size_t)y * dstPitch))[x] = (Type)(clamp(a, 0.0f, limit) + 0.5f);
+        if (pairRows && y != y2) {
+            ((Type *)(dst + (size_t)y2 * dstPitch))[x] = (Type)(clamp(b, 0.0f, limit) + 0.5f);
+        }
+    }
+}
+
+struct NVEncFilterResize::ResizePlan {
+    struct Plane {
+        int tapsX, tapsY, tileWidth, span;
+        bool pairRows;
+        std::unique_ptr<CUMemBuf> weights;
+    };
+    std::vector<Plane> planes;
+
+    RGY_ERR init(const NVEncFilterParamResize& prm, int radius, const std::vector<float> *spline) {
+        const bool gauss = prm.interp == RGY_VPP_RESIZE_GAUSS;
+        const auto taps = [=](int src, int dst) {
+            const int64_t width = 2LL * radius * std::max(src, dst);
+            return (int)((width + (gauss ? dst : dst - 1)) / dst);
+        };
+        for (int i = 0; i < RGY_CSP_PLANES[prm.frameIn.csp]; i++) {
+            const auto in = getPlane(&prm.frameIn, (RGY_PLANE)i);
+            const auto out = getPlane(&prm.frameOut, (RGY_PLANE)i);
+            if (std::min(in.width, in.height) <= 0 || std::min(out.width, out.height) <= 0) {
+                return RGY_ERR_INVALID_PARAM;
+            }
+            Plane p = {};
+            p.tapsX = taps(in.width, out.width);
+            p.tapsY = taps(in.height, out.height);
+            // 極端な縮小や入力が参照窓より小さい場合は従来の直接畳み込みを使う。
+            if (std::max(p.tapsX, p.tapsY) > (gauss ? 64 : 24) || p.tapsX > in.width || p.tapsY > in.height) {
+                planes.clear();
+                return RGY_ERR_NONE;
+            }
+            p.pairRows = radius == 4 && RGY_CSP_BIT_DEPTH[out.csp] == 8
+                && out.width == 2 * in.width && out.height == 2 * in.height && prm.frameOut.height % 4 == 0;
+            // 最大8画素/スレッド。縮小時は1ブロックで参照する入力を約3072列までに抑える。
+            p.tileWidth = 256 * 8;
+            while (p.tileWidth > 256 && in.width > 3072 && (int64_t)p.tileWidth * in.width > 3072LL * out.width) {
+                p.tileWidth /= 2;
+            }
+            std::vector<float> table;
+            appendResizeWeights(table, in.width, out.width, radius, p.tapsX, spline, gauss);
+            appendResizeWeights(table, in.height, out.height, radius, p.tapsY, spline, gauss);
+            for (int x = 0; x < out.width; x += p.tileWidth) {
+                const int last = std::min(x + p.tileWidth, out.width) - 1;
+                p.span = std::max(p.span, (int)table[last] - (int)table[x] + p.tapsX);
+            }
+            p.weights = std::make_unique<CUMemBuf>(table.size() * sizeof(float));
+            auto err = p.weights->alloc();
+            if (err != RGY_ERR_NONE) return err;
+            err = err_to_rgy(cudaMemcpy(p.weights->ptr, table.data(), p.weights->nSize, cudaMemcpyHostToDevice));
+            if (err != RGY_ERR_NONE) return err;
+            planes.push_back(std::move(p));
+        }
+        return RGY_ERR_NONE;
+    }
+
+    template<typename Type>
+    RGY_ERR run(RGYFrameInfo *dst, const RGYFrameInfo *src, cudaStream_t stream) const {
+        for (int i = 0; i < (int)planes.size(); i++) {
+            const auto& p = planes[i];
+            const auto in = getPlane(src, (RGY_PLANE)i);
+            const auto out = getPlane(dst, (RGY_PLANE)i);
+            // 等方的な拡大と代表的な縮小率だけタップ数を定数化する。
+            auto kernel = kernel_resize_separable<Type, 0, false>;
+            if (p.tapsX == p.tapsY) {
+                switch (p.tapsX) {
+                case  4: kernel = kernel_resize_separable<Type, 4, false>; break;
+                case  6: kernel = kernel_resize_separable<Type, 6, false>; break;
+                case  8: kernel = p.pairRows ? kernel_resize_separable<Type, 8, true> : kernel_resize_separable<Type, 8, false>; break;
+                case  9: kernel = p.pairRows ? kernel_resize_separable<Type, 9, true> : kernel_resize_separable<Type, 9, false>; break;
+                case 12: kernel = kernel_resize_separable<Type, 12, false>; break;
+                case 13: kernel = kernel_resize_separable<Type, 13, false>; break;
+                case 16: kernel = kernel_resize_separable<Type, 16, false>; break;
+                case 17: kernel = kernel_resize_separable<Type, 17, false>; break;
+                }
+            }
+            const dim3 grid(divCeil(out.width, p.tileWidth), p.pairRows ? out.height / 2 + 1 : out.height);
+            const size_t bytes = p.span * sizeof(float) * (p.pairRows ? 2 : 1);
+            kernel<<<grid, 256, bytes, stream>>>(out.ptr[0], out.pitch[0], out.width, out.height,
+                in.ptr[0], in.pitch[0], (const float *)p.weights->ptr, p.tapsX, p.tapsY, p.tileWidth);
+            auto err = cudaGetLastError();
+            if (err != cudaSuccess) return err_to_rgy(err);
+        }
+        return RGY_ERR_NONE;
+    }
+};
+
+
 NVEncFilterResize::NVEncFilterResize() :
     m_bInterlacedWarn(false),
     m_weightSpline(),
@@ -1379,8 +1561,9 @@ RGY_ERR NVEncFilterResize::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<
         m_fsr1Easu.reset();
     }
 
-    if ((!m_weightSpline || m_weightSplineAlgo != resizeInterp)
-        && (resizeInterp == RGY_VPP_RESIZE_SPLINE16 || resizeInterp == RGY_VPP_RESIZE_SPLINE36 || resizeInterp == RGY_VPP_RESIZE_SPLINE64)) {
+    m_resizePlan.reset();
+    const std::vector<float> *weight = nullptr;
+    if (resizeInterp == RGY_VPP_RESIZE_SPLINE16 || resizeInterp == RGY_VPP_RESIZE_SPLINE36 || resizeInterp == RGY_VPP_RESIZE_SPLINE64) {
         static const auto SPLINE16_WEIGHT = std::vector<float>{
             1.0f,       -9.0f/5.0f,  -1.0f/5.0f, 1.0f,
             -1.0f/3.0f,  9.0f/5.0f, -46.0f/15.0f, 8.0f/5.0f
@@ -1396,7 +1579,6 @@ RGY_ERR NVEncFilterResize::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<
               6.0f/41.0f, -3564.0f/2911.0f,   9726.0f/2911.0f, -8604.0f/2911.0f,
              -1.0f/41.0f,   807.0f/2911.0f,  -3022.0f/2911.0f,  3720.0f/2911.0f
         };
-        const std::vector<float>* weight = nullptr;
         switch (resizeInterp) {
         case RGY_VPP_RESIZE_SPLINE16: weight = &SPLINE16_WEIGHT; break;
         case RGY_VPP_RESIZE_SPLINE36: weight = &SPLINE36_WEIGHT; break;
@@ -1406,6 +1588,26 @@ RGY_ERR NVEncFilterResize::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<
             return RGY_ERR_INVALID_PARAM;
         }
         }
+    }
+    int radius = 0;
+    switch (resizeInterp) {
+    case RGY_VPP_RESIZE_SPLINE16:
+    case RGY_VPP_RESIZE_LANCZOS2: radius = 2; break;
+    case RGY_VPP_RESIZE_SPLINE36:
+    case RGY_VPP_RESIZE_LANCZOS3: radius = 3; break;
+    case RGY_VPP_RESIZE_SPLINE64:
+    case RGY_VPP_RESIZE_LANCZOS4:
+    case RGY_VPP_RESIZE_GAUSS: radius = 4; break;
+    default: break;
+    }
+    if (radius && pResizeParam->frameIn.width > 0 && pResizeParam->frameIn.height > 0
+        && pResizeParam->frameIn.csp == pResizeParam->frameOut.csp) {
+        auto plan = std::make_unique<ResizePlan>();
+        sts = plan->init(*pResizeParam, radius, weight);
+        if (sts != RGY_ERR_NONE) return sts;
+        if (!plan->planes.empty()) m_resizePlan = std::move(plan);
+    }
+    if (weight && (!m_weightSpline || m_weightSplineAlgo != resizeInterp)) {
         m_weightSpline = std::unique_ptr<CUMemBuf>(new CUMemBuf(sizeof((*weight)[0]) * weight->size()));
         if (RGY_ERR_NONE != (sts = m_weightSpline->alloc())) {
             AddMessage(RGY_LOG_ERROR, _T("failed to allocate memory: %s.\n"), get_err_mes(sts));
@@ -1655,7 +1857,13 @@ RGY_ERR NVEncFilterResize::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
                 AddMessage(RGY_LOG_ERROR, _T("unsupported csp %s.\n"), RGY_CSP_NAMES[pInputFrame->csp]);
                 return RGY_ERR_UNSUPPORTED;
             }
-            if (resizeInterp == RGY_VPP_RESIZE_FSR1) {
+            // フィールド分離時など、係数を作成した寸法と異なる場合は直接畳み込みに戻す。
+            if (m_resizePlan && !cmpFrameInfoCspResolution(pInputFrame, &pResizeParam->frameIn)
+                && !cmpFrameInfoCspResolution(ppOutputFrames[0], &pResizeParam->frameOut)) {
+                sts = RGY_CSP_DATA_TYPE[pInputFrame->csp] == RGY_DATA_TYPE_U8
+                    ? m_resizePlan->run<uint8_t>(ppOutputFrames[0], pInputFrame, stream)
+                    : m_resizePlan->run<uint16_t>(ppOutputFrames[0], pInputFrame, stream);
+            } else if (resizeInterp == RGY_VPP_RESIZE_FSR1) {
                 if (!m_fsr1Easu) {
                     AddMessage(RGY_LOG_ERROR, _T("FSR intermediate buffer is not allocated.\n"));
                     return RGY_ERR_NULL_PTR;
@@ -1694,6 +1902,7 @@ void NVEncFilterResize::close() {
     m_frameBuf.clear();
     m_ngxVSR.reset();
     m_libplaceboResample.reset();
+    m_resizePlan.reset();
     m_weightSpline.reset();
     m_weightSplineAlgo = RGY_VPP_RESIZE_UNKNOWN;
     m_fsr1Easu.reset();
