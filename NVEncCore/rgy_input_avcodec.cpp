@@ -1430,20 +1430,38 @@ RGY_ERR RGYInputAvcodec::parseHDR10plusDOVIRpuHEVC(AVPacket *pkt, const bool hdr
         ptr += header_size;
         if (hdr10plus
             && nal_unit.type == NALU_HEVC_PREFIX_SEI
-            && ptr[0] == ((uint8_t)NALU_HEVC_PREFIX_SEI << 1)
-            && ptr[1] == 0x01
-            && ptr[2] == USER_DATA_REGISTERED_ITU_T_T35) {
-            ptr += 3;
-            const auto data_unnal = unnal(ptr, nal_unit.ptr + nal_unit.size - ptr);
-            ptr = data_unnal.data();
-            size_t size = 0;
-            while (*ptr == 0xff) {
-                size += *ptr++;
-            }
-            size += *ptr++;
-            auto sts = packMetadataToPacket(pkt, HDR10PLUS_METADATA_KEY, ptr, size);
-            if (sts != RGY_ERR_NONE) {
-                return sts;
+            && nal_unit.size > header_size + 2
+            && !nal_unit.nuh_layer_id) {
+            const auto data_unnal = unnal(ptr + 2, nal_unit.ptr + nal_unit.size - ptr - 2);
+            const uint8_t *sei = data_unnal.data();
+            const uint8_t *const sei_fin = sei + data_unnal.size();
+            const auto read_sei_value = [&sei, sei_fin]() {
+                size_t value = 0;
+                while (sei < sei_fin && *sei == 0xff) {
+                    value += *sei++;
+                }
+                if (sei < sei_fin) {
+                    value += *sei++;
+                }
+                return value;
+            };
+            //ひとつのNALに複数のSEI messageが入っていることがあるので、順に確認する
+            while (sei < sei_fin) {
+                const auto type = read_sei_value();
+                const auto size = read_sei_value();
+                if (size > (size_t)(sei_fin - sei)) {
+                    break;
+                }
+                //字幕などもITU-T T.35で格納されるので、HDR10+かどうかをヘッダで確認する (最後の1byteはバージョンなので比較しない)
+                if (type == USER_DATA_REGISTERED_ITU_T_T35
+                    && size > sizeof(av1_itut_t35_header_hdr10plus)
+                    && memcmp(sei, av1_itut_t35_header_hdr10plus, sizeof(av1_itut_t35_header_hdr10plus) - 1) == 0) {
+                    auto sts = packMetadataToPacket(pkt, HDR10PLUS_METADATA_KEY, sei, size);
+                    if (sts != RGY_ERR_NONE) {
+                        return sts;
+                    }
+                }
+                sei += size;
             }
         }
         if (doviRpu
