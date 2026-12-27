@@ -1447,6 +1447,10 @@ RGY_ERR RGYInputAvcodec::parseHDR10plusDOVIRpuHEVC(AVPacket *pkt, const bool hdr
             };
             //ひとつのNALに複数のSEI messageが入っていることがあるので、順に確認する
             while (sei < sei_fin) {
+                // 0x80はSEIの種別にもなるため、後続がすべて0の場合だけ終端とみなす
+                if (*sei == 0x80 && std::all_of(sei + 1, sei_fin, [](uint8_t b) { return b == 0; })) {
+                    break;
+                }
                 const auto type = read_sei_value();
                 const auto size = read_sei_value();
                 if (size > (size_t)(sei_fin - sei)) {
