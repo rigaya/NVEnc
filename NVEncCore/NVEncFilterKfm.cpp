@@ -5759,8 +5759,11 @@ RGY_ERR NVEncFilterKfm::getNrBase(int branch, int index, bool drain, cudaStream_
     }
     candidate->frame.picstruct = RGY_PICSTRUCT_FRAME;
     candidate->frame.flags = RGY_FRAME_FLAG_NONE;
-    // RTGMC等が付けたMVや探索画像を別の枝の解析へ持ち込まない。
-    candidate->frame.dataList.clear();
+    // 別の枝のMVや探索画像をNRへ持ち込まず、元映像の動的HDR情報だけを残す。
+    auto& dataList = candidate->frame.dataList;
+    dataList.erase(std::remove_if(dataList.begin(), dataList.end(), [](const auto& data) {
+        return !data || (data->dataType() != RGY_FRAME_DATA_HDR10PLUS && data->dataType() != RGY_FRAME_DATA_DOVIRPU);
+    }), dataList.end());
     candidate->frame.inputFrameId = index;
     if (branch == 0 && prm->kfm.rff) {
         candidate->frame.timestamp = rffFilmOffset(index);

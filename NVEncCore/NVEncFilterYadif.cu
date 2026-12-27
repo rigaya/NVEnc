@@ -427,6 +427,9 @@ RGY_ERR NVEncFilterYadif::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
         }
 
         const auto *const pSourceFrame = &m_source.get(m_nFrame)->frame;
+        for (int i = 0; i < *pOutputFrameNum; i++) {
+            ppOutputFrames[i]->dataList = pSourceFrame->dataList;
+        }
         pOutFrame->frame.flags = pSourceFrame->flags & (~(RGY_FRAME_FLAG_RFF | RGY_FRAME_FLAG_RFF_COPY | RGY_FRAME_FLAG_RFF_BFF | RGY_FRAME_FLAG_RFF_TFF));
 
         YadifTargetField targetField = YADIF_GEN_FIELD_UNKNOWN;

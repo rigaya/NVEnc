@@ -185,6 +185,10 @@ RGY_ERR NVEncFilterBwdif::generateOutput(int idx_prev, int idx_cur, int idx_next
     const bool bob = prm->bwdif.isbob();
     const RGYFrameInfo *curF = &m_cacheFrames[idx_cur].frame;
     const bool inputTff = getInputTff(curF);
+    m_frameBuf[0]->frame.dataList = curF->dataList;
+    if (bob) {
+        m_frameBuf[1]->frame.dataList = curF->dataList;
+    }
     const int firstFieldParity  = inputTff ? 1 : 0;
     const int secondFieldParity = inputTff ? 0 : 1;
 
