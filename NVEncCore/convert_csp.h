@@ -864,6 +864,7 @@ typedef struct ConvertCSP {
     RGY_SIMD simd;
 } ConvertCSP;
 
+const ConvertCSP *get_convert_csp_list(size_t& count);
 const ConvertCSP *get_convert_csp_func(RGY_CSP csp_from, RGY_CSP csp_to, bool uv_only, RGY_SIMD simd);
 funcConvertCSP get_copy_alpha_func(RGY_CSP csp_from, RGY_CSP csp_to);
 const TCHAR *get_simd_str(RGY_SIMD simd);

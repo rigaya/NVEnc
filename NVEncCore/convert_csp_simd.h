@@ -38,6 +38,7 @@
 #include <smmintrin.h> //イントリンシック命令 SSE4.1
 #endif
 #include "convert_csp.h"
+#include "convert_csp_simd_loop.h"
 #include "convert_const.h"
 #include <utility>
 
@@ -178,15 +179,15 @@ static void RGY_FORCEINLINE convert_yuy2_to_nv12_simd(void **dst, const void **s
     const int crop_right  = crop[2];
     const int crop_bottom = crop[3];
     const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    uint8_t *srcLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left;
+    uint8_t *srcLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src + 2 * crop_left;
     uint8_t *dstYLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *dstCLine = (uint8_t *)dst[1] + dst_y_pitch_byte * (y_range.start_dst >> 1);
     for (int y = 0; y < y_range.len; y += 2) {
-        uint8_t *p = srcLine;
-        uint8_t *pw = p + src_y_pitch_byte;
-        const int x_fin = width - crop_right - crop_left;
-        __m128i x0, x1, x3;
-        for (int x = 0; x < x_fin; x += 16, p += 32, pw += 32) {
+        const int pixels = width - crop_left - crop_right;
+        csp_simd_loop<16>(pixels, [&](int x) {
+            auto p = srcLine + 2 * x;
+            auto pw = p + src_y_pitch_byte;
+            __m128i x0, x1, x3;
             //-----------1行目---------------
             x0 = _mm_loadu_si128((const __m128i *)(p+ 0));
             x1 = _mm_loadu_si128((const __m128i *)(p+16));
@@ -194,7 +195,7 @@ static void RGY_FORCEINLINE convert_yuy2_to_nv12_simd(void **dst, const void **s
             separate_low_up(x0, x1);
             x3 = x1;
 
-            _mm_store_si128((__m128i *)(dstYLine + x), x0);
+            _mm_storeu_si128((__m128i *)(dstYLine + x), x0);
             //-----------1行目終了---------------
 
             //-----------2行目---------------
@@ -203,12 +204,14 @@ static void RGY_FORCEINLINE convert_yuy2_to_nv12_simd(void **dst, const void **s
 
             separate_low_up(x0, x1);
 
-            _mm_store_si128((__m128i *)(dstYLine + dst_y_pitch_byte + x), x0);
+            _mm_storeu_si128((__m128i *)(dstYLine + dst_y_pitch_byte + x), x0);
             //-----------2行目終了---------------
 
             x1 = _mm_avg_epu8(x1, x3);
-            _mm_store_si128((__m128i *)(dstCLine + x), x1);
-        }
+            _mm_storeu_si128((__m128i *)(dstCLine + x), x1);
+        }, [&]() {
+            csp_short_yuy2(dstYLine, dstCLine, srcLine, src_y_pitch_byte, dst_y_pitch_byte, pixels, 2);
+        });
         srcLine  += src_y_pitch_byte << 1;
         dstYLine += dst_y_pitch_byte << 1;
         dstCLine += dst_y_pitch_byte;
@@ -249,16 +252,16 @@ static void RGY_FORCEINLINE convert_yuy2_to_nv12_i_simd(void **dst, const void *
     const int crop_right  = crop[2];
     const int crop_bottom = crop[3];
     const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    uint8_t *srcLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left;
+    uint8_t *srcLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src + 2 * crop_left;
     uint8_t *dstYLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *dstCLine = (uint8_t *)dst[1] + dst_y_pitch_byte * (y_range.start_dst >> 1);
     for (int y = 0; y < y_range.len; y += 4) {
         for (int i = 0; i < 2; i++) {
-            uint8_t *p = srcLine;
-            uint8_t *pw = p + (src_y_pitch_byte<<1);
-            __m128i x0, x1, x3;
-            const int x_fin = width - crop_right - crop_left;
-            for (int x = 0; x < x_fin; x += 16, p += 32, pw += 32) {
+            const int pixels = width - crop_left - crop_right;
+            csp_simd_loop<16>(pixels, [&](int x) {
+                auto p = srcLine + 2 * x;
+                auto pw = p + 2 * src_y_pitch_byte;
+                __m128i x0, x1, x3;
                 //-----------    1+i行目   ---------------
                 x0 = _mm_loadu_si128((const __m128i *)(p+ 0));
                 x1 = _mm_loadu_si128((const __m128i *)(p+16));
@@ -266,7 +269,7 @@ static void RGY_FORCEINLINE convert_yuy2_to_nv12_i_simd(void **dst, const void *
                 separate_low_up(x0, x1);
                 x3 = x1;
 
-                _mm_store_si128((__m128i *)(dstYLine + x), x0);
+                _mm_storeu_si128((__m128i *)(dstYLine + x), x0);
                 //-----------1+i行目終了---------------
 
                 //-----------3+i行目---------------
@@ -275,12 +278,14 @@ static void RGY_FORCEINLINE convert_yuy2_to_nv12_i_simd(void **dst, const void *
 
                 separate_low_up(x0, x1);
 
-                _mm_store_si128((__m128i *)(dstYLine + (dst_y_pitch_byte<<1) + x), x0);
+                _mm_storeu_si128((__m128i *)(dstYLine + (dst_y_pitch_byte<<1) + x), x0);
                 //-----------3+i行目終了---------------
                 x0 = yuv422_to_420_i_interpolate(x3, x1, i);
 
-                _mm_store_si128((__m128i *)(dstCLine + x), x0);
-            }
+                _mm_storeu_si128((__m128i *)(dstCLine + x), x0);
+            }, [&]() {
+                csp_short_yuy2(dstYLine, dstCLine, srcLine, 2 * src_y_pitch_byte, 2 * dst_y_pitch_byte, pixels, i ? 1 : 3);
+            });
             srcLine  += src_y_pitch_byte;
             dstYLine += dst_y_pitch_byte;
             dstCLine += dst_y_pitch_byte;
@@ -293,34 +298,33 @@ static void RGY_FORCEINLINE convert_yuy2_to_nv12_i_simd(void **dst, const void *
 #pragma warning (push)
 #pragma warning (disable: 4100)
 #pragma warning (disable: 4127)
-template<bool uv_only>
+template<bool uv_only, int chromaShift = 1>
 static void RGY_FORCEINLINE convert_yv12_to_nv12_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     const int crop_left   = crop[0];
     const int crop_up     = crop[1];
     const int crop_right  = crop[2];
     const int crop_bottom = crop[3];
+    const int outWidth = width - crop_left - crop_right;
     //Y成分のコピー
     if (!uv_only) {
         const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
         uint8_t *srcYLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left;
         uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
         for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
-            memcpy_sse(dstLine, srcYLine, y_width);
+            memcpy_sse(dstLine, srcYLine, outWidth);
         }
     }
     //UV成分のコピー
-    const auto uv_range = thread_y_range(crop_up >> 1, (height - crop_bottom) >> 1, thread_id, thread_n);
+    const auto uv_range = thread_y_range(crop_up >> chromaShift, (height - crop_bottom) >> chromaShift, thread_id, thread_n);
     uint8_t *srcULine = (uint8_t *)src[1] + ((src_uv_pitch_byte * uv_range.start_src) + (crop_left >> 1));
     uint8_t *srcVLine = (uint8_t *)src[2] + ((src_uv_pitch_byte * uv_range.start_src) + (crop_left >> 1));
     uint8_t *dstLine = (uint8_t *)dst[1] + dst_y_pitch_byte * uv_range.start_dst;
     for (int y = 0; y < uv_range.len; y++, srcULine += src_uv_pitch_byte, srcVLine += src_uv_pitch_byte, dstLine += dst_y_pitch_byte) {
-        const int x_fin = width - crop_right;
-        uint8_t *src_u_ptr = srcULine;
-        uint8_t *src_v_ptr = srcVLine;
-        uint8_t *dst_ptr = dstLine;
-        __m128i x0, x1, x2;
-        for (int x = crop_left; x < x_fin; x += 32, src_u_ptr += 16, src_v_ptr += 16, dst_ptr += 32) {
+        csp_simd_loop<32>(outWidth, [&](int x) {
+            const auto src_u_ptr = srcULine + (x >> 1);
+            const auto src_v_ptr = srcVLine + (x >> 1);
+            auto dst_ptr = dstLine + x;
+            __m128i x0, x1, x2;
             x0 = _mm_loadu_si128((const __m128i *)src_u_ptr);
             x1 = _mm_loadu_si128((const __m128i *)src_v_ptr);
 
@@ -329,7 +333,9 @@ static void RGY_FORCEINLINE convert_yv12_to_nv12_simd(void **dst, const void **s
 
             _mm_storeu_si128((__m128i *)(dst_ptr +  0), x0);
             _mm_storeu_si128((__m128i *)(dst_ptr + 16), x2);
-        }
+        }, [&]() {
+            csp_yv12_short_uv<8>(dstLine, srcULine, srcVLine, outWidth);
+        });
     }
 }
 
@@ -363,39 +369,9 @@ static void RGY_FORCEINLINE convert_yv12_to_yv12_simd(void **dst, const void **s
 }
 
 static void RGY_FORCEINLINE convert_yuv422_to_nv16_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    //Y成分のコピー
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    uint8_t *srcYLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left;
-    uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
-    const int y_width = width - crop_right - crop_left;
-    for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
-        memcpy_sse(dstLine, srcYLine, y_width);
-    }
-    //UV成分のコピー
-    uint8_t *srcULine = (uint8_t *)src[1] + ((src_uv_pitch_byte * y_range.start_src) + (crop_left >> 1));
-    uint8_t *srcVLine = (uint8_t *)src[2] + ((src_uv_pitch_byte * y_range.start_src) + (crop_left >> 1));
-    dstLine = (uint8_t *)dst[1] + dst_y_pitch_byte * y_range.start_dst;
-    for (int y = 0; y < y_range.len; y++, srcULine += src_uv_pitch_byte, srcVLine += src_uv_pitch_byte, dstLine += dst_y_pitch_byte) {
-        const int x_fin = width - crop_right;
-        uint8_t *src_u_ptr = srcULine;
-        uint8_t *src_v_ptr = srcVLine;
-        uint8_t *dst_ptr = dstLine;
-        __m128i x0, x1, x2;
-        for (int x = crop_left; x < x_fin; x += 32, src_u_ptr += 16, src_v_ptr += 16, dst_ptr += 32) {
-            x0 = _mm_loadu_si128((const __m128i *)src_u_ptr);
-            x1 = _mm_loadu_si128((const __m128i *)src_v_ptr);
-
-            x2 = _mm_unpackhi_epi8(x0, x1);
-            x0 = _mm_unpacklo_epi8(x0, x1);
-
-            _mm_storeu_si128((__m128i *)(dst_ptr +  0), x0);
-            _mm_storeu_si128((__m128i *)(dst_ptr + 16), x2);
-        }
-    }
+    // 422では色差も輝度と同じ行数を処理する。
+    convert_yv12_to_nv12_simd<false, 0>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte,
+        dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
 #define RGB_PLANE(x0, x1, x2, x3) ((((uint32_t)(x3) & 0xff) << 24) | (((uint32_t)(x2) & 0xff) << 16) | (((uint32_t)(x1) & 0xff) << 8) | ((uint32_t)(x0) & 0xff))
@@ -411,10 +387,10 @@ static void RGY_FORCEINLINE convert_rgb24_to_rgb32_simd(void **dst, const void *
     alignas(16) const char MASK_RGB3_TO_RGB4[] = { 0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1 };
     __m128i xMask = _mm_load_si128((__m128i*)MASK_RGB3_TO_RGB4);
     for (int y = 0; y < y_range.len; y++, srcLine += src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
-        uint8_t *ptr_src = srcLine;
-        uint8_t *ptr_dst = dstLine;
-        int x = 0, x_fin = width - crop_left - crop_right - 16;
-        for ( ; x < x_fin; x += 16, ptr_dst += 64, ptr_src += 48) {
+        const int pixels = width - crop_left - crop_right;
+        csp_simd_loop<16>(pixels, [&](int x) {
+            auto ptr_src = srcLine + 3 * x;
+            auto ptr_dst = dstLine + 4 * x;
             __m128i x0 = _mm_loadu_si128((__m128i*)(ptr_src +  0));
             __m128i x1 = _mm_loadu_si128((__m128i*)(ptr_src + 16));
             __m128i x2 = _mm_loadu_si128((__m128i*)(ptr_src + 32));
@@ -429,51 +405,20 @@ static void RGY_FORCEINLINE convert_rgb24_to_rgb32_simd(void **dst, const void *
             _mm_storeu_si128((__m128i*)(ptr_dst + 32), x2);
             _mm_storeu_si128((__m128i*)(ptr_dst + 16), x1);
             _mm_storeu_si128((__m128i*)(ptr_dst +  0), x0);
-        }
-        x_fin = width - crop_left - crop_right;
-        for ( ; x < x_fin; x++, ptr_dst += 4, ptr_src += 3) {
-            *(int *)ptr_dst = *(int *)ptr_src;
-            ptr_dst[3] = 0;
-        }
+        }, [&]() {
+            for (int x = 0; x < pixels; x++) {
+                memcpy(dstLine + 4 * x, srcLine + 3 * x, 3);
+                dstLine[4 * x + 3] = 0;
+            }
+        });
     }
 }
 
 static void RGY_FORCEINLINE convert_rgb24r_to_rgb32_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    uint8_t *srcLine = (uint8_t *)src[0] + (src_y_pitch_byte * ((y_range.start_src + y_range.len) - 1)) + crop_left * 3;;
-    uint8_t *dstLine = (uint8_t *)dst[0] + (dst_y_pitch_byte * y_range.start_dst);
-    alignas(16) const char MASK_RGB3_TO_RGB4[] = { 0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1 };
-    __m128i xMask = _mm_load_si128((__m128i*)MASK_RGB3_TO_RGB4);
-    for (int y = 0; y  < y_range.len; y++, srcLine -= src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
-        uint8_t *ptr_src = srcLine;
-        uint8_t *ptr_dst = dstLine;
-        int x = 0, x_fin = width - crop_left - crop_right - 16;
-        for (; x < x_fin; x += 16, ptr_dst += 64, ptr_src += 48) {
-            __m128i x0 = _mm_loadu_si128((__m128i*)(ptr_src +  0));
-            __m128i x1 = _mm_loadu_si128((__m128i*)(ptr_src + 16));
-            __m128i x2 = _mm_loadu_si128((__m128i*)(ptr_src + 32));
-            __m128i x3 = _mm_srli_si128(x2, 4);
-            x3 = _mm_shuffle_epi8(x3, xMask);
-            x2 = _mm_alignr_epi8(x2, x1, 8);
-            x2 = _mm_shuffle_epi8(x2, xMask);
-            x1 = _mm_alignr_epi8(x1, x0, 12);
-            x1 = _mm_shuffle_epi8(x1, xMask);
-            x0 = _mm_shuffle_epi8(x0, xMask);
-            _mm_storeu_si128((__m128i*)(ptr_dst + 48), x3);
-            _mm_storeu_si128((__m128i*)(ptr_dst + 32), x2);
-            _mm_storeu_si128((__m128i*)(ptr_dst + 16), x1);
-            _mm_storeu_si128((__m128i*)(ptr_dst +  0), x0);
-        }
-        x_fin = width - crop_left - crop_right;
-        for (; x < x_fin; x++, ptr_dst += 4, ptr_src += 3) {
-            *(int *)ptr_dst = *(int *)ptr_src;
-            ptr_dst[3] = 0;
-        }
-    }
+    // 上下反転は入力の行送りだけで表し、cropとスレッド分割は通常の座標系で扱う。
+    const void *flipped[] = { (const uint8_t *)src[0] + (height - 1) * src_y_pitch_byte };
+    convert_rgb24_to_rgb32_simd(dst, flipped, width, -src_y_pitch_byte, src_uv_pitch_byte,
+        dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
 template<uint32_t plane_from, bool source_reverse>
@@ -486,7 +431,7 @@ static void RGY_FORCEINLINE convert_rgb24_to_rgb_simd(void **dst, const void **s
     uint8_t *dst0Line = (uint8_t *)dst[(plane_from >>  0) & 0xff] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *dst1Line = (uint8_t *)dst[(plane_from >>  8) & 0xff] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *dst2Line = (uint8_t *)dst[(plane_from >> 16) & 0xff] + dst_y_pitch_byte * y_range.start_dst;
-    uint8_t *srcLine  = (uint8_t *)src[0] + src_y_pitch_byte * ((source_reverse) ? (height - crop_bottom - y_range.start_src - 1) : y_range.start_src) + crop_left * 3;
+    uint8_t *srcLine  = (uint8_t *)src[0] + src_y_pitch_byte * ((source_reverse) ? (height - y_range.start_src - 1) : y_range.start_src) + crop_left * 3;
     alignas(16) const char MASK_RGB_TO_RGB24[] = {
         0,  3,  6,  9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
         1,  4,  7, 10, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
@@ -499,13 +444,11 @@ static void RGY_FORCEINLINE convert_rgb24_to_rgb_simd(void **dst, const void **s
     if (source_reverse) {
         src_y_pitch_byte = -1 * src_y_pitch_byte;
     }
-    for (int y = 0; y < y_range.len; y++, srcLine += src_y_pitch_byte, dst0Line += dst_y_pitch_byte, dst1Line += dst_y_pitch_byte, dst2Line += dst_y_pitch_byte) {
-        uint8_t *ptr_src  = srcLine;
-        uint8_t *ptr_dst0 = dst0Line;
-        uint8_t *ptr_dst1 = dst1Line;
-        uint8_t *ptr_dst2 = dst2Line;
-        int x = 0, x_fin = width - crop_left - crop_right - 16;
-        for (; x < x_fin; x += 16, ptr_src += 48, ptr_dst0 += 16, ptr_dst1 += 16, ptr_dst2 += 16) {
+    const int pixels = width - crop_left - crop_right;
+    for (int y = 0; y < y_range.len; y++) {
+        const auto row = srcLine + y * src_y_pitch_byte;
+        csp_simd_loop<16>(pixels, [&](int x) {
+            auto ptr_src = row + 3 * x;
             __m128i xSrc0 = _mm_loadu_si128((__m128i *)(ptr_src +  0));
             __m128i xSrc1 = _mm_loadu_si128((__m128i *)(ptr_src + 16));
             __m128i xSrc2 = _mm_loadu_si128((__m128i *)(ptr_src + 32));
@@ -518,32 +461,17 @@ static void RGY_FORCEINLINE convert_rgb24_to_rgb_simd(void **dst, const void **s
             x0 = _mm_or_si128(x0, _mm_shuffle_epi8(xSrc2, _mm_alignr_epi8(xmask1, xmask3,  5)));
             x1 = _mm_or_si128(x1, _mm_shuffle_epi8(xSrc2, _mm_alignr_epi8(xmask2, xmask3,  5)));
             x2 = _mm_or_si128(x2, _mm_shuffle_epi8(xSrc2, _mm_alignr_epi8(xmask0, xmask3,  6)));
-            _mm_storeu_si128((__m128i *)ptr_dst0, x0);
-            _mm_storeu_si128((__m128i *)ptr_dst1, x1);
-            _mm_storeu_si128((__m128i *)ptr_dst2, x2);
-        }
-        if (width & 15) {
-            int x_offset = (16 - (width & 15));
-            ptr_src -= x_offset * 3;
-            ptr_dst0 -= x_offset;
-            ptr_dst1 -= x_offset;
-            ptr_dst2 -= x_offset;
-        }
-        __m128i xSrc0 = _mm_loadu_si128((__m128i *)(ptr_src +  0));
-        __m128i xSrc1 = _mm_loadu_si128((__m128i *)(ptr_src + 16));
-        __m128i xSrc2 = _mm_loadu_si128((__m128i *)(ptr_src + 32));
-        __m128i x0 = _mm_shuffle_epi8(xSrc0, xmask0);
-        __m128i x1 = _mm_shuffle_epi8(xSrc0, xmask1);
-        __m128i x2 = _mm_shuffle_epi8(xSrc0, xmask2);
-        x0 = _mm_or_si128(x0, _mm_shuffle_epi8(xSrc1, _mm_alignr_epi8(xmask2, xmask3, 10)));
-        x1 = _mm_or_si128(x1, _mm_shuffle_epi8(xSrc1, _mm_alignr_epi8(xmask0, xmask3, 11)));
-        x2 = _mm_or_si128(x2, _mm_shuffle_epi8(xSrc1, _mm_alignr_epi8(xmask1, xmask3, 11)));
-        x0 = _mm_or_si128(x0, _mm_shuffle_epi8(xSrc2, _mm_alignr_epi8(xmask1, xmask3, 5)));
-        x1 = _mm_or_si128(x1, _mm_shuffle_epi8(xSrc2, _mm_alignr_epi8(xmask2, xmask3, 5)));
-        x2 = _mm_or_si128(x2, _mm_shuffle_epi8(xSrc2, _mm_alignr_epi8(xmask0, xmask3, 6)));
-        _mm_storeu_si128((__m128i *)ptr_dst0, x0);
-        _mm_storeu_si128((__m128i *)ptr_dst1, x1);
-        _mm_storeu_si128((__m128i *)ptr_dst2, x2);
+            _mm_storeu_si128((__m128i *)(dst0Line + y * dst_y_pitch_byte + x), x0);
+            _mm_storeu_si128((__m128i *)(dst1Line + y * dst_y_pitch_byte + x), x1);
+            _mm_storeu_si128((__m128i *)(dst2Line + y * dst_y_pitch_byte + x), x2);
+        }, [&]() {
+            for (int x = 0; x < pixels; x++) {
+                const int pos = y * dst_y_pitch_byte + x;
+                dst0Line[pos] = row[3 * x + 0];
+                dst1Line[pos] = row[3 * x + 1];
+                dst2Line[pos] = row[3 * x + 2];
+            }
+        });
     }
 }
 
@@ -564,15 +492,15 @@ static void RGY_FORCEINLINE convert_rgb_to_rgb24_simd(void **dst, const void **s
     };
     uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     for (int y = 0; y < y_range.len; y++, dstLine += dst_y_pitch_byte, srcRLine += src_y_pitch_byte, srcGLine += src_y_pitch_byte, srcBLine += src_y_pitch_byte) {
-        uint8_t *ptr_srcR = srcRLine;
-        uint8_t *ptr_srcG = srcGLine;
-        uint8_t *ptr_srcB = srcBLine;
-        uint8_t *ptr_dst = dstLine;
         __m128i xmask0 = _mm_load_si128((__m128i *)&MASK_RGB_TO_RGB24[0]);
         __m128i xmask1 = _mm_load_si128((__m128i *)&MASK_RGB_TO_RGB24[16]);
         __m128i xmask2 = _mm_load_si128((__m128i *)&MASK_RGB_TO_RGB24[32]);
-        int x = 0, x_fin = width - crop_left - crop_right - 16;
-        for (; x < x_fin; x += 16, ptr_dst += 48, ptr_srcR += 16, ptr_srcG += 16, ptr_srcB += 16) {
+        const int pixels = width - crop_left - crop_right;
+        csp_simd_loop<16>(pixels, [&](int x) {
+            auto ptr_srcR = srcRLine + x;
+            auto ptr_srcG = srcGLine + x;
+            auto ptr_srcB = srcBLine + x;
+            auto ptr_dst = dstLine + 3 * x;
             __m128i xR = _mm_loadu_si128((__m128i *)ptr_srcR);
             __m128i xG = _mm_loadu_si128((__m128i *)ptr_srcG);
             __m128i xB = _mm_loadu_si128((__m128i *)ptr_srcB);
@@ -588,29 +516,13 @@ static void RGY_FORCEINLINE convert_rgb_to_rgb24_simd(void **dst, const void **s
             _mm_storeu_si128((__m128i *)(ptr_dst +  0), x0);
             _mm_storeu_si128((__m128i *)(ptr_dst + 16), x1);
             _mm_storeu_si128((__m128i *)(ptr_dst + 32), x2);
-        }
-        if (width & 15) {
-            int x_offset = (16 - (width & 15));
-            ptr_dst -= x_offset * 3;
-            ptr_srcR -= x_offset;
-            ptr_srcG -= x_offset;
-            ptr_srcB -= x_offset;
-        }
-        __m128i xR = _mm_loadu_si128((__m128i *)ptr_srcR);
-        __m128i xG = _mm_loadu_si128((__m128i *)ptr_srcG);
-        __m128i xB = _mm_loadu_si128((__m128i *)ptr_srcB);
-        __m128i x0 = _mm_shuffle_epi8(xR, xmask0);
-        __m128i x1 = _mm_shuffle_epi8(xR, xmask1);
-        __m128i x2 = _mm_shuffle_epi8(xR, xmask2);
-        x0 = _mm_or_si128(x0, _mm_shuffle_epi8(xG, _mm_alignr_epi8(xmask0, xmask2, 15)));
-        x1 = _mm_or_si128(x1, _mm_shuffle_epi8(xG, _mm_alignr_epi8(xmask1, xmask0, 15)));
-        x2 = _mm_or_si128(x2, _mm_shuffle_epi8(xG, _mm_alignr_epi8(xmask2, xmask1, 15)));
-        x0 = _mm_or_si128(x0, _mm_shuffle_epi8(xB, _mm_alignr_epi8(xmask0, xmask2, 14)));
-        x1 = _mm_or_si128(x1, _mm_shuffle_epi8(xB, _mm_alignr_epi8(xmask1, xmask0, 14)));
-        x2 = _mm_or_si128(x2, _mm_shuffle_epi8(xB, _mm_alignr_epi8(xmask2, xmask1, 14)));
-        _mm_storeu_si128((__m128i *)(ptr_dst +  0), x0);
-        _mm_storeu_si128((__m128i *)(ptr_dst + 16), x1);
-        _mm_storeu_si128((__m128i *)(ptr_dst + 32), x2);
+        }, [&]() {
+            for (int x = 0; x < pixels; x++) {
+                dstLine[3 * x] = srcRLine[x];
+                dstLine[3 * x + 1] = srcGLine[x];
+                dstLine[3 * x + 2] = srcBLine[x];
+            }
+        });
     }
 }
 #endif
@@ -622,27 +534,24 @@ static void RGY_FORCEINLINE convert_rgb32_to_rgba_simd(void **dst, const void **
     const int crop_right  = crop[2];
     const int crop_bottom = crop[3];
     const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    constexpr auto plane_from0 = (plane_from >>  0) & 0xff;
-    constexpr auto plane_from1 = (plane_from >>  8) & 0xff;
-    constexpr auto plane_from2 = (plane_from >> 16) & 0xff;
-    constexpr auto plane_from3 = (plane_from >> 24) & 0xff;
+    static constexpr auto plane_from0 = (plane_from >>  0) & 0xff;
+    static constexpr auto plane_from1 = (plane_from >>  8) & 0xff;
+    static constexpr auto plane_from2 = (plane_from >> 16) & 0xff;
+    static constexpr auto plane_from3 = (plane_from >> 24) & 0xff;
     uint8_t *dst0Line = (plane_from0 == 0xff) ? nullptr : (uint8_t *)dst[plane_from0] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *dst1Line = (plane_from1 == 0xff) ? nullptr : (uint8_t *)dst[plane_from1] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *dst2Line = (plane_from2 == 0xff) ? nullptr : (uint8_t *)dst[plane_from2] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *dst3Line = (plane_from3 == 0xff) ? nullptr : (uint8_t *)dst[plane_from3] + dst_y_pitch_byte * y_range.start_dst;
-    uint8_t *srcLine  = (uint8_t *)src[0] + src_y_pitch_byte * ((source_reverse) ? (height - crop_bottom - y_range.start_src - 1) : y_range.start_src) + crop_left * 4;
+    uint8_t *srcLine  = (uint8_t *)src[0] + src_y_pitch_byte * ((source_reverse) ? (height - y_range.start_src - 1) : y_range.start_src) + crop_left * 4;
     __m128i xMask = _mm_set1_epi16(0xff);
     if (source_reverse) {
         src_y_pitch_byte = -1 * src_y_pitch_byte;
     }
-    for (int y = 0; y < y_range.len; y++, srcLine += src_y_pitch_byte, dst0Line += dst_y_pitch_byte, dst1Line += dst_y_pitch_byte, dst2Line += dst_y_pitch_byte, dst3Line += dst_y_pitch_byte) {
-        uint8_t *ptr_src  = srcLine;
-        uint8_t *ptr_dst0 = dst0Line;
-        uint8_t *ptr_dst1 = dst1Line;
-        uint8_t *ptr_dst2 = dst2Line;
-        uint8_t *ptr_dst3 = dst3Line;
-        int x = 0, x_fin = width - crop_left - crop_right - 16;
-        for (; x < x_fin; x += 16, ptr_src += 64, ptr_dst0 += 16, ptr_dst1 += 16, ptr_dst2 += 16, ptr_dst3 += 16) {
+    const int pixels = width - crop_left - crop_right;
+    for (int y = 0; y < y_range.len; y++) {
+        const auto row = srcLine + y * src_y_pitch_byte;
+        csp_simd_loop<16>(pixels, [&](int x) {
+            auto ptr_src = row + 4 * x;
             __m128i xSrc0 = _mm_loadu_si128((__m128i *)(ptr_src +  0));
             __m128i xSrc1 = _mm_loadu_si128((__m128i *)(ptr_src + 16));
             __m128i xSrc2 = _mm_loadu_si128((__m128i *)(ptr_src + 32));
@@ -658,38 +567,19 @@ static void RGY_FORCEINLINE convert_rgb32_to_rgba_simd(void **dst, const void **
             __m128i x2 = _mm_packus_epi16(_mm_srli_epi16(x02_0, 8), _mm_srli_epi16(x02_1, 8));
             __m128i x3 = _mm_packus_epi16(_mm_srli_epi16(x13_0, 8), _mm_srli_epi16(x13_1, 8));
 
-            if constexpr (plane_from0 != 0xff) _mm_storeu_si128((__m128i *)ptr_dst0, x0);
-            if constexpr (plane_from1 != 0xff) _mm_storeu_si128((__m128i *)ptr_dst1, x1);
-            if constexpr (plane_from2 != 0xff) _mm_storeu_si128((__m128i *)ptr_dst2, x2);
-            if constexpr (plane_from3 != 0xff) _mm_storeu_si128((__m128i *)ptr_dst3, x3);
-        }
-        if (width & 15) {
-            int x_offset = (16 - (width & 15));
-            ptr_src -= x_offset * 4;
-            ptr_dst0 -= x_offset;
-            ptr_dst1 -= x_offset;
-            ptr_dst2 -= x_offset;
-            ptr_dst3 -= x_offset;
-        }
-        __m128i xSrc0 = _mm_loadu_si128((__m128i *)(ptr_src +  0));
-        __m128i xSrc1 = _mm_loadu_si128((__m128i *)(ptr_src + 16));
-        __m128i xSrc2 = _mm_loadu_si128((__m128i *)(ptr_src + 32));
-        __m128i xSrc3 = _mm_loadu_si128((__m128i *)(ptr_src + 48));
-
-        __m128i x02_0 = _mm_packus_epi16(_mm_and_si128(xMask, xSrc0), _mm_and_si128(xMask, xSrc1));
-        __m128i x02_1 = _mm_packus_epi16(_mm_and_si128(xMask, xSrc2), _mm_and_si128(xMask, xSrc3));
-        __m128i x13_0 = _mm_packus_epi16(_mm_srli_epi16(xSrc0, 8), _mm_srli_epi16(xSrc1, 8));
-        __m128i x13_1 = _mm_packus_epi16(_mm_srli_epi16(xSrc2, 8), _mm_srli_epi16(xSrc3, 8));
-
-        __m128i x0 = _mm_packus_epi16(_mm_and_si128(xMask, x02_0), _mm_and_si128(xMask, x02_1));
-        __m128i x1 = _mm_packus_epi16(_mm_and_si128(xMask, x13_0), _mm_and_si128(xMask, x13_1));
-        __m128i x2 = _mm_packus_epi16(_mm_srli_epi16(x02_0, 8), _mm_srli_epi16(x02_1, 8));
-        __m128i x3 = _mm_packus_epi16(_mm_srli_epi16(x13_0, 8), _mm_srli_epi16(x13_1, 8));
-
-        if constexpr (plane_from0 != 0xff) _mm_storeu_si128((__m128i *)ptr_dst0, x0);
-        if constexpr (plane_from1 != 0xff) _mm_storeu_si128((__m128i *)ptr_dst1, x1);
-        if constexpr (plane_from2 != 0xff) _mm_storeu_si128((__m128i *)ptr_dst2, x2);
-        if constexpr (plane_from3 != 0xff) _mm_storeu_si128((__m128i *)ptr_dst3, x3);
+            if constexpr (plane_from0 != 0xff) _mm_storeu_si128((__m128i *)(dst0Line + y * dst_y_pitch_byte + x), x0);
+            if constexpr (plane_from1 != 0xff) _mm_storeu_si128((__m128i *)(dst1Line + y * dst_y_pitch_byte + x), x1);
+            if constexpr (plane_from2 != 0xff) _mm_storeu_si128((__m128i *)(dst2Line + y * dst_y_pitch_byte + x), x2);
+            if constexpr (plane_from3 != 0xff) _mm_storeu_si128((__m128i *)(dst3Line + y * dst_y_pitch_byte + x), x3);
+        }, [&]() {
+            for (int x = 0; x < pixels; x++) {
+                const int pos = y * dst_y_pitch_byte + x;
+                if constexpr (plane_from0 != 0xff) dst0Line[pos] = row[4 * x + 0];
+                if constexpr (plane_from1 != 0xff) dst1Line[pos] = row[4 * x + 1];
+                if constexpr (plane_from2 != 0xff) dst2Line[pos] = row[4 * x + 2];
+                if constexpr (plane_from3 != 0xff) dst3Line[pos] = row[4 * x + 3];
+            }
+        });
     }
 }
 
@@ -705,12 +595,12 @@ static void RGY_FORCEINLINE convert_rgb_to_rgb32_simd(void **dst, const void **s
     uint8_t *srcBLine = (uint8_t *)src[(plane_from >> 16) & 0xff] + src_y_pitch_byte * y_range.start_src + crop_left;
     uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     for (int y = 0; y < y_range.len; y++, dstLine += dst_y_pitch_byte, srcRLine += src_y_pitch_byte, srcGLine += src_y_pitch_byte, srcBLine += src_y_pitch_byte) {
-        uint8_t *ptr_srcR = srcRLine;
-        uint8_t *ptr_srcG = srcGLine;
-        uint8_t *ptr_srcB = srcBLine;
-        uint8_t *ptr_dst = dstLine;
-        int x = 0, x_fin = width - crop_left - crop_right - 16;
-        for (; x < x_fin; x += 16, ptr_dst += 64, ptr_srcR += 16, ptr_srcG += 16, ptr_srcB += 16) {
+        const int pixels = width - crop_left - crop_right;
+        csp_simd_loop<16>(pixels, [&](int x) {
+            auto ptr_srcR = srcRLine + x;
+            auto ptr_srcG = srcGLine + x;
+            auto ptr_srcB = srcBLine + x;
+            auto ptr_dst = dstLine + 4 * x;
             __m128i xR = _mm_loadu_si128((__m128i *)ptr_srcR);
             __m128i xG = _mm_loadu_si128((__m128i *)ptr_srcG);
             __m128i xB = _mm_loadu_si128((__m128i *)ptr_srcB);
@@ -729,32 +619,14 @@ static void RGY_FORCEINLINE convert_rgb_to_rgb32_simd(void **dst, const void **s
             _mm_storeu_si128((__m128i *)(ptr_dst + 16), x1);
             _mm_storeu_si128((__m128i *)(ptr_dst + 32), x2);
             _mm_storeu_si128((__m128i *)(ptr_dst + 48), x3);
-        }
-        if (width & 15) {
-            int x_offset = (16 - (width & 15));
-            ptr_dst -= x_offset * 4;
-            ptr_srcR -= x_offset;
-            ptr_srcG -= x_offset;
-            ptr_srcB -= x_offset;
-        }
-        __m128i xR = _mm_loadu_si128((__m128i *)ptr_srcR);
-        __m128i xG = _mm_loadu_si128((__m128i *)ptr_srcG);
-        __m128i xB = _mm_loadu_si128((__m128i *)ptr_srcB);
-
-        __m128i xRG0 = _mm_unpacklo_epi8(xR, xG);
-        __m128i xRG1 = _mm_unpackhi_epi8(xR, xG);
-        __m128i xB0 = _mm_unpacklo_epi8(xB, _mm_setzero_si128());
-        __m128i xB1 = _mm_unpackhi_epi8(xB, _mm_setzero_si128());
-
-        __m128i x0 = _mm_unpacklo_epi16(xRG0, xB0);
-        __m128i x1 = _mm_unpackhi_epi16(xRG0, xB0);
-        __m128i x2 = _mm_unpacklo_epi16(xRG1, xB1);
-        __m128i x3 = _mm_unpackhi_epi16(xRG1, xB1);
-
-        _mm_storeu_si128((__m128i *)(ptr_dst +  0), x0);
-        _mm_storeu_si128((__m128i *)(ptr_dst + 16), x1);
-        _mm_storeu_si128((__m128i *)(ptr_dst + 32), x2);
-        _mm_storeu_si128((__m128i *)(ptr_dst + 48), x3);
+        }, [&]() {
+            for (int x = 0; x < pixels; x++) {
+                dstLine[4 * x] = srcRLine[x];
+                dstLine[4 * x + 1] = srcGLine[x];
+                dstLine[4 * x + 2] = srcBLine[x];
+                dstLine[4 * x + 3] = 0;
+            }
+        });
     }
 }
 
@@ -790,9 +662,9 @@ void convert_rgb24_to_rgb24_simd(void **dst, const void **src, int width, int sr
         default: mask = MASK_BGR3_TO_RGB3; break;
         }
         for (int y = 0; y < y_range.len; y++, dstLine += dst_y_pitch_byte, srcLine += src_y_pitch_byte) {
-            uint8_t *ptr_dst = dstLine;
-            uint8_t *ptr_src = srcLine;
-            for (int x = 0; x < x_width - 16; x += 16, ptr_dst += 48, ptr_src += 48) {
+            csp_simd_loop<16>(x_width, [&](int x) {
+                auto ptr_src = srcLine + 3 * x;
+                auto ptr_dst = dstLine + 3 * x;
                 __m128i src0 = _mm_loadu_si128((const __m128i *)(ptr_src +  0));
                 __m128i src1 = _mm_loadu_si128((const __m128i *)(ptr_src + 16));
                 __m128i src2 = _mm_loadu_si128((const __m128i *)(ptr_src + 32));
@@ -806,25 +678,13 @@ void convert_rgb24_to_rgb24_simd(void **dst, const void **src, int width, int sr
                 _mm_storeu_si128((__m128i *)(ptr_dst +  0), x0);
                 _mm_storeu_si128((__m128i *)(ptr_dst + 16), x1);
                 _mm_storeu_si128((__m128i *)(ptr_dst + 32), x2);
-            }
-            if (x_width % 16) {
-                int x_offest = 16 - (x_width % 16);
-                ptr_dst -= x_offest * 3;
-                ptr_src -= x_offest * 3;
-            }
-            __m128i src0 = _mm_loadu_si128((const __m128i *)(ptr_src +  0));
-            __m128i src1 = _mm_loadu_si128((const __m128i *)(ptr_src + 16));
-            __m128i src2 = _mm_loadu_si128((const __m128i *)(ptr_src + 32));
-            __m128i x0 = _mm_shuffle_epi8(src0, _mm_load_si128((__m128i *)(mask +  0)));
-            __m128i x1 = _mm_shuffle_epi8(src0, _mm_load_si128((__m128i *)(mask + 16)));
-            x0 = _mm_or_si128(x0, _mm_shuffle_epi8(src1, _mm_load_si128((__m128i *)(mask + 32))));
-            x1 = _mm_or_si128(x1, _mm_shuffle_epi8(src1, _mm_load_si128((__m128i *)(mask + 48))));
-            __m128i x2 = _mm_shuffle_epi8(src1, _mm_load_si128((__m128i *)(mask + 64)));
-            x1 = _mm_or_si128(x1, _mm_shuffle_epi8(src2, _mm_load_si128((__m128i *)(mask + 80))));
-            x2 = _mm_or_si128(x2, _mm_shuffle_epi8(src2, _mm_load_si128((__m128i *)(mask + 96))));
-            _mm_storeu_si128((__m128i *)(ptr_dst +  0), x0);
-            _mm_storeu_si128((__m128i *)(ptr_dst + 16), x1);
-            _mm_storeu_si128((__m128i *)(ptr_dst + 32), x2);
+            }, [&]() {
+                for (int x = 0; x < x_width; x++) {
+                    dstLine[3 * x] = srcLine[3 * x + 2];
+                    dstLine[3 * x + 1] = srcLine[3 * x + 1];
+                    dstLine[3 * x + 2] = srcLine[3 * x];
+                }
+            });
         }
 #else
         static_assert(csp_from == RGY_CSP_RGB24, "invalid csp");
@@ -833,17 +693,10 @@ void convert_rgb24_to_rgb24_simd(void **dst, const void **src, int width, int sr
 }
 
 static void RGY_FORCEINLINE convert_rgb24r_to_rgb24_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    uint8_t *srcLine = (uint8_t *)src[0] + src_y_pitch_byte * (y_range.start_src + y_range.len - 1) + crop_left * 3;
-    uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * (height - (y_range.start_dst + y_range.len));
-    const int y_width = width - crop_right - crop_left;
-    for (int y = 0; y < y_range.len; y++, dstLine += dst_y_pitch_byte, srcLine -= src_y_pitch_byte) {
-        memcpy_sse(dstLine, srcLine, y_width * 3);
-    }
+    // 上下反転は入力の行送りだけで表し、cropとスレッド分割は通常の座標系で扱う。
+    const void *flipped[] = { (const uint8_t *)src[0] + (height - 1) * src_y_pitch_byte };
+    convert_rgb24_to_rgb24_simd<RGY_CSP_RGB24>(dst, flipped, width, -src_y_pitch_byte, src_uv_pitch_byte,
+        dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
 template<RGY_CSP csp_from>
@@ -856,7 +709,7 @@ void convert_rgb32_to_rgb32_simd(void **dst, const void **src, int width, int sr
     uint8_t *srcLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left * 4;
     uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     const int x_width = width - crop_right - crop_left;
-    if (csp_from == RGY_CSP_RGB24) {
+    if (csp_from == RGY_CSP_RGB32) {
     for (int y = 0; y < y_range.len; y++, dstLine += dst_y_pitch_byte, srcLine += src_y_pitch_byte) {
         memcpy_sse(dstLine, srcLine, x_width * 4);
     }
@@ -872,21 +725,20 @@ void convert_rgb32_to_rgb32_simd(void **dst, const void **src, int width, int sr
         default:            mask = MASK_BGR4_TO_RGB4; break;
         }
         for (int y = 0; y < y_range.len; y++, dstLine += dst_y_pitch_byte, srcLine += src_y_pitch_byte) {
-            uint8_t *ptr_dst = dstLine;
-            uint8_t *ptr_src = srcLine;
-            for (int x = 0; x < x_width - 4; x += 4, ptr_dst += 16, ptr_src += 16) {
+            csp_simd_loop<4>(x_width, [&](int x) {
+                auto ptr_src = srcLine + 4 * x;
+                auto ptr_dst = dstLine + 4 * x;
                 __m128i src0 = _mm_loadu_si128((const __m128i *)(ptr_src +  0));
                 __m128i x0 = _mm_shuffle_epi8(src0, _mm_load_si128((__m128i *)(mask +  0)));
                 _mm_storeu_si128((__m128i *)(ptr_dst +  0), x0);
-            }
-            if (x_width % 4) {
-                int x_offest = 4 - (x_width % 4);
-                ptr_dst -= x_offest * 4;
-                ptr_src -= x_offest * 4;
-            }
-            __m128i src0 = _mm_loadu_si128((const __m128i *)(ptr_src +  0));
-            __m128i x0 = _mm_shuffle_epi8(src0, _mm_load_si128((__m128i *)(mask +  0)));
-            _mm_storeu_si128((__m128i *)(ptr_dst +  0), x0);
+            }, [&]() {
+                for (int x = 0; x < x_width; x++) {
+                    dstLine[4 * x] = srcLine[4 * x + 2];
+                    dstLine[4 * x + 1] = srcLine[4 * x + 1];
+                    dstLine[4 * x + 2] = srcLine[4 * x];
+                    dstLine[4 * x + 3] = srcLine[4 * x + 3];
+                }
+            });
         }
 #else
         static_assert(csp_from == RGY_CSP_RGB32, "invalid csp");
@@ -895,17 +747,10 @@ void convert_rgb32_to_rgb32_simd(void **dst, const void **src, int width, int sr
 }
 
 static void RGY_FORCEINLINE convert_rgb32r_to_rgb32_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    uint8_t *srcLine = (uint8_t *)src[0] + src_y_pitch_byte * (y_range.start_src + y_range.len - 1) + crop_left * 4;
-    uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * (height - (y_range.start_dst + y_range.len));
-    const int y_width = width - crop_right - crop_left;
-    for (int y = 0; y < y_range.len; y++, dstLine += dst_y_pitch_byte, srcLine -= src_y_pitch_byte) {
-        memcpy_sse(dstLine, srcLine, y_width * 4);
-    }
+    // 上下反転は入力の行送りだけで表し、cropとスレッド分割は通常の座標系で扱う。
+    const void *flipped[] = { (const uint8_t *)src[0] + (height - 1) * src_y_pitch_byte };
+    convert_rgb32_to_rgb32_simd<RGY_CSP_RGB32>(dst, flipped, width, -src_y_pitch_byte, src_uv_pitch_byte,
+        dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
 template<uint32_t plane_from>
@@ -925,45 +770,46 @@ void copy_rgb_to_rgb(void **dst, const void **src, int width, int src_y_pitch_by
     }
 }
 
-template<bool uv_only>
+template<bool uv_only, int chromaShift = 1>
 static void convert_yv12_to_p010_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     const int crop_left   = crop[0];
     const int crop_up     = crop[1];
     const int crop_right  = crop[2];
     const int crop_bottom = crop[3];
+    const int outWidth = width - crop_left - crop_right;
     //Y成分のコピー
     if (!uv_only) {
         const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
         uint8_t *srcYLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left;
         uint8_t *dstLine  = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
         for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
-            uint16_t *dst_ptr = (uint16_t *)dstLine;
-            uint8_t *src_ptr = srcYLine;
-            uint8_t *src_ptr_fin = src_ptr + y_width;
-            __m128i x0, x1;
-            for (; src_ptr < src_ptr_fin; dst_ptr += 16, src_ptr += 16) {
+            auto dstRow = (uint16_t *)dstLine;
+            csp_simd_loop<16>(outWidth, [&](int x) {
+                auto dst_ptr = dstRow + x;
+                const auto src_ptr = srcYLine + x;
+                __m128i x0, x1;
                 x1 = _mm_loadu_si128((const __m128i *)src_ptr);
                 x0 = _mm_unpacklo_epi8(_mm_setzero_si128(), x1);
                 x1 = _mm_unpackhi_epi8(_mm_setzero_si128(), x1);
                 _mm_storeu_si128((__m128i *)(dst_ptr + 0), x0);
                 _mm_storeu_si128((__m128i *)(dst_ptr + 8), x1);
-            }
+            }, [&]() {
+                csp_short_plane<8>(dstRow, srcYLine, outWidth);
+            });
         }
     }
     //UV成分のコピー
-    const auto uv_range = thread_y_range(crop_up >> 1, (height - crop_bottom) >> 1, thread_id, thread_n);
+    const auto uv_range = thread_y_range(crop_up >> chromaShift, (height - crop_bottom) >> chromaShift, thread_id, thread_n);
     uint8_t *srcULine = (uint8_t *)src[1] + ((src_uv_pitch_byte * uv_range.start_src) + (crop_left >> 1));
     uint8_t *srcVLine = (uint8_t *)src[2] + ((src_uv_pitch_byte * uv_range.start_src) + (crop_left >> 1));
     uint8_t *dstLine  = (uint8_t *)dst[1] + dst_y_pitch_byte * uv_range.start_dst;
     for (int y = 0; y < uv_range.len; y++, srcULine += src_uv_pitch_byte, srcVLine += src_uv_pitch_byte, dstLine += dst_y_pitch_byte) {
-        const int x_fin = width - crop_right;
-        uint8_t *src_u_ptr = srcULine;
-        uint8_t *src_v_ptr = srcVLine;
-        uint16_t *dst_ptr = (uint16_t *)dstLine;
-        uint16_t *dst_ptr_fin = dst_ptr + x_fin;
-        __m128i x0, x1, x2, x3;
-        for (; dst_ptr < dst_ptr_fin; src_u_ptr += 16, src_v_ptr += 16, dst_ptr += 32) {
+        auto dstRow = (uint16_t *)dstLine;
+        csp_simd_loop<32>(outWidth, [&](int x) {
+            auto dst_ptr = dstRow + x;
+            const auto src_u_ptr = srcULine + (x >> 1);
+            const auto src_v_ptr = srcVLine + (x >> 1);
+            __m128i x0, x1, x2, x3;
             x0 = _mm_loadu_si128((const __m128i *)src_u_ptr);
             x2 = _mm_loadu_si128((const __m128i *)src_v_ptr);
             x1 = _mm_unpacklo_epi8(x0, x2);
@@ -979,7 +825,9 @@ static void convert_yv12_to_p010_simd(void **dst, const void **src, int width, i
             _mm_storeu_si128((__m128i *)(dst_ptr +  8), x1);
             _mm_storeu_si128((__m128i *)(dst_ptr + 16), x2);
             _mm_storeu_si128((__m128i *)(dst_ptr + 24), x3);
-        }
+        }, [&]() {
+            csp_yv12_short_uv<8>(dstRow, srcULine, srcVLine, outWidth);
+        });
     }
 }
 
@@ -992,18 +840,18 @@ static void convert_yv12_high_to_nv12_simd(void **dst, const void **src, int wid
     const int crop_bottom = crop[3];
     const int src_y_pitch = src_y_pitch_byte >> 1;
     const __m128i xrsftAdd = _mm_set1_epi16((short)conv_bit_depth_rsft_add_<8, in_bit_depth, 0>());
+    const int outWidth = width - crop_left - crop_right;
     //Y成分のコピー
     if (!uv_only) {
         const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
         uint16_t *srcYLine = (uint16_t *)src[0] + src_y_pitch * y_range.start_src + crop_left;
         uint8_t *dstLine  = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
         for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch_byte) {
-            uint8_t *dst_ptr = dstLine;
-            uint16_t *src_ptr = srcYLine;
-            uint16_t *src_ptr_fin = src_ptr + y_width;
-            __m128i x0, x1;
-            for (; src_ptr < src_ptr_fin; dst_ptr += 16, src_ptr += 16) {
+            auto dstRow = (uint8_t *)dstLine;
+            csp_simd_loop<16>(outWidth, [&](int x) {
+                auto dst_ptr = dstRow + x;
+                const auto src_ptr = srcYLine + x;
+                __m128i x0, x1;
                 x0 = _mm_loadu_si128((const __m128i *)(src_ptr + 0));
                 x1 = _mm_loadu_si128((const __m128i *)(src_ptr + 8));
 
@@ -1016,7 +864,9 @@ static void convert_yv12_high_to_nv12_simd(void **dst, const void **src, int wid
                 x0 = _mm_packus_epi16(x0, x1);
 
                 _mm_storeu_si128((__m128i *)(dst_ptr + 0), x0);
-            }
+            }, [&]() {
+                csp_short_plane<in_bit_depth>(dstRow, srcYLine, outWidth);
+            });
         }
     }
     //UV成分のコピー
@@ -1026,35 +876,36 @@ static void convert_yv12_high_to_nv12_simd(void **dst, const void **src, int wid
     uint16_t *srcVLine = (uint16_t *)src[2] + ((src_uv_pitch * uv_range.start_src) + (crop_left >> 1));
     uint8_t *dstLine  = (uint8_t *)dst[1] + dst_y_pitch_byte * uv_range.start_dst;
     for (int y = 0; y < uv_range.len; y++, srcULine += src_uv_pitch, srcVLine += src_uv_pitch, dstLine += dst_y_pitch_byte) {
-        const int x_fin = width - crop_right;
-        uint16_t *src_u_ptr = srcULine;
-        uint16_t *src_v_ptr = srcVLine;
-        uint8_t *dst_ptr = dstLine;
-        uint8_t *dst_ptr_fin = dst_ptr + x_fin;
-        __m128i x0, x1;
-        for (; dst_ptr < dst_ptr_fin; src_u_ptr += 8, src_v_ptr += 8, dst_ptr += 16) {
+        auto dstRow = (uint8_t *)dstLine;
+        csp_simd_loop<16>(outWidth, [&](int x) {
+            auto dst_ptr = dstRow + x;
+            const auto src_u_ptr = srcULine + (x >> 1);
+            const auto src_v_ptr = srcVLine + (x >> 1);
+            __m128i x0, x1;
             x0 = _mm_loadu_si128((const __m128i *)src_u_ptr);
             x1 = _mm_loadu_si128((const __m128i *)src_v_ptr);
 
             x0 = _mm_adds_epu16(x0, xrsftAdd);
             x1 = _mm_adds_epu16(x1, xrsftAdd);
 
+            // 丸めで256になる場合もYと同じく255に飽和させてからUVを交互に並べる。
             x0 = _mm_srli_epi16(x0, in_bit_depth - 8);
-            x1 = _mm_slli_epi16(x1, 16 - in_bit_depth);
-            const __m128i xMaskHighByte = _mm_slli_epi16(_mm_cmpeq_epi8(_mm_setzero_si128(), _mm_setzero_si128()), 8);
-            x1 = _mm_and_si128(x1, xMaskHighByte);
-
-            x0 = _mm_or_si128(x0, x1);
+            x1 = _mm_srli_epi16(x1, in_bit_depth - 8);
+            x0 = _mm_packus_epi16(x0, x0);
+            x1 = _mm_packus_epi16(x1, x1);
+            x0 = _mm_unpacklo_epi8(x0, x1);
 
             _mm_storeu_si128((__m128i *)(dst_ptr +  0), x0);
-        }
+        }, [&]() {
+            csp_yv12_short_uv<in_bit_depth>(dstRow, srcULine, srcVLine, outWidth);
+        });
     }
 }
 
 #pragma warning (push)
 #pragma warning (disable: 4100)
 #pragma warning (disable: 4127)
-template<int in_bit_depth, bool uv_only>
+template<int in_bit_depth, bool uv_only, int chromaShift = 1>
 static void RGY_FORCEINLINE convert_yv12_high_to_p010_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     static_assert(8 < in_bit_depth && in_bit_depth <= 16, "in_bit_depth must be 9-16.");
     const int crop_left   = crop[0];
@@ -1063,39 +914,40 @@ static void RGY_FORCEINLINE convert_yv12_high_to_p010_simd(void **dst, const voi
     const int crop_bottom = crop[3];
     const int src_y_pitch = src_y_pitch_byte >> 1;
     const int dst_y_pitch = dst_y_pitch_byte >> 1;
+    const int outWidth = width - crop_left - crop_right;
     //Y成分のコピー
     if (!uv_only) {
         const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
         uint16_t *srcYLine = (uint16_t *)src[0] + src_y_pitch * y_range.start_src + crop_left;
         uint16_t *dstLine = (uint16_t *)dst[0] + dst_y_pitch * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
         for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch) {
             if (in_bit_depth == 16) {
-                memcpy_sse((uint8_t *)dstLine, (uint8_t *)srcYLine, y_width * sizeof(uint16_t));
+                memcpy_sse((uint8_t *)dstLine, (uint8_t *)srcYLine, outWidth * sizeof(uint16_t));
             } else {
-                uint16_t *src_ptr = srcYLine;
-                uint16_t *dst_ptr = dstLine;
-                for (int x = 0; x < y_width; x += 8, dst_ptr += 8, src_ptr += 8) {
+                csp_simd_loop<8>(outWidth, [&](int x) {
+                    const auto src_ptr = srcYLine + x;
+                    auto dst_ptr = dstLine + x;
                     __m128i x0 = _mm_loadu_si128((const __m128i *)src_ptr);
                     x0 = _mm_slli_epi16(x0, 16 - in_bit_depth);
                     _mm_storeu_si128((__m128i *)dst_ptr, x0);
-                }
+                }, [&]() {
+                    csp_short_plane<in_bit_depth>(dstLine, srcYLine, outWidth);
+                });
             }
         }
     }
     //UV成分のコピー
-    const auto uv_range = thread_y_range(crop_up >> 1, (height - crop_bottom) >> 1, thread_id, thread_n);
+    const auto uv_range = thread_y_range(crop_up >> chromaShift, (height - crop_bottom) >> chromaShift, thread_id, thread_n);
     const int src_uv_pitch = src_uv_pitch_byte >> 1;
     uint16_t *srcULine = (uint16_t *)src[1] + ((src_uv_pitch * uv_range.start_src) + (crop_left >> 1));
     uint16_t *srcVLine = (uint16_t *)src[2] + ((src_uv_pitch * uv_range.start_src) + (crop_left >> 1));
     uint16_t *dstLine = (uint16_t *)dst[1] + dst_y_pitch * uv_range.start_dst;
     for (int y = 0; y < uv_range.len; y++, srcULine += src_uv_pitch, srcVLine += src_uv_pitch, dstLine += dst_y_pitch) {
-        const int x_fin = width - crop_right;
-        uint16_t *src_u_ptr = srcULine;
-        uint16_t *src_v_ptr = srcVLine;
-        uint16_t *dst_ptr = dstLine;
-        __m128i x0, x1, x2;
-        for (int x = crop_left; x < x_fin; x += 16, src_u_ptr += 8, src_v_ptr += 8, dst_ptr += 16) {
+        csp_simd_loop<16>(outWidth, [&](int x) {
+            const auto src_u_ptr = srcULine + (x >> 1);
+            const auto src_v_ptr = srcVLine + (x >> 1);
+            auto dst_ptr = dstLine + x;
+            __m128i x0, x1, x2;
             x0 = _mm_loadu_si128((const __m128i *)src_u_ptr);
             x1 = _mm_loadu_si128((const __m128i *)src_v_ptr);
 
@@ -1109,122 +961,23 @@ static void RGY_FORCEINLINE convert_yv12_high_to_p010_simd(void **dst, const voi
 
             _mm_storeu_si128((__m128i *)(dst_ptr + 0), x0);
             _mm_storeu_si128((__m128i *)(dst_ptr + 8), x2);
-        }
+        }, [&]() {
+            csp_yv12_short_uv<in_bit_depth>(dstLine, srcULine, srcVLine, outWidth);
+        });
     }
 }
 
 static void RGY_FORCEINLINE convert_yuv422_to_p210_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    const int src_y_pitch = src_y_pitch_byte;
-    const int dst_y_pitch = dst_y_pitch_byte >> 1;
-    //Y成分のコピー
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    uint8_t *srcYLine = (uint8_t *)src[0] + src_y_pitch * y_range.start_src + crop_left;
-    uint16_t *dstLine = (uint16_t *)dst[0] + dst_y_pitch * y_range.start_dst;
-    const int y_width = width - crop_right - crop_left;
-    for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch) {
-        uint8_t *src_ptr = srcYLine;
-        uint16_t *dst_ptr = dstLine;
-        for (int x = 0; x < y_width; x += 16, dst_ptr += 16, src_ptr += 16) {
-            __m128i x0, x1;
-            x0 = _mm_loadu_si128((const __m128i *)src_ptr);
-            x1 = _mm_unpackhi_epi8(_mm_setzero_si128(), x0);
-            x0 = _mm_unpacklo_epi8(_mm_setzero_si128(), x0);
-            _mm_storeu_si128((__m128i *)(dst_ptr + 0), x0);
-            _mm_storeu_si128((__m128i *)(dst_ptr + 8), x1);
-        }
-    }
-    //UV成分のコピー
-    const int src_uv_pitch = src_uv_pitch_byte;
-    uint8_t *srcULine = (uint8_t *)src[1] + ((src_uv_pitch * y_range.start_src) + (crop_left >> 1));
-    uint8_t *srcVLine = (uint8_t *)src[2] + ((src_uv_pitch * y_range.start_src) + (crop_left >> 1));
-    dstLine = (uint16_t *)dst[1] + dst_y_pitch * y_range.start_dst;
-    for (int y = 0; y < y_range.len; y++, srcULine += src_uv_pitch, srcVLine += src_uv_pitch, dstLine += dst_y_pitch) {
-        const int x_fin = width - crop_right;
-        uint8_t *src_u_ptr = srcULine;
-        uint8_t *src_v_ptr = srcVLine;
-        uint16_t *dst_ptr = dstLine;
-        __m128i x0, x1, x2, x3, x4;
-        for (int x = crop_left; x < x_fin; x += 16, src_u_ptr += 16, src_v_ptr += 16, dst_ptr += 32) {
-            x0 = _mm_loadu_si128((const __m128i *)src_u_ptr);
-            x1 = _mm_loadu_si128((const __m128i *)src_v_ptr);
-            x2 = _mm_unpackhi_epi8(_mm_setzero_si128(), x0);
-            x0 = _mm_unpacklo_epi8(_mm_setzero_si128(), x0);
-            x3 = _mm_unpackhi_epi8(_mm_setzero_si128(), x1);
-            x1 = _mm_unpacklo_epi8(_mm_setzero_si128(), x1);
-
-            x4 = _mm_unpackhi_epi16(x0, x1);
-            x0 = _mm_unpacklo_epi16(x0, x1);
-
-            _mm_storeu_si128((__m128i *)(dst_ptr +  0), x0);
-            _mm_storeu_si128((__m128i *)(dst_ptr +  8), x4);
-
-            x4 = _mm_unpackhi_epi16(x2, x3);
-            x0 = _mm_unpacklo_epi16(x2, x3);
-
-            _mm_storeu_si128((__m128i *)(dst_ptr + 16), x0);
-            _mm_storeu_si128((__m128i *)(dst_ptr + 24), x4);
-        }
-    }
+    // 422では色差も輝度と同じ行数を処理する。
+    convert_yv12_to_p010_simd<false, 0>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte,
+        dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
 template<int in_bit_depth>
 static void RGY_FORCEINLINE convert_yuv422_high_to_p210_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    static_assert(8 < in_bit_depth && in_bit_depth <= 16, "in_bit_depth must be 9-16.");
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    const int src_y_pitch = src_y_pitch_byte >> 1;
-    const int dst_y_pitch = dst_y_pitch_byte >> 1;
-    //Y成分のコピー
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    uint16_t *srcYLine = (uint16_t *)src[0] + src_y_pitch * y_range.start_src + crop_left;
-    uint16_t *dstLine = (uint16_t *)dst[0] + dst_y_pitch * y_range.start_dst;
-    const int y_width = width - crop_right - crop_left;
-    for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch) {
-        if (in_bit_depth == 16) {
-            memcpy_sse((uint8_t *)dstLine, (uint8_t *)srcYLine, y_width * sizeof(uint16_t));
-        } else {
-            uint16_t *src_ptr = srcYLine;
-            uint16_t *dst_ptr = dstLine;
-            for (int x = 0; x < y_width; x += 8, dst_ptr += 8, src_ptr += 8) {
-                __m128i x0 = _mm_loadu_si128((const __m128i *)src_ptr);
-                x0 = _mm_slli_epi16(x0, 16 - in_bit_depth);
-                _mm_storeu_si128((__m128i *)dst_ptr, x0);
-            }
-        }
-    }
-    //UV成分のコピー
-    const int src_uv_pitch = src_uv_pitch_byte >> 1;
-    uint16_t *srcULine = (uint16_t *)src[1] + ((src_uv_pitch * y_range.start_src) + (crop_left >> 1));
-    uint16_t *srcVLine = (uint16_t *)src[2] + ((src_uv_pitch * y_range.start_src) + (crop_left >> 1));
-    dstLine = (uint16_t *)dst[1] + dst_y_pitch * y_range.start_dst;
-    for (int y = 0; y < y_range.len; y++, srcULine += src_uv_pitch, srcVLine += src_uv_pitch, dstLine += dst_y_pitch) {
-        const int x_fin = width - crop_right;
-        uint16_t *src_u_ptr = srcULine;
-        uint16_t *src_v_ptr = srcVLine;
-        uint16_t *dst_ptr = dstLine;
-        __m128i x0, x1, x2;
-        for (int x = crop_left; x < x_fin; x += 16, src_u_ptr += 8, src_v_ptr += 8, dst_ptr += 16) {
-            x0 = _mm_loadu_si128((const __m128i *)src_u_ptr);
-            x1 = _mm_loadu_si128((const __m128i *)src_v_ptr);
-
-            if (in_bit_depth < 16) {
-                x0 = _mm_slli_epi16(x0, 16 - in_bit_depth);
-                x1 = _mm_slli_epi16(x1, 16 - in_bit_depth);
-            }
-
-            x2 = _mm_unpackhi_epi16(x0, x1);
-            x0 = _mm_unpacklo_epi16(x0, x1);
-
-            _mm_storeu_si128((__m128i *)(dst_ptr + 0), x0);
-            _mm_storeu_si128((__m128i *)(dst_ptr + 8), x2);
-        }
-    }
+    // 422では色差も輝度と同じ行数を処理する。
+    convert_yv12_high_to_p010_simd<in_bit_depth, false, 0>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte,
+        dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
 static void RGY_FORCEINLINE copy_yuv444_to_ayuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
@@ -1239,11 +992,11 @@ static void RGY_FORCEINLINE copy_yuv444_to_ayuv444(void **dst, const void **src,
     uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     const int y_width = width - crop_right - crop_left;
     for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, srcULine += src_uv_pitch_byte, srcVLine += src_uv_pitch_byte, dstLine += dst_y_pitch_byte) {
-        uint8_t *src_y_ptr = srcYLine;
-        uint8_t *src_u_ptr = srcULine;
-        uint8_t *src_v_ptr = srcVLine;
-        uint8_t *dst_ptr = dstLine;
-        for (int x = 0; x < y_width; x += 16, src_y_ptr += 16, src_u_ptr += 16, src_v_ptr += 16, dst_ptr += 64) {
+        csp_simd_loop<16>(y_width, [&](int x) {
+            auto src_y_ptr = srcYLine + x;
+            auto src_u_ptr = srcULine + x;
+            auto src_v_ptr = srcVLine + x;
+            auto dst_ptr = dstLine + 4 * x;
             __m128i pixY = _mm_loadu_si128((const __m128i *)src_y_ptr);
             __m128i pixU = _mm_loadu_si128((const __m128i *)src_u_ptr);
             __m128i pixV = _mm_loadu_si128((const __m128i *)src_v_ptr);
@@ -1261,7 +1014,9 @@ static void RGY_FORCEINLINE copy_yuv444_to_ayuv444(void **dst, const void **src,
             _mm_storeu_si128((__m128i *)(dst_ptr + 16), pixVUYA1);
             _mm_storeu_si128((__m128i *)(dst_ptr + 32), pixVUYA2);
             _mm_storeu_si128((__m128i *)(dst_ptr + 48), pixVUYA3);
-        }
+        }, [&]() {
+            csp_short_444_packed<8>(dstLine, srcYLine, srcULine, srcVLine, y_width);
+        });
     }
 }
 
@@ -1281,11 +1036,11 @@ static void RGY_FORCEINLINE copy_yuv444_high_to_ayuv444(void **dst, const void *
     uint8_t *dstLine = (uint8_t *)dst[0]  + dst_y_pitch_byte * y_range.start_dst;
     const int y_width = width - crop_right - crop_left;
     for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, srcULine += src_uv_pitch, srcVLine += src_uv_pitch, dstLine += dst_y_pitch_byte) {
-        uint16_t *src_y_ptr = srcYLine;
-        uint16_t *src_u_ptr = srcULine;
-        uint16_t *src_v_ptr = srcVLine;
-        uint8_t *dst_ptr = dstLine;
-        for (int x = 0; x < y_width; x += 16, src_y_ptr += 16, src_u_ptr += 16, src_v_ptr += 16, dst_ptr += 64) {
+        csp_simd_loop<16>(y_width, [&](int x) {
+            auto src_y_ptr = srcYLine + x;
+            auto src_u_ptr = srcULine + x;
+            auto src_v_ptr = srcVLine + x;
+            auto dst_ptr = dstLine + 4 * x;
             __m128i pixY0 = _mm_loadu_si128((const __m128i *)(src_y_ptr + 0));
             __m128i pixU0 = _mm_loadu_si128((const __m128i *)(src_u_ptr + 0));
             __m128i pixV0 = _mm_loadu_si128((const __m128i *)(src_v_ptr + 0));
@@ -1321,7 +1076,9 @@ static void RGY_FORCEINLINE copy_yuv444_high_to_ayuv444(void **dst, const void *
             _mm_storeu_si128((__m128i *)(dst_ptr + 16), pixVUYA1);
             _mm_storeu_si128((__m128i *)(dst_ptr + 32), pixVUYA2);
             _mm_storeu_si128((__m128i *)(dst_ptr + 48), pixVUYA3);
-        }
+        }, [&]() {
+            csp_short_444_packed<in_bit_depth>(dstLine, srcYLine, srcULine, srcVLine, y_width);
+        });
     }
 }
 
@@ -1341,11 +1098,11 @@ static void RGY_FORCEINLINE convert_yuv444_to_y410_simd(void** dst, const void**
     uint32_t* dstLine = (uint32_t*)dst[0] + dst_y_pitch * y_range.start_dst;
     const int y_width = width - crop_right - crop_left;
     for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, srcULine += src_y_pitch, srcVLine += src_y_pitch, dstLine += dst_y_pitch) {
-        uint8_t* src_y_ptr = srcYLine;
-        uint8_t* src_u_ptr = srcULine;
-        uint8_t* src_v_ptr = srcVLine;
-        uint32_t* dst_ptr = dstLine;
-        for (int x = 0; x < y_width; x += 16, src_y_ptr += 16, src_u_ptr += 16, src_v_ptr += 16, dst_ptr += 16) {
+        csp_simd_loop<16>(y_width, [&](int x) {
+            auto src_y_ptr = srcYLine + x;
+            auto src_u_ptr = srcULine + x;
+            auto src_v_ptr = srcVLine + x;
+            auto dst_ptr = dstLine + x;
             __m128i pixY = _mm_loadu_si128((const __m128i*)(src_y_ptr + 0));
             __m128i pixU = _mm_loadu_si128((const __m128i*)(src_u_ptr + 0));
             __m128i pixV = _mm_loadu_si128((const __m128i*)(src_v_ptr + 0));
@@ -1375,7 +1132,9 @@ static void RGY_FORCEINLINE convert_yuv444_to_y410_simd(void** dst, const void**
             _mm_storeu_si128((__m128i*)(dst_ptr +  4), pixY410_1);
             _mm_storeu_si128((__m128i*)(dst_ptr +  8), pixY410_2);
             _mm_storeu_si128((__m128i*)(dst_ptr + 12), pixY410_3);
-        }
+        }, [&]() {
+            csp_short_444_packed<8>(dstLine, srcYLine, srcULine, srcVLine, y_width);
+        });
     }
 }
 
@@ -1397,11 +1156,11 @@ void convert_yuv444_high_to_y410_simd(void** dst, const void** src, int width, i
     uint32_t* dstLine = (uint32_t*)dst[0] + dst_y_pitch * y_range.start_dst;
     const int y_width = width - crop_right - crop_left;
     for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, srcULine += src_y_pitch, srcVLine += src_y_pitch, dstLine += dst_y_pitch) {
-        uint16_t* src_y_ptr = srcYLine;
-        uint16_t* src_u_ptr = srcULine;
-        uint16_t* src_v_ptr = srcVLine;
-        uint32_t* dst_ptr = dstLine;
-        for (int x = 0; x < y_width; x += 16, src_y_ptr += 16, src_u_ptr += 16, src_v_ptr += 16, dst_ptr += 16) {
+        csp_simd_loop<16>(y_width, [&](int x) {
+            auto src_y_ptr = srcYLine + x;
+            auto src_u_ptr = srcULine + x;
+            auto src_v_ptr = srcVLine + x;
+            auto dst_ptr = dstLine + x;
             __m128i pixY0 = _mm_loadu_si128((const __m128i*)(src_y_ptr + 0));
             __m128i pixY1 = _mm_loadu_si128((const __m128i*)(src_y_ptr + 8));
             __m128i pixU0 = _mm_loadu_si128((const __m128i*)(src_u_ptr + 0));
@@ -1444,7 +1203,9 @@ void convert_yuv444_high_to_y410_simd(void** dst, const void** src, int width, i
             _mm_storeu_si128((__m128i*)(dst_ptr +  4), pixY410_1);
             _mm_storeu_si128((__m128i*)(dst_ptr +  8), pixY410_2);
             _mm_storeu_si128((__m128i*)(dst_ptr + 12), pixY410_3);
-        }
+        }, [&]() {
+            csp_short_444_packed<in_bit_depth>(dstLine, srcYLine, srcULine, srcVLine, y_width);
+        });
     }
 }
 
@@ -1476,16 +1237,18 @@ static void RGY_FORCEINLINE convert_yuv444_to_yuv444_16_simd(void **dst, const v
         uint16_t *dstLine = (uint16_t *)dst[i] + dst_y_pitch * y_range.start_dst;
         const int y_width = width - crop_right - crop_left;
         for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch) {
-            uint8_t *src_ptr = srcYLine;
-            uint16_t *dst_ptr = dstLine;
-            for (int x = 0; x < y_width; x += 16, dst_ptr += 16, src_ptr += 16) {
+            csp_simd_loop<16>(y_width, [&](int x) {
+                const auto src_ptr = srcYLine + x;
+                auto dst_ptr = dstLine + x;
                 __m128i x0, x1;
                 x0 = _mm_loadu_si128((const __m128i *)src_ptr);
                 x1 = _mm_unpackhi_epi8(_mm_setzero_si128(), x0);
                 x0 = _mm_unpacklo_epi8(_mm_setzero_si128(), x0);
                 _mm_storeu_si128((__m128i *)(dst_ptr + 0), x0);
                 _mm_storeu_si128((__m128i *)(dst_ptr + 8), x1);
-            }
+            }, [&]() {
+                csp_short_plane<8>(dstLine, srcYLine, y_width);
+            });
         }
     }
 }
@@ -1508,13 +1271,15 @@ static void RGY_FORCEINLINE convert_yuv444_high_to_yuv444_16_simd(void **dst, co
             if (in_bit_depth == 16) {
                 memcpy_sse((uint8_t *)dstLine, (uint8_t *)srcYLine, y_width * sizeof(uint16_t));
             } else {
-                uint16_t *src_ptr = srcYLine;
-                uint16_t *dst_ptr = dstLine;
-                for (int x = 0; x < y_width; x += 8, dst_ptr += 8, src_ptr += 8) {
+                csp_simd_loop<8>(y_width, [&](int x) {
+                    const auto src_ptr = srcYLine + x;
+                    auto dst_ptr = dstLine + x;
                     __m128i x0 = _mm_loadu_si128((const __m128i *)src_ptr);
                     x0 = _mm_slli_epi16(x0, 16 - in_bit_depth);
                     _mm_storeu_si128((__m128i *)dst_ptr, x0);
-                }
+                }, [&]() {
+                    csp_short_plane<in_bit_depth>(dstLine, srcYLine, y_width);
+                });
             }
         }
     }
@@ -1535,9 +1300,9 @@ static void RGY_FORCEINLINE convert_yuv444_high_to_yuv444_simd(void **dst, const
         uint8_t *dstLine = (uint8_t *)dst[i] + dst_y_pitch_byte * y_range.start_dst;
         const int y_width = width - crop_right - crop_left;
         for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch_byte) {
-            uint16_t *src_ptr = srcYLine;
-            uint8_t *dst_ptr = dstLine;
-            for (int x = 0; x < y_width; x += 16, dst_ptr += 16, src_ptr += 16) {
+            csp_simd_loop<16>(y_width, [&](int x) {
+                const auto src_ptr = srcYLine + x;
+                auto dst_ptr = dstLine + x;
                 __m128i x0 = _mm_loadu_si128((const __m128i *)(src_ptr + 0));
                 __m128i x1 = _mm_loadu_si128((const __m128i *)(src_ptr + 8));
                 x0 = _mm_adds_epu16(x0, xrsftAdd);
@@ -1546,7 +1311,9 @@ static void RGY_FORCEINLINE convert_yuv444_high_to_yuv444_simd(void **dst, const
                 x1 = _mm_srli_epi16(x1, in_bit_depth - 8);
                 x0 = _mm_packus_epi16(x0, x1);
                 _mm_storeu_si128((__m128i *)dst_ptr, x0);
-            }
+            }, [&]() {
+                csp_short_plane<in_bit_depth>(dstLine, srcYLine, y_width);
+            });
         }
     }
 }
@@ -1835,24 +1602,26 @@ static RGY_FORCEINLINE void gather_y_u_v_to_yc48(__m128i& x0, __m128i& x1, __m12
 
 template <bool aligned_store>
 static RGY_FORCEINLINE void convert_yc48_to_p010_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    int x, y;
-    const auto y_range = thread_y_range(0, height, thread_id, thread_n);
+    int y;
+    const int left = crop ? crop[0] : 0;
+    const int top = crop ? crop[1] : 0;
+    const int pixels = width - left - (crop ? crop[2] : 0);
+    const auto y_range = thread_y_range(top, height - (crop ? crop[3] : 0), thread_id, thread_n);
     short *dst_Y = (short *)dst[0];
     short *dst_C = (short *)dst[1];
     const void  *pixel = src[0];
-    const short *ycp, *ycpw;
-    short *Y = NULL, *C = NULL;
     const __m128i xC_pw_one = _mm_set1_epi16(1);
     const __m128i xC_YCC = _mm_set1_epi32(1<<LSFT_YCC_16);
     const int dst_y_pitch = dst_y_pitch_byte >> 1;
     const int src_y_pitch = src_y_pitch_byte >> 1;
     __m128i x0, x1, x2, x3;
-    for (y = y_range.start_src; y < (y_range.start_src + y_range.len); y += 2) {
-        ycp = (short*)pixel + src_y_pitch * y;
-        ycpw= ycp + src_y_pitch;
-        Y   = dst_Y + dst_y_pitch * y;
-        C   = dst_C + dst_y_pitch * y / 2;
-        for (x = 0; x < width; x += 8, ycp += 24, ycpw += 24) {
+    for (y = 0; y < y_range.len; y += 2) {
+        const int row = y;
+        const auto srcRow = (const short *)pixel + src_y_pitch * (y_range.start_src + row) + 3 * left;
+        auto dstRow = dst_Y + dst_y_pitch * (y_range.start_dst + row);
+        auto uv = dst_C + dst_y_pitch * ((y_range.start_dst + y) / 2);
+        csp_yc48_p010<8>(pixels, srcRow, srcRow + src_y_pitch, dstRow, dstRow + dst_y_pitch, uv,
+            [&](const short *ycp, const short *ycpw, short *Y, short *Yw, short *C) {
             x1 = _mm_loadu_si128((__m128i *)(ycp +  0));
             x2 = _mm_loadu_si128((__m128i *)(ycp +  8));
             x3 = _mm_loadu_si128((__m128i *)(ycp + 16));
@@ -1860,79 +1629,81 @@ static RGY_FORCEINLINE void convert_yc48_to_p010_simd(void **dst, const void **s
             gather_y_uv_from_yc48(x1, x2, x3);
             x0 = x2;
 
-            _mm_store_switch_si128((__m128i *)(Y + x), convert_y_range_from_yc48(x1, xC_Y_L_MA_16, Y_L_RSH_16, xC_YCC, xC_pw_one));
+            _mm_store_switch_si128((__m128i *)Y, convert_y_range_from_yc48(x1, xC_Y_L_MA_16, Y_L_RSH_16, xC_YCC, xC_pw_one));
 
             x1 = _mm_loadu_si128((__m128i *)(ycpw +  0));
             x2 = _mm_loadu_si128((__m128i *)(ycpw +  8));
             x3 = _mm_loadu_si128((__m128i *)(ycpw + 16));
             gather_y_uv_from_yc48(x1, x2, x3);
 
-            _mm_store_switch_si128((__m128i *)(Y + x + dst_y_pitch), convert_y_range_from_yc48(x1, xC_Y_L_MA_16, Y_L_RSH_16, xC_YCC, xC_pw_one));
+            _mm_store_switch_si128((__m128i *)Yw, convert_y_range_from_yc48(x1, xC_Y_L_MA_16, Y_L_RSH_16, xC_YCC, xC_pw_one));
 
             x0 = convert_uv_range_from_yc48_yuv420p(x0, x2, _mm_set1_epi16(UV_OFFSET_x2), xC_UV_L_MA_16_420P, UV_L_RSH_16_420P, xC_YCC, xC_pw_one);
 
-            _mm_store_switch_si128((__m128i *)(C + x), x0);
-        }
+            _mm_store_switch_si128((__m128i *)C, x0);
+        });
     }
 }
 
 template <bool aligned_store>
 static RGY_FORCEINLINE void convert_yc48_to_p010_i_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    int x, y, i;
+    int y, i;
     short *dst_Y = (short *)dst[0];
     short *dst_C = (short *)dst[1];
     const void  *pixel = src[0];
-    const short *ycp, *ycpw;
-    short *Y = nullptr, *C = nullptr;
     const __m128i xC_pw_one = _mm_set1_epi16(1);
     const __m128i xC_YCC = _mm_set1_epi32(1<<LSFT_YCC_16);
     const int dst_y_pitch = dst_y_pitch_byte >> 1;
     const int src_y_pitch = src_y_pitch_byte >> 1;
-    const auto y_range = thread_y_range(0, height, thread_id, thread_n);
+    const int left = crop ? crop[0] : 0;
+    const int top = crop ? crop[1] : 0;
+    const int pixels = width - left - (crop ? crop[2] : 0);
+    const auto y_range = thread_y_range(top, height - (crop ? crop[3] : 0), thread_id, thread_n);
     __m128i x0, x1, x2, x3;
-    for (y = y_range.start_src; y < (y_range.start_src + y_range.len); y += 4) {
+    for (y = 0; y < y_range.len; y += 4) {
         for (i = 0; i < 2; i++) {
-            ycp = (short*)pixel + src_y_pitch * (y + i);
-            ycpw= ycp + src_y_pitch * 2;
-            Y   = dst_Y + dst_y_pitch * (y + i);
-            C   = dst_C + dst_y_pitch * (y + i*2) / 2;
-            for (x = 0; x < width; x += 8, ycp += 24, ycpw += 24) {
+            const int row = y + i;
+            const auto srcRow = (const short *)pixel + src_y_pitch * (y_range.start_src + row) + 3 * left;
+            auto dstRow = dst_Y + dst_y_pitch * (y_range.start_dst + row);
+            auto uv = dst_C + dst_y_pitch * ((y_range.start_dst + y) / 2 + i);
+            csp_yc48_p010<8>(pixels, srcRow, srcRow + 2 * src_y_pitch, dstRow, dstRow + 2 * dst_y_pitch, uv,
+                [&](const short *ycp, const short *ycpw, short *Y, short *Yw, short *C) {
                 x1 = _mm_loadu_si128((__m128i *)(ycp +  0));
                 x2 = _mm_loadu_si128((__m128i *)(ycp +  8));
                 x3 = _mm_loadu_si128((__m128i *)(ycp + 16));
                 _mm_prefetch((const char *)ycpw, _MM_HINT_T1);
                 gather_y_uv_from_yc48(x1, x2, x3);
                 x0 = x2;
-                _mm_store_switch_si128((__m128i *)(Y + x), convert_y_range_from_yc48(x1, xC_Y_L_MA_16, Y_L_RSH_16, xC_YCC, xC_pw_one));
+                _mm_store_switch_si128((__m128i *)Y, convert_y_range_from_yc48(x1, xC_Y_L_MA_16, Y_L_RSH_16, xC_YCC, xC_pw_one));
 
                 x1 = _mm_loadu_si128((__m128i *)(ycpw +  0));
                 x2 = _mm_loadu_si128((__m128i *)(ycpw +  8));
                 x3 = _mm_loadu_si128((__m128i *)(ycpw + 16));
                 gather_y_uv_from_yc48(x1, x2, x3);
-                _mm_store_switch_si128((__m128i *)(Y + x + dst_y_pitch*2), convert_y_range_from_yc48(x1, xC_Y_L_MA_16, Y_L_RSH_16, xC_YCC, xC_pw_one));
+                _mm_store_switch_si128((__m128i *)Yw, convert_y_range_from_yc48(x1, xC_Y_L_MA_16, Y_L_RSH_16, xC_YCC, xC_pw_one));
 
-                _mm_store_switch_si128((__m128i *)(C + x), convert_uv_range_from_yc48_420i(x0, x2, _mm_set1_epi16(UV_OFFSET_x1), xC_UV_L_MA_16_420I(i), xC_UV_L_MA_16_420I((i+1)&0x01), UV_L_RSH_16_420I, xC_YCC, xC_pw_one));
-            }
+                _mm_store_switch_si128((__m128i *)C, convert_uv_range_from_yc48_420i(x0, x2, _mm_set1_epi16(UV_OFFSET_x1), xC_UV_L_MA_16_420I(i), xC_UV_L_MA_16_420I((i+1)&0x01), UV_L_RSH_16_420I, xC_YCC, xC_pw_one));
+            });
         }
     }
 }
 
 template <bool aligned_store>
 static void RGY_FORCEINLINE convert_yc48_to_yuv444_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const auto y_range = thread_y_range(0, height, thread_id, thread_n);
+    const int left = crop ? crop[0] : 0;
+    const int top = crop ? crop[1] : 0;
+    const int pixels = width - left - (crop ? crop[2] : 0);
+    const auto y_range = thread_y_range(top, height - (crop ? crop[3] : 0), thread_id, thread_n);
     uint8_t *YLine   = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *ULine   = (uint8_t *)dst[1] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *VLine   = (uint8_t *)dst[2] + dst_y_pitch_byte * y_range.start_dst;
-    uint8_t *ycpLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src;
+    uint8_t *ycpLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src + 6 * left;
     const __m128i xC_pw_one = _mm_set1_epi16(1);
     const __m128i xC_YCC = _mm_set1_epi32(1<<LSFT_YCC_16);
     __m128i x1, x2, x3, xY, xU, xV;
     for (int y = 0; y < y_range.len; y++, ycpLine += src_y_pitch_byte, YLine += dst_y_pitch_byte, ULine += dst_y_pitch_byte, VLine += dst_y_pitch_byte) {
-        uint8_t *Y = YLine;
-        uint8_t *U = ULine;
-        uint8_t *V = VLine;
-        int16_t *const ycp_fin = (int16_t *)ycpLine + width * 3;
-        for (int16_t *ycp = (int16_t *)ycpLine; ycp < ycp_fin; ycp += 48, Y += 16, U += 16, V += 16) {
+        csp_yc48_444<16, false>(pixels, (short *)ycpLine, YLine, ULine, VLine,
+            [&](short *ycp, auto Y, auto U, auto V) {
             x1 = _mm_loadu_si128((__m128i *)(ycp +  0));
             x2 = _mm_loadu_si128((__m128i *)(ycp +  8));
             x3 = _mm_loadu_si128((__m128i *)(ycp + 16));
@@ -1964,26 +1735,26 @@ static void RGY_FORCEINLINE convert_yc48_to_yuv444_simd(void **dst, const void *
             _mm_store_switch_si128((__m128i*)Y, xY);
             _mm_store_switch_si128((__m128i*)U, xU);
             _mm_store_switch_si128((__m128i*)V, xV);
-        }
+        });
     }
 }
 
 template <bool aligned_store>
 static RGY_FORCEINLINE void convert_yc48_to_yuv444_16bit_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const auto y_range = thread_y_range(0, height, thread_id, thread_n);
+    const int left = crop ? crop[0] : 0;
+    const int top = crop ? crop[1] : 0;
+    const int pixels = width - left - (crop ? crop[2] : 0);
+    const auto y_range = thread_y_range(top, height - (crop ? crop[3] : 0), thread_id, thread_n);
     char *Y_line = (char *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     char *U_line = (char *)dst[1] + dst_y_pitch_byte * y_range.start_dst;
     char *V_line = (char *)dst[2] + dst_y_pitch_byte * y_range.start_dst;
-    char *pixel = (char *)src[0] + src_y_pitch_byte * y_range.start_src;
+    char *pixel = (char *)src[0] + src_y_pitch_byte * y_range.start_src + 6 * left;
     const __m128i xC_pw_one = _mm_set1_epi16(1);
     const __m128i xC_YCC = _mm_set1_epi32(1<<LSFT_YCC_16);
     __m128i x1, x2, x3;
     for (int y = 0; y < y_range.len; y++, pixel += src_y_pitch_byte, Y_line += dst_y_pitch_byte, U_line += dst_y_pitch_byte, V_line += dst_y_pitch_byte) {
-        short *Y = (short *)Y_line;
-        short *U = (short *)U_line;
-        short *V = (short *)V_line;
-        short *const ycp_fin = (short *)pixel + width * 3;
-        for (short *ycp = (short *)pixel; ycp < ycp_fin; ycp += 24, Y += 8, U += 8, V += 8) {
+        csp_yc48_444<8, false>(pixels, (short *)pixel, (short *)Y_line, (short *)U_line, (short *)V_line,
+            [&](short *ycp, auto Y, auto U, auto V) {
             x1 = _mm_loadu_si128((__m128i *)(ycp +  0));
             x2 = _mm_loadu_si128((__m128i *)(ycp +  8));
             x3 = _mm_loadu_si128((__m128i *)(ycp + 16));
@@ -1991,24 +1762,24 @@ static RGY_FORCEINLINE void convert_yc48_to_yuv444_16bit_simd(void **dst, const 
             _mm_store_switch_si128((__m128i *)Y, convert_y_range_from_yc48(x1, xC_Y_L_MA_16, Y_L_RSH_16, xC_YCC, xC_pw_one));
             _mm_store_switch_si128((__m128i *)U, convert_uv_range_from_yc48(x2, _mm_set1_epi16(UV_OFFSET_x1), xC_UV_L_MA_16_444, UV_L_RSH_16_444, xC_YCC, xC_pw_one));
             _mm_store_switch_si128((__m128i *)V, convert_uv_range_from_yc48(x3, _mm_set1_epi16(UV_OFFSET_x1), xC_UV_L_MA_16_444, UV_L_RSH_16_444, xC_YCC, xC_pw_one));
-        }
+        });
     }
 }
 
 template <bool aligned_store>
 static RGY_FORCEINLINE void convert_yuv444_16bit_to_yc48_simd(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const auto y_range = thread_y_range(0, height, thread_id, thread_n);
-    char *Y_line = (char *)src[0] + src_y_pitch_byte * y_range.start_src;
-    char *U_line = (char *)src[1] + src_y_pitch_byte * y_range.start_src;
-    char *V_line = (char *)src[2] + src_y_pitch_byte * y_range.start_src;
+    const int left = crop ? crop[0] : 0;
+    const int top = crop ? crop[1] : 0;
+    const int pixels = width - left - (crop ? crop[2] : 0);
+    const auto y_range = thread_y_range(top, height - (crop ? crop[3] : 0), thread_id, thread_n);
+    char *Y_line = (char *)src[0] + src_y_pitch_byte * y_range.start_src + 2 * left;
+    char *U_line = (char *)src[1] + src_y_pitch_byte * y_range.start_src + 2 * left;
+    char *V_line = (char *)src[2] + src_y_pitch_byte * y_range.start_src + 2 * left;
     char *pixel = (char *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     __m128i x1, x2, x3;
     for (int y = 0; y < y_range.len; y++, pixel += dst_y_pitch_byte, Y_line += src_y_pitch_byte, U_line += src_y_pitch_byte, V_line += src_y_pitch_byte) {
-        short *Y = (short *)Y_line;
-        short *U = (short *)U_line;
-        short *V = (short *)V_line;
-        short *const ycp_fin = (short *)pixel + width * 3;
-        for (short *ycp = (short *)pixel; ycp < ycp_fin; ycp += 24, Y += 8, U += 8, V += 8) {
+        csp_yc48_444<8, true>(pixels, (short *)pixel, (short *)Y_line, (short *)U_line, (short *)V_line,
+            [&](short *ycp, auto Y, auto U, auto V) {
             x1 = _mm_loadu_si128((__m128i *)(Y));
             x2 = _mm_loadu_si128((__m128i *)(U));
             x3 = _mm_loadu_si128((__m128i *)(V));
@@ -2019,7 +1790,7 @@ static RGY_FORCEINLINE void convert_yuv444_16bit_to_yc48_simd(void **dst, const 
             _mm_store_switch_si128((__m128i *)(ycp +  0), x1);
             _mm_store_switch_si128((__m128i *)(ycp +  8), x2);
             _mm_store_switch_si128((__m128i *)(ycp + 16), x3);
-        }
+        });
     }
 }
 

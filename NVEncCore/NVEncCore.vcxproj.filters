@@ -123,6 +123,9 @@
     <ClCompile Include="convert_csp_avx2.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
+    <ClCompile Include="convert_csp_avx512.cpp">
+      <Filter>ソース ファイル</Filter>
+    </ClCompile>
     <ClCompile Include="convert_csp_sse2.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
