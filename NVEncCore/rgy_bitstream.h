@@ -33,6 +33,7 @@
 #include <deque>
 #include <unordered_map>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include "rgy_def.h"
 #include "rgy_util.h"
@@ -319,6 +320,12 @@ static const uint8_t av1_itut_t35_header_hdr10plus[] = {
     0x04, // application_identifier
     0x01  // application_mode
 };
+
+static inline bool is_hdr10plus_t35(const uint8_t *data, size_t size) {
+    // 末尾のバージョンは比較せず、入力の値をそのまま保持する
+    return size > sizeof(av1_itut_t35_header_hdr10plus)
+        && std::memcmp(data, av1_itut_t35_header_hdr10plus, sizeof(av1_itut_t35_header_hdr10plus) - 1) == 0;
+}
 
 static const uint8_t av1_itut_t35_header_dovirpu[] = {
     0xB5, // country code

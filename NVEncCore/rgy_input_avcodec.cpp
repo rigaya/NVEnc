@@ -1456,10 +1456,9 @@ RGY_ERR RGYInputAvcodec::parseHDR10plusDOVIRpuHEVC(AVPacket *pkt, const bool hdr
                 if (size > (size_t)(sei_fin - sei)) {
                     break;
                 }
-                //字幕などもITU-T T.35で格納されるので、HDR10+かどうかをヘッダで確認する (最後の1byteはバージョンなので比較しない)
+                //字幕などもITU-T T.35で格納されるので、HDR10+かどうかをヘッダで確認する
                 if (type == USER_DATA_REGISTERED_ITU_T_T35
-                    && size > sizeof(av1_itut_t35_header_hdr10plus)
-                    && memcmp(sei, av1_itut_t35_header_hdr10plus, sizeof(av1_itut_t35_header_hdr10plus) - 1) == 0) {
+                    && is_hdr10plus_t35(sei, size)) {
                     auto sts = packMetadataToPacket(pkt, HDR10PLUS_METADATA_KEY, sei, size);
                     if (sts != RGY_ERR_NONE) {
                         return sts;
@@ -1490,7 +1489,7 @@ RGY_ERR RGYInputAvcodec::parseHDR10plusDOVIRpuAV1(AVPacket *pkt, const bool hdr1
     }
     const auto av1_unit_list = parse_unit_av1(pkt->data, pkt->size);
     for (const auto& av1_unit : av1_unit_list) {
-        if (av1_unit->type != OBU_METADATA) {
+        if (av1_unit->type != OBU_METADATA || (size_t)av1_unit->obu_offset >= av1_unit->unit_data.size()) {
             continue;
         }
         const uint8_t *const start_pos = av1_unit->unit_data.data();
@@ -1499,13 +1498,9 @@ RGY_ERR RGYInputAvcodec::parseHDR10plusDOVIRpuAV1(AVPacket *pkt, const bool hdr1
         if (start_obu[0] == AV1_METADATA_TYPE_ITUT_T35) { // metadata type
             const uint8_t *const start_metadata = start_obu + 1 /*metadata type*/;
             int metadata_size = (int)av1_unit->unit_data.size() - av1_unit->obu_offset - 1/*metadata type*/;
-            if (hdr10plus
-                && metadata_size > (int)sizeof(av1_itut_t35_header_hdr10plus)
-                && memcmp(start_metadata, av1_itut_t35_header_hdr10plus, sizeof(av1_itut_t35_header_hdr10plus)) == 0) {
-                if (fin_pos[-1] == 0x80) {
-                    metadata_size--;
-                }
-                auto sts = packMetadataToPacket(pkt, HDR10PLUS_METADATA_KEY, start_metadata, metadata_size);
+            const auto hdr10plus_size = metadata_size - (fin_pos[-1] == 0x80 ? 1 : 0);
+            if (hdr10plus && is_hdr10plus_t35(start_metadata, hdr10plus_size)) {
+                auto sts = packMetadataToPacket(pkt, HDR10PLUS_METADATA_KEY, start_metadata, hdr10plus_size);
                 if (sts != RGY_ERR_NONE) {
                     return sts;
                 }

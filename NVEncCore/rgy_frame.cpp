@@ -175,7 +175,7 @@ std::vector<uint8_t> RGYFrameDataHDR10plus::gen_nal() const {
 std::vector<uint8_t> RGYFrameDataHDR10plus::gen_obu() const {
     // https://aomediacodec.github.io/av1-hdr10plus/#hdr10-metadata
     std::vector<uint8_t> buf;
-    if (m_data.size() > sizeof(av1_itut_t35_header_hdr10plus) && memcmp(m_data.data(), av1_itut_t35_header_hdr10plus, sizeof(av1_itut_t35_header_hdr10plus)) == 0) {
+    if (is_hdr10plus_t35(m_data.data(), m_data.size())) {
         buf = m_data;
     } else {
         buf = make_vector<uint8_t>(av1_itut_t35_header_hdr10plus);
