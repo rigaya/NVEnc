@@ -501,7 +501,10 @@ RGY_ERR RGYInputRaw::LoadNextFrameInternal(RGYFrame *pSurface) {
         break;
     case RGY_CHROMAFMT_YUV420:
     default:
-        src_uv_pitch >>= 1;
+        // NV12とP010はUVが交互に並ぶため、色差の行幅はYと同じ。
+        if (m_inputCsp != RGY_CSP_NV12 && m_inputCsp != RGY_CSP_P010) {
+            src_uv_pitch >>= 1;
+        }
         break;
     }
     m_convert->run((m_inputVideoInfo.picstruct & RGY_PICSTRUCT_INTERLACED) ? 1 : 0,
