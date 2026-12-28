@@ -553,6 +553,10 @@ void RGYOutputAvcodec::CloseQueues() {
 
 void RGYOutputAvcodec::CloseThread() {
 #if ENABLE_AVCODEC_OUT_THREAD
+    // ヘッダが書かれる前に音声スレッドを終了させると音声・字幕が失われるので、映像パケットが残っていればヘッダが書かれるまで待機する
+    while (m_Mux.thread.thOutput && !m_Mux.format.fileHeaderWritten && !m_Mux.format.streamError && !m_Mux.thread.qVideobitstream.empty()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     // process -> encode -> output の順に終了させる
     for (auto& [mux, thread] : m_Mux.thread.thAud) {
         if (thread->process.thread.joinable()) {
@@ -5019,8 +5023,9 @@ RGY_ERR RGYOutputAvcodec::WriteThreadFunc(RGYParamThread threadParam) {
             } else {
                 RGYBitstream bitstream = RGYBitstreamInit();
                 while ((audioDts < 0 || videoDts <= audioDts + dtsThreshold)
-                    && false != (bVideoExists = m_Mux.thread.qVideobitstream.front_copy_and_pop_no_lock(&bitstream, (m_Mux.thread.queueInfo) ? &m_Mux.thread.queueInfo->usage_vid_out : nullptr))) {
+                    && false != (bVideoExists = m_Mux.thread.qVideobitstream.front_copy_no_lock(&bitstream, (m_Mux.thread.queueInfo) ? &m_Mux.thread.queueInfo->usage_vid_out : nullptr))) { // ここではキューからpopしない(あとで行う)
                     WriteNextFrameInternal(&bitstream, &videoDts);
+                    m_Mux.thread.qVideobitstream.pop();
                     nWaitVideo = 0;
                     const auto log_level = RGY_LOG_TRACE;
                     if (m_printMes && log_level >= m_printMes->getLogLevel(RGY_LOGT_OUT)) {
