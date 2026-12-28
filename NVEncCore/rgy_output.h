@@ -362,8 +362,8 @@ public:
     virtual OutputType getOutType() {
         return m_OutType;
     }
-    virtual void WaitFin() {
-        return;
+    virtual RGY_ERR WaitFin() {
+        return RGY_ERR_NONE;
     }
 
     const TCHAR *GetOutputMessage() {

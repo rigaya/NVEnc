@@ -119,10 +119,10 @@ struct AVMuxFormat {
     char                 *outputBuffer;         //出力ファイルポインタ用のバッファ
     uint32_t              outputBufferSize;     //出力ファイルポインタ用のバッファサイズ
 #endif //USE_CUSTOM_IO
-    bool                  streamError;          //エラーが発生
+    std::atomic<bool>     streamError;          //エラーが発生
     bool                  isMatroska;           //mkvかどうか
     bool                  isPipe;               //パイプ出力かどうか
-    bool                  fileHeaderWritten;    //ファイルヘッダを出力したかどうか
+    std::atomic<bool>     fileHeaderWritten;    //ファイルヘッダを出力したかどうか
     AVDictionary         *headerOptions;        //ヘッダオプション
     bool                  disableMp4Opt;        //mp4出力時のmuxの最適化(faststart)を無効にする
     bool                  lowlatency;           //低遅延モード
@@ -512,7 +512,7 @@ public:
 
     virtual vector<int> GetStreamTrackIdList();
 
-    virtual void WaitFin() override;
+    virtual RGY_ERR WaitFin() override;
 
     virtual void Close() override;
 

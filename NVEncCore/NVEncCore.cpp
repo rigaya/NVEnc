@@ -6847,7 +6847,7 @@ RGY_ERR NVEncCore::Encode() {
     }
     m_pipelineTasks.clear();
     PrintMes(RGY_LOG_DEBUG, _T("Waiting for writer to finish...\n"));
-    m_pFileWriter->WaitFin();
+    const auto writerErr = m_pFileWriter->WaitFin();
     PrintMes(RGY_LOG_DEBUG, _T("Close reader...\n"));
     m_pFileReader->Close();
     PrintMes(RGY_LOG_DEBUG, _T("Write results...\n"));
@@ -6878,6 +6878,9 @@ RGY_ERR NVEncCore::Encode() {
     }
     PrintMes(RGY_LOG_DEBUG, _T("RunEncode2: finished.\n"));
     err = (err == RGY_ERR_NONE || err == RGY_ERR_MORE_DATA || err == RGY_ERR_MORE_SURFACE || err == RGY_ERR_MORE_BITSTREAM || err > RGY_ERR_NONE) ? RGY_ERR_NONE : err;
+    if (err == RGY_ERR_NONE) {
+        err = writerErr;
+    }
     if (m_parallelEnc) {
         m_parallelEnc->close(err == RGY_ERR_NONE);
     }

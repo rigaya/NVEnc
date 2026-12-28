@@ -2942,6 +2942,7 @@ RGY_ERR RGYOutputAvcodec::WriteFileHeader(const RGYBitstream *bitstream) {
             }
             if (sts != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("failed to parse %s header.\n"), char_to_tstring(avcodec_get_name(m_Mux.video.streamOut->codecpar->codec_id)).c_str());
+                m_Mux.format.streamError = true;
                 return sts;
             }
         } else if (m_Mux.video.rawVideoCodecCtx && m_Mux.video.rawVideoCodecCtx->extradata) {
@@ -4516,11 +4517,14 @@ RGY_ERR RGYOutputAvcodec::WriteNextPacketInternal(AVPktMuxData *pktData, int64_t
     if (m_Mux.thread.threadActiveAudio()) {
         // 音声スレッドがある場合はフレームヘッダが書かれてからここに来るはず
         if (!m_Mux.format.fileHeaderWritten) {
-            AddMessage(RGY_LOG_ERROR, _T("File header not written, unexpected error!\n"));
+            if (!m_Mux.format.streamError.exchange(true)) {
+                AddMessage(RGY_LOG_ERROR, _T("File header not written, unexpected error!\n"));
+            }
             return RGY_ERR_UNKNOWN;
         }
         // 音声スレッドがある場合はm_AudPktBufFileHeadはたまっていないはず
         if (!m_AudPktBufFileHead.empty()) {
+            m_Mux.format.streamError = true;
             AddMessage(RGY_LOG_ERROR, _T("m_AudPktBufFileHead not empty, unexpected error!\n"));
             return RGY_ERR_UNKNOWN;
         }
@@ -5174,16 +5178,24 @@ RGY_ERR RGYOutputAvcodec::WriteThreadFunc(RGYParamThread threadParam) {
         while (m_Mux.thread.qVideobitstream.front_copy_and_pop_no_lock(&bitstream, (m_Mux.thread.queueInfo) ? &m_Mux.thread.queueInfo->usage_vid_out : nullptr)) {
             WriteNextFrameInternal(&bitstream, &videoDts);
         }
-        //空のbitstreamを送って終了を通知する
-        bitstream = RGYBitstreamInit();
-        WriteNextFrameInternal(&bitstream, &videoDts);
+        // 映像がない場合やヘッダ出力失敗時は空のビットストリームでヘッダを作成しない
+        if (m_Mux.format.fileHeaderWritten) {
+            bitstream = RGYBitstreamInit();
+            WriteNextFrameInternal(&bitstream, &videoDts);
+        }
     }
 #endif
     return (m_Mux.format.streamError) ? RGY_ERR_UNKNOWN : RGY_ERR_NONE;
 }
 
-void RGYOutputAvcodec::WaitFin() {
+RGY_ERR RGYOutputAvcodec::WaitFin() {
     CloseThread();
+    // 音声スレッドを使わない場合も、ヘッダ待ちのまま残ったパケットを見逃さない
+    if (!m_AudPktBufFileHead.empty() && !m_Mux.format.streamError) {
+        AddMessage(RGY_LOG_ERROR, _T("Unwritten packets remain after muxing.\n"));
+        m_Mux.format.streamError = true;
+    }
+    return m_Mux.format.streamError ? RGY_ERR_UNKNOWN : RGY_ERR_NONE;
 }
 
 HANDLE RGYOutputAvcodec::getThreadHandleOutput() {
