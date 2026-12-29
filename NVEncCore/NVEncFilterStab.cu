@@ -9,6 +9,7 @@
 #pragma warning (push)
 #pragma warning (disable: 4819)
 #include "cuda_runtime.h"
+#include "math_constants.h"
 #include "device_launch_parameters.h"
 #pragma warning (pop)
 #include "rgy_cuda_util_kernel.h"
@@ -138,12 +139,12 @@ typedef char StabStateSizeCheck[sizeof(StabState) <= 256 ? 1 : -1];
 __global__ void stab_prepare(const float2 *luma, const float2 *corr,
                            StabState *state, int first) {
     const int i = threadIdx.x;
-    __shared__ uint hist[256];
+    __shared__ unsigned int hist[256];
     __shared__ int peak[256];
     hist[i] = 0;
     __syncthreads();
     int best = i;
-    float value = -INFINITY;
+    float value = -CUDART_INF_F;
     for (int j = i; j < STAB_FFT_N * STAB_FFT_N; j += 256) {
         if (j % 7 == 0) {
             atomicAdd(&hist[__float2uint_rn(clamp(luma[j].x, 0.0f, 1.0f) * 255.0f)], 1u);
