@@ -238,9 +238,12 @@ private:
         }
 #else
         m_hDll = dlopen(_T("libvapoursynth-script.so"), RTLD_LAZY|RTLD_GLOBAL);
+        if (!m_hDll) {
+            m_hDll = dlopen(_T("libvsscript.so"), RTLD_LAZY|RTLD_GLOBAL);
+        }
         if (m_hDll == nullptr && m_log) {
             const auto err = dlerror();
-            m_log->write(RGY_LOG_ERROR, RGY_LOGT_IN, _T("vpy(vs4): failed to load libvapoursynth-script.so: %s.\n"),
+            m_log->write(RGY_LOG_ERROR, RGY_LOGT_IN, _T("vpy(vs4): failed to load libvapoursynth-script.so or libvsscript.so: %s.\n"),
                 char_to_tstring((err != nullptr) ? err : "unknown error").c_str());
         }
 #endif
