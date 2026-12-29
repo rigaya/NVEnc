@@ -3932,16 +3932,6 @@ RGY_ERR NVEncFilterKfm::clearStaticFlag(cudaStream_t stream, const std::vector<R
     return RGY_ERR_NONE;
 }
 
-RGY_ERR NVEncFilterKfm::analyzeStaticFlag(cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event) {
-    if (!m_staticFlag) {
-        return RGY_ERR_INVALID_CALL;
-    }
-    if (m_sourceCache.empty()) {
-        return clearStaticFlag(stream, wait_events, event);
-    }
-    return analyzeStaticFlag(m_sourceCache.back().sourceIndex, stream, wait_events, event);
-}
-
 RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event) {
     if (!m_staticFlag) {
         return RGY_ERR_INVALID_CALL;
@@ -6463,15 +6453,7 @@ RGY_ERR NVEncFilterKfm::processMainRtgmcOutputs(const NVEncFilterParamKfm& prm, 
     if (rtgmcOutNum <= 0) {
         return RGY_ERR_NONE;
     }
-    std::vector<RGYCudaEvent> mergeWaitEvents = wait_events;
-    RGYCudaEvent staticEvent;
-    auto sts = analyzeStaticFlag(stream, wait_events, &staticEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    if (staticEvent.valid()) {
-        mergeWaitEvents.push_back(staticEvent);
-    }
+    auto sts = RGY_ERR_NONE;
     for (int i = 0; i < rtgmcOutNum; i++) {
         const auto *sourceEntry = findSourceByFrame(rtgmcOutFrames[i]);
         if (!sourceEntry || !sourceEntry->frame || !sourceEntry->frame->frame.ptr[0]) {
@@ -6538,9 +6520,18 @@ RGY_ERR NVEncFilterKfm::processMainRtgmcOutputs(const NVEncFilterParamKfm& prm, 
         if (!out) {
             return RGY_ERR_INVALID_CALL;
         }
-        auto frameWaitEvents = mergeWaitEvents;
+        auto frameWaitEvents = wait_events;
         if (sourceEntry->event.valid()) {
             frameWaitEvents.push_back(sourceEntry->event);
+        }
+        // RTGMCの出力は入力より遅れるため、合成する原画を中心に静止判定する。
+        RGYCudaEvent staticEvent;
+        sts = analyzeStaticFlag(sourceEntry->sourceIndex, stream, frameWaitEvents, &staticEvent);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        if (staticEvent.valid()) {
+            frameWaitEvents.push_back(staticEvent);
         }
         const auto source = &sourceEntry->frame->frame;
         RGYCudaEvent mergeEvent;
