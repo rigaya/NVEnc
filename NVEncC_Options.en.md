@@ -79,6 +79,7 @@
   - [--strict-gop](#--strict-gop)
   - [--gop-len \<int\>](#--gop-len-int)
   - [-b, --bframes \<int\>](#-b---bframes-int)
+  - [--bframes-ignore-cap](#--bframes-ignore-cap)
   - [--ref \<int\>](#--ref-int)
   - [--multiref-l0 \<int\> \[H.264/HEVC\]](#--multiref-l0-int-h264hevc)
   - [--multiref-l1 \<int\> \[H.264/HEVC\]](#--multiref-l1-int-h264hevc)
@@ -796,7 +797,7 @@ Set the number of consecutive B frames.
 Default depends on [--preset](#-u---preset) and [--tune](#--tune-string).
 
 ### --bframes-ignore-cap
-Allow [--bframes](#-b---bframes-int) above the maximum number of B frames reported by the driver (NV_ENC_CAPS_NUM_MAX_BFRAMES). Without this option, a larger value is lowered to the reported maximum. The value is passed to the driver as is and a warning is shown; the encoder may fail or produce unexpected output. Use at your own risk.
+Allow [--bframes](#-b---bframes-int) to exceed the maximum reported by the driver (`NV_ENC_CAPS_NUM_MAX_BFRAMES`). By default, NVEncC limits the value to the reported maximum. With this option, NVEncC issues a warning when the requested value exceeds the maximum. Encoding may fail or produce unexpected output. Use at your own risk. The encoder buffer limit and the three-B-frame limit for `--bluray` still apply.
 
 ### --ref &lt;int&gt;
 Set the reference distance (max=16).  

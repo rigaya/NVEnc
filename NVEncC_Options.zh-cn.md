@@ -81,6 +81,7 @@
     - [--strict-gop](#--strict-gop)
     - [--gop-len \<int\>](#--gop-len-int)
     - [-b, --bframes \<int\>](#-b---bframes-int)
+    - [--bframes-ignore-cap](#--bframes-ignore-cap)
     - [--ref \<int\>](#--ref-int)
     - [--multiref-l0 \<int\> \[H.264/HEVC\]](#--multiref-l0-int-h264hevc)
     - [--multiref-l1 \<int\> \[H.264/HEVC\]](#--multiref-l1-int-h264hevc)
@@ -831,6 +832,10 @@ preset 的附加调整选项。
 ### -b, --bframes &lt;int&gt;
 
 设置连续 B 帧数量。
+
+### --bframes-ignore-cap
+
+允许 [--bframes](#-b---bframes-int) 超过驱动程序报告的上限（`NV_ENC_CAPS_NUM_MAX_BFRAMES`）。默认情况下，超过上限的值会被调低至上限。启用此选项后，超过上限时会显示警告并继续编码。编码可能失败或产生意外结果，请自行承担风险。编码缓冲区上限和 `--bluray` 最多连续使用 3 个 B 帧的限制仍然有效。
 
 ### --ref &lt;int&gt;
 

@@ -76,6 +76,7 @@
   - [--strict-gop](#--strict-gop)
   - [--gop-len \<int\>](#--gop-len-int)
   - [-b, --bframes \<int\>](#-b---bframes-int)
+  - [--bframes-ignore-cap](#--bframes-ignore-cap)
   - [--ref \<int\>](#--ref-int)
   - [--multiref-l0 \<int\>  \[H.264/HEVC\]](#--multiref-l0-int--h264hevc)
   - [--multiref-l1 \<int\>  \[H.264/HEVC\]](#--multiref-l1-int--h264hevc)
@@ -801,6 +802,9 @@ lookahead有効時の適応的なBフレーム挿入を無効化する。
 ### -b, --bframes &lt;int&gt;
 連続Bフレーム数。
 既定値は[--preset](#-u---preset)と[--tune](#--tune-string)に依存します。
+
+### --bframes-ignore-cap
+[--bframes](#-b---bframes-int)でドライバが報告する上限(`NV_ENC_CAPS_NUM_MAX_BFRAMES`)を超える値を指定できます。通常は上限まで引き下げますが、このオプションを指定すると、上限を超えた場合に警告を表示して処理を続けます。エンコードに失敗したり、意図しない出力になったりする可能性があるため、自己責任で使用してください。エンコード用バッファの上限と`--bluray`の連続Bフレーム数の上限(3枚)は引き続き適用されます。
 
 ### --ref &lt;int&gt;
 参照距離を設定する。(最大16まで) 
