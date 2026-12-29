@@ -698,7 +698,9 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::ensureRange(int n60begin, int n60end, cuda
                 return RGY_ERR_MORE_DATA;
             }
         }
-        auto sts = feed(&source->frame->frame, stream, waitEvents);
+        auto srcInfo = source->frame->frame;
+        srcInfo.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(source->frame));
+        auto sts = feed(&srcInfo, stream, waitEvents);
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
@@ -748,7 +750,9 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::feedIntermediatesOnly(int sourceBegin, int
         if (source->event.valid()) {
             waitEvents.push_back(source->event);
         }
-        sts = feed(&source->frame->frame, stream, waitEvents);
+        auto srcInfo = source->frame->frame;
+        srcInfo.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(source->frame));
+        sts = feed(&srcInfo, stream, waitEvents);
     }
     m_rtgmc->setAnalysisOnly(false);
     // TR1以降の時間方向の状態が不連続になったので、次にdeint60の出力が必要になったらcoldから作り直させる。
@@ -781,7 +785,9 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::feedHot(cudaStream_t stream) {
             return RGY_ERR_NONE;
         }
     }
-    auto sts = feed(&source->frame->frame, stream, waitEvents);
+    auto srcInfo = source->frame->frame;
+    srcInfo.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(source->frame));
+    auto sts = feed(&srcInfo, stream, waitEvents);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
@@ -1161,8 +1167,6 @@ RGY_ERR NVEncFilterKfm::retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slo
     if (!slot) {
         return RGY_ERR_NONE;
     }
-    slot->sourceFrame->frame.dataList.clear();
-    slot->paddedFrame->frame.dataList.clear();
     slot->readyEvent.reset();
     auto sts = slot->readyEvent.recordSync(stream);
     if (sts != RGY_ERR_NONE) {
@@ -1170,9 +1174,7 @@ RGY_ERR NVEncFilterKfm::retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slo
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
-        m_kfmSourceSlotFree.emplace_back(std::move(slot));
-        trimFreeKfmSourceSlots();
-        return RGY_ERR_NONE;
+        slot->readyEvent.reset();
     }
     m_kfmSourceSlotRetired.emplace_back(std::move(slot));
     collectRetiredKfmSourceSlots();
@@ -1182,11 +1184,12 @@ RGY_ERR NVEncFilterKfm::retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slo
 void NVEncFilterKfm::collectRetiredKfmSourceSlots() {
     for (auto it = m_kfmSourceSlotRetired.begin(); it != m_kfmSourceSlotRetired.end();) {
         auto& slot = *it;
-        if (!slot || slot->readyEvent() == nullptr || cudaEventQuery(slot->readyEvent()) == cudaSuccess) {
-            if (slot) {
-                slot->readyEvent.reset();
-                m_kfmSourceSlotFree.emplace_back(std::move(slot));
-            }
+        // RTGMCが保持しているソースは、イベント完了後も参照が外れるまで再利用しない。
+        if (slot->sourceFrame.use_count() == 1 && (!slot->readyEvent.valid() || cudaEventQuery(slot->readyEvent()) == cudaSuccess)) {
+            slot->sourceFrame->frame.dataList.clear();
+            slot->paddedFrame->frame.dataList.clear();
+            slot->readyEvent.reset();
+            m_kfmSourceSlotFree.emplace_back(std::move(slot));
             it = m_kfmSourceSlotRetired.erase(it);
         } else {
             ++it;

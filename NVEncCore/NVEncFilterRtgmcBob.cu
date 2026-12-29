@@ -27,7 +27,7 @@
 // ------------------------------------------------------------------------------------------
 
 #include "convert_csp.h"
-#include "NVEncFilterRtgmcBob.h"
+#include "NVEncFilterRtgmc.h"
 #include "rgy_cuda_util_kernel.h"
 #pragma warning (push)
 #pragma warning (disable: 4819)
@@ -244,13 +244,11 @@ RGY_ERR NVEncFilterRtgmcBob::init(shared_ptr<NVEncFilterParam> pParam, shared_pt
             char_to_tstring(m_buildOptions).c_str());
     }
 
-    sts = AllocFrameBuf(prm->frameOut, 2);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to allocate memory: %s.\n"), get_err_mes(sts));
-        return RGY_ERR_MEMORY_ALLOC;
-    }
-    for (int i = 0; i < RGY_CSP_PLANES[m_frameBuf[0]->frame.csp]; i++) {
-        prm->frameOut.pitch[i] = m_frameBuf[0]->frame.pitch[i];
+    m_outputFramePool = std::make_shared<NVRtgmcSharedFramePool>("RTGMC bob");
+    auto probe = m_outputFramePool->acquire(&prm->frameOut);
+    if (!probe) return RGY_ERR_MEMORY_ALLOC;
+    for (int i = 0; i < RGY_CSP_PLANES[prm->frameOut.csp]; i++) {
+        prm->frameOut.pitch[i] = probe->frame.pitch[i];
     }
 
     m_defaultTff = (prm->frameIn.picstruct & RGY_PICSTRUCT_BFF) == 0;
@@ -364,7 +362,7 @@ RGY_ERR NVEncFilterRtgmcBob::run_filter(const RGYFrameInfo *pInputFrame, RGYFram
     if (!pInputFrame || !pInputFrame->ptr[0]) {
         return RGY_ERR_NONE;
     }
-    const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, m_frameBuf[0]->frame.mem_type);
+    const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, m_param->frameOut.mem_type);
     if (memcpyKind != cudaMemcpyDeviceToDevice) {
         AddMessage(RGY_LOG_ERROR, _T("only supported on device memory.\n"));
         return RGY_ERR_INVALID_CALL;
@@ -380,27 +378,36 @@ RGY_ERR NVEncFilterRtgmcBob::run_filter(const RGYFrameInfo *pInputFrame, RGYFram
     const int firstFieldPhaseQuarter = (firstFieldParity == 0) ? +1 : -1;
     const int secondFieldPhaseQuarter = (secondFieldParity == 0) ? +1 : -1;
 
-    auto err = processFrame(&m_frameBuf[0]->frame, pInputFrame, firstFieldParity, firstFieldPhaseQuarter, stream);
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-    err = processFrame(&m_frameBuf[1]->frame, pInputFrame, secondFieldParity, secondFieldPhaseQuarter, stream);
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-
+    std::shared_ptr<CUFrameBuf> frames[2];
     for (int i = 0; i < 2; i++) {
-        auto pOut = &m_frameBuf[i]->frame;
-        pOut->picstruct = RGY_PICSTRUCT_FRAME;
-        pOut->flags = RGY_FRAME_FLAG_NONE;
-        ppOutputFrames[i] = pOut;
+        m_outputInfos[i].dataList.clear();
+        frames[i] = m_outputFramePool->acquire(&m_param->frameOut);
+        if (!frames[i]) return RGY_ERR_MEMORY_ALLOC;
+        auto& out = frames[i]->frame;
+        auto err = processFrame(&out, pInputFrame, i == 0 ? firstFieldParity : secondFieldParity,
+            i == 0 ? firstFieldPhaseQuarter : secondFieldPhaseQuarter, stream);
+        if (err != RGY_ERR_NONE) return err;
+        out.picstruct = RGY_PICSTRUCT_FRAME;
+        out.flags = RGY_FRAME_FLAG_NONE;
+        ppOutputFrames[i] = &out;
+    }
+    setBobTimestamp(pInputFrame, ppOutputFrames);
+    for (int i = 0; i < 2; i++) {
+        // 自己参照を避けるため所有権は出力用の情報にだけ添付する。
+        auto& info = frames[i]->frame;
+        info.dataList.erase(std::remove_if(info.dataList.begin(), info.dataList.end(), [](const std::shared_ptr<RGYFrameData>& data) {
+            return std::dynamic_pointer_cast<RGYFrameDataRtgmcFrameRef>(data) != nullptr;
+        }), info.dataList.end());
+        m_outputInfos[i] = info;
+        m_outputInfos[i].dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(frames[i]));
+        ppOutputFrames[i] = &m_outputInfos[i];
     }
     *pOutputFrameNum = 2;
-    setBobTimestamp(pInputFrame, ppOutputFrames);
     return RGY_ERR_NONE;
 }
 
 void NVEncFilterRtgmcBob::close() {
     m_buildOptions.clear();
-    m_frameBuf.clear();
+    for (auto& info : m_outputInfos) info.dataList.clear();
+    m_outputFramePool.reset();
 }

@@ -148,7 +148,7 @@ protected:
 
     struct RtgmcSourceCacheFrame {
         RtgmcFrameKey key;
-        std::unique_ptr<CUFrameBuf> frame;
+        std::shared_ptr<CUFrameBuf> frame;
         RGYCudaEvent event;
     };
 

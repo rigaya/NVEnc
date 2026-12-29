@@ -45,6 +45,8 @@ public:
     virtual tstring print() const override;
 };
 
+class NVRtgmcSharedFramePool;
+
 class NVEncFilterRtgmcBob : public NVEncFilter {
 public:
     NVEncFilterRtgmcBob();
@@ -64,4 +66,6 @@ protected:
 
     std::string m_buildOptions;
     bool m_defaultTff;
+    std::shared_ptr<NVRtgmcSharedFramePool> m_outputFramePool;
+    RGYFrameInfo m_outputInfos[2];
 };

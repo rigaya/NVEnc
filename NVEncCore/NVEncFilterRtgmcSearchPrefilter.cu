@@ -27,6 +27,7 @@
 // ------------------------------------------------------------------------------------------
 
 #include "NVEncFilterRtgmcSearchPrefilter.h"
+#include "NVEncFilterRtgmcCommon.h"
 #include "NVEncFilterDegrain.h"
 
 #include <algorithm>
@@ -780,6 +781,13 @@ std::shared_ptr<CUFrameBuf> NVEncFilterRtgmcSearchPrefilter::resolveCacheFrameSh
 
 RGY_ERR NVEncFilterRtgmcSearchPrefilter::pushCacheFrame(const RGYFrameInfo *pInputFrame, cudaStream_t stream) {
     auto &cacheFrame = m_cacheFrames[cacheIndex(m_inputCount)];
+    // bobの出力は時刻と付帯情報も設定済みなので、そのまま保持する。
+    auto attached = rtgmcGetAttachedFrameRef(pInputFrame);
+    if (attached && attached->frame.ptr[0] == pInputFrame->ptr[0]
+        && !cmpFrameInfoCspResolution(&attached->frame, pInputFrame)) {
+        cacheFrame = std::move(attached);
+        return RGY_ERR_NONE;
+    }
     if (!cacheFrame || cmpFrameInfoCspResolution(&cacheFrame->frame, pInputFrame) || cacheFrame.use_count() > 1) {
         cacheFrame = m_cacheFramePool ? m_cacheFramePool->get(*pInputFrame, stream, true) : nullptr;
         if (!cacheFrame) {

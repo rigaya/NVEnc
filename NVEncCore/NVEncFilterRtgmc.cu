@@ -137,7 +137,8 @@ static void eraseRtgmcInternalFrameData(RGYFrameInfo *frame) {
         return std::dynamic_pointer_cast<RGYFrameDataRtgmcSearchLuma>(data) != nullptr
             || std::dynamic_pointer_cast<RGYFrameDataRtgmcEdi>(data) != nullptr
             || std::dynamic_pointer_cast<RGYFrameDataRtgmcComp>(data) != nullptr
-            || std::dynamic_pointer_cast<RGYFrameDataRtgmcNoise>(data) != nullptr;
+            || std::dynamic_pointer_cast<RGYFrameDataRtgmcNoise>(data) != nullptr
+            || std::dynamic_pointer_cast<RGYFrameDataRtgmcFrameRef>(data) != nullptr;
     }), frame->dataList.end());
 }
 
@@ -906,8 +907,21 @@ RGY_ERR NVEncFilterRtgmc::cacheSourceFrame(const RGYFrameInfo *frame, cudaStream
         return RGY_ERR_NONE;
     }
     auto &entry = m_sourceCache[m_sourceCacheNext];
-    if (!entry.frame || cmpFrameInfoCspResolution(&entry.frame->frame, frame)) {
-        entry.frame = std::make_unique<CUFrameBuf>(*frame);
+    // KFMから渡された不変のソースは、所有権を共有してコピーを省く。
+    auto attachedFrame = rtgmcGetAttachedFrameRef(frame);
+    if (attachedFrame && attachedFrame->frame.ptr[0] == frame->ptr[0]
+        && !cmpFrameInfoCspResolution(&attachedFrame->frame, frame)) {
+        auto err = rtgmcWaitEvents(stream, wait_events);
+        if (err != RGY_ERR_NONE) return err;
+        err = rtgmcRecordEvent(stream, &entry.event);
+        if (err != RGY_ERR_NONE) return err;
+        entry.frame = std::move(attachedFrame);
+        entry.key = RtgmcFrameKey(frame);
+        m_sourceCacheNext = (m_sourceCacheNext + 1) % (int)m_sourceCache.size();
+        return RGY_ERR_NONE;
+    }
+    if (!entry.frame || entry.frame.use_count() > 1 || cmpFrameInfoCspResolution(&entry.frame->frame, frame)) {
+        entry.frame = std::make_shared<CUFrameBuf>(*frame);
         entry.frame->releasePtr();
         RGYCudaAllocStatsTag allocStatsTagScope("RTGMC source cache");
         if (!entry.frame || entry.frame->alloc() != RGY_ERR_NONE) {
