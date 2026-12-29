@@ -2162,7 +2162,12 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
     }
     //その他のパラメータの設定
     if (inputParam->bFrames.has_value()) {
-        m_stEncConfig.frameIntervalP = inputParam->bFrames.value() + 1;
+        const int bFrames = inputParam->bFrames.value();
+        if (bFrames == std::numeric_limits<int>::max()) {
+            PrintMes(RGY_LOG_ERROR, _T("Invalid --bframes value: %d.\n"), bFrames);
+            return RGY_ERR_INVALID_PARAM;
+        }
+        m_stEncConfig.frameIntervalP = bFrames + 1;
     }
     m_stEncConfig.gopLength                  = inputParam->gopLength;
     m_stEncConfig.mvPrecision                = inputParam->mvPrecision;
@@ -2178,7 +2183,7 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
         error_feature_unsupported(RGY_LOG_ERROR, FOR_AUO ? _T("選択されたレート制御モード") : _T("Selected encode mode"));
         return RGY_ERR_UNSUPPORTED;
     }
-    if (m_stEncConfig.frameIntervalP < 0) {
+    if (m_stEncConfig.frameIntervalP < 0 || (inputParam->bluray && m_stEncConfig.frameIntervalP == 0)) {
         PrintMes(RGY_LOG_ERROR, _T("%s: %d\n"),
             FOR_AUO ? _T("Bフレーム設定が無効です。正の値を使用してください。\n") : _T("B frame settings are invalid. Please use a number > 0.\n"),
             m_stEncConfig.frameIntervalP - 1);
@@ -2210,13 +2215,21 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
             return RGY_ERR_UNSUPPORTED;
         }
     }
-    if (m_stEncConfig.frameIntervalP - 1 > codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES) && inputParam->bFramesIgnoreCap) {
-        PrintMes(RGY_LOG_WARN, _T("--bframes %d exceeds the maximum reported by the driver (%d).\n")
-            _T("Continuing because --bframes-ignore-cap is set; the encoder may fail or produce unexpected output. Use at your own risk.\n"),
-            m_stEncConfig.frameIntervalP - 1, codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES));
-    } else if (m_stEncConfig.frameIntervalP - 1 > codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES)) {
-        m_stEncConfig.frameIntervalP = codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES) + 1;
-        PrintMes(RGY_LOG_WARN, FOR_AUO ? _T("Bフレームの最大数は%dです。\n") : _T("Max B frames are %d frames.\n"), codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES));
+    const int maxBFrames = codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES);
+    if (m_stEncConfig.frameIntervalP - 1 > maxBFrames) {
+        if (inputParam->bFramesIgnoreCap) {
+            PrintMes(RGY_LOG_WARN, _T("--bframes %d exceeds the maximum reported by the driver (%d).\n")
+                _T("Continuing because --bframes-ignore-cap is set; the encoder may fail or produce unexpected output. Use at your own risk.\n"),
+                m_stEncConfig.frameIntervalP - 1, maxBFrames);
+        } else {
+            m_stEncConfig.frameIntervalP = maxBFrames + 1;
+            PrintMes(RGY_LOG_WARN, FOR_AUO ? _T("Bフレームの最大数は%dです。\n") : _T("Max B frames are %d frames.\n"), maxBFrames);
+        }
+    }
+    constexpr int blurayMaxFrameIntervalP = 3 + 1;
+    if (inputParam->bluray && inputParam->bFramesIgnoreCap) {
+        // ドライバ上限を無視する場合はバッファ数の計算前にBlu-rayの制限を適用する。
+        m_stEncConfig.frameIntervalP = std::min(m_stEncConfig.frameIntervalP, blurayMaxFrameIntervalP);
     }
     // 参照数 (L0/L1), maxRef の反映
     if (inputParam->refL0 != NV_ENC_NUM_REF_FRAMES_AUTOSELECT) {
@@ -2524,22 +2537,24 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
             extraBufSize = 4;
         }
     }
-    int requiredBufferFrames = m_stEncConfig.frameIntervalP + 4;
+    long long requiredBufferFrames = m_stEncConfig.frameIntervalP + 4LL;
     if (m_stEncConfig.rcParams.enableLookahead) {
         requiredBufferFrames += m_stEncConfig.rcParams.lookaheadDepth;
     }
     //m_pipelineDepth分拡張しないと、バッファ不足でエンコードが止まってしまう
-    m_encodeBufferCount = requiredBufferFrames + m_pipelineDepth;
-    m_encodeBufferCount = std::max(m_encodeBufferCount, std::min(m_encodeBufferCount + extraBufSize, 32));
-    if (m_encodeBufferCount > MAX_ENCODE_QUEUE) {
+    requiredBufferFrames += m_pipelineDepth;
+    // 解放時にも配列の走査に使うため、上限を確認してからメンバに保存する。
+    if (requiredBufferFrames > MAX_ENCODE_QUEUE) {
 #if FOR_AUO
-        PrintMes(RGY_LOG_ERROR, _T("入力バッファは多すぎます。: %d フレーム\n"), m_encodeBufferCount);
+        PrintMes(RGY_LOG_ERROR, _T("入力バッファは多すぎます。: %lld フレーム\n"), requiredBufferFrames);
         PrintMes(RGY_LOG_ERROR, _T("%d フレームまでに設定して下さい。\n"), MAX_ENCODE_QUEUE);
 #else
-        PrintMes(RGY_LOG_ERROR, _T("Input frame of %d exceeds the maximum size allowed (%d).\n"), m_encodeBufferCount, MAX_ENCODE_QUEUE);
+        PrintMes(RGY_LOG_ERROR, _T("Input frame of %lld exceeds the maximum size allowed (%d).\n"), requiredBufferFrames, MAX_ENCODE_QUEUE);
 #endif
         return RGY_ERR_UNSUPPORTED;
     }
+    m_encodeBufferCount = static_cast<int>(requiredBufferFrames);
+    m_encodeBufferCount = std::max(m_encodeBufferCount, std::min(m_encodeBufferCount + extraBufSize, 32));
 
     m_stCreateEncodeParams.encodeConfig        = &m_stEncConfig;
     m_stCreateEncodeParams.encodeHeight        = m_uEncHeight;
@@ -2952,7 +2967,7 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
             }
             m_stCreateEncodeParams.encodeConfig->rcParams.vbvInitialDelay = m_stCreateEncodeParams.encodeConfig->rcParams.vbvBufferSize / 2;
             m_stCreateEncodeParams.encodeConfig->rcParams.averageBitRate = std::min(m_stCreateEncodeParams.encodeConfig->rcParams.averageBitRate, m_stCreateEncodeParams.encodeConfig->rcParams.maxBitRate);
-            m_stCreateEncodeParams.encodeConfig->frameIntervalP = std::min(m_stCreateEncodeParams.encodeConfig->frameIntervalP, 3+1);
+            m_stEncConfig.frameIntervalP = std::min(m_stEncConfig.frameIntervalP, blurayMaxFrameIntervalP);
             const auto maxGOPLen =
                 (m_uEncWidth <= 1280 && m_uEncHeight <= 720
                 && (int)(m_encFps.n() / (double)m_encFps.d() + 0.9) >= 60)
