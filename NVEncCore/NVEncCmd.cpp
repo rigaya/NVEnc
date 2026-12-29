@@ -249,6 +249,7 @@ tstring encoder_help() {
         _T("                                  for lookahead mode only, default: off\n")
         _T("-b,--bframes <int>              set number of consecutive B frames\n")
         _T("                                  default: %d frames\n")
+        _T("   --bframes-ignore-cap         allow --bframes above the maximum reported by the driver (at own risk)\n")
         _T("   --ref <int>                  set ref frames / default %d frames\n")
         _T("   --multiref-l0 <int>          set multiple ref frames (L0)\n")
         _T("   --multiref-l1 <int>          set multiple ref frames (L1)\n")
@@ -862,6 +863,10 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
             print_cmd_error_invalid_value(option_name, strInput[i]);
             return 1;
         }
+        return 0;
+    }
+    if (IS_OPTION("bframes-ignore-cap")) {
+        pParams->bFramesIgnoreCap = true;
         return 0;
     }
     if (IS_OPTION("bref-mode")) {
@@ -1758,6 +1763,7 @@ tstring gen_cmd(const InEncodeVideoParam *pParams, bool save_disabled_prm, RGYDi
         OPT_NUM(_T("--gop-len"), gopLength);
     }
     OPT_OPTVAL(_T("-b"), bFrames);
+    OPT_BOOL(_T("--bframes-ignore-cap"), _T(""), bFramesIgnoreCap);
     OPT_NUM(_T("--output-depth"), outputDepth);
     OPT_LST(_T("--bref-mode"), brefMode, list_bref_mode);
     if (pParams->nWeightP.has_value() && pParams->nWeightP.value() > 0) { cmd << _T(" --weightp"); if (pParams->nWeightP.value() == 2) { cmd << _T(" force"); } }

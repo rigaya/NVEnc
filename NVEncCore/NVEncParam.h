@@ -867,6 +867,7 @@ struct InEncodeVideoParam {
     NVEncRCParam rcParam;
     int gopLength;
     std::optional<int> bFrames;
+    bool bFramesIgnoreCap;
     NV_ENC_MV_PRECISION mvPrecision;
     RGYQPSet qpInit;
     RGYQPSet qpMin;

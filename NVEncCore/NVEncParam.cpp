@@ -257,6 +257,7 @@ InEncodeVideoParam::InEncodeVideoParam() :
     rcParam(),
     gopLength(DEFAULT_GOP_LENGTH),
     bFrames(),
+    bFramesIgnoreCap(false),
     mvPrecision(NV_ENC_MV_PRECISION_DEFAULT),
     qpInit(RGYQPSet(DEFAUTL_QP_I, DEFAULT_QP_P, DEFAULT_QP_B, false)),
     qpMin(RGYQPSet(0, 0, 0, true)),

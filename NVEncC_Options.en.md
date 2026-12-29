@@ -795,6 +795,9 @@ Set maximum GOP length. When lookahead is off, this value will always be used. (
 Set the number of consecutive B frames.
 Default depends on [--preset](#-u---preset) and [--tune](#--tune-string).
 
+### --bframes-ignore-cap
+Allow [--bframes](#-b---bframes-int) above the maximum number of B frames reported by the driver (NV_ENC_CAPS_NUM_MAX_BFRAMES). Without this option, a larger value is lowered to the reported maximum. The value is passed to the driver as is and a warning is shown; the encoder may fail or produce unexpected output. Use at your own risk.
+
 ### --ref &lt;int&gt;
 Set the reference distance (max=16).  
 

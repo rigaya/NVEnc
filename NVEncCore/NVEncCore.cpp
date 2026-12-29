@@ -1254,7 +1254,7 @@ RGY_ERR NVEncCore::CheckGPUListByEncoder(std::vector<std::unique_ptr<NVGPUInfo>>
     };
 
     const int requestedBFrames = inputParam->bFrames.value_or(inputParam->ctrl.parallelEnc.targetBFrames);
-    if (requestedBFrames > 0) {
+    if (requestedBFrames > 0 && !inputParam->bFramesIgnoreCap) {
         remove_gpu_if_gpu_support_mismatch([&](const NVGPUInfo *gpu) {
             const auto codec = std::find_if(gpu->nvenc_codec_features().begin(), gpu->nvenc_codec_features().end(), [codec_rgy = inputParam->codec_rgy](const NVEncCodecFeature& codec) {
                 return codec.codec == codec_guid_rgy_to_enc(codec_rgy);
@@ -2210,7 +2210,11 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
             return RGY_ERR_UNSUPPORTED;
         }
     }
-    if (m_stEncConfig.frameIntervalP - 1 > codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES)) {
+    if (m_stEncConfig.frameIntervalP - 1 > codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES) && inputParam->bFramesIgnoreCap) {
+        PrintMes(RGY_LOG_WARN, _T("--bframes %d exceeds the maximum reported by the driver (%d).\n")
+            _T("Continuing because --bframes-ignore-cap is set; the encoder may fail or produce unexpected output. Use at your own risk.\n"),
+            m_stEncConfig.frameIntervalP - 1, codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES));
+    } else if (m_stEncConfig.frameIntervalP - 1 > codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES)) {
         m_stEncConfig.frameIntervalP = codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES) + 1;
         PrintMes(RGY_LOG_WARN, FOR_AUO ? _T("Bフレームの最大数は%dです。\n") : _T("Max B frames are %d frames.\n"), codecFeature->getCapLimit(NV_ENC_CAPS_NUM_MAX_BFRAMES));
     }
