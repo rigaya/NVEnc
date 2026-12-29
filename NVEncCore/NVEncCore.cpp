@@ -3459,6 +3459,9 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
             param->frameIn = inputFrame;
             param->frameOut = inputFrame;
             param->frameOut.csp = cropOutCsp;
+            if (cspShiftUsed(cropOutCsp)) {
+                param->frameOut.bitdepth = GetEncoderBitDepth(inputParam);
+            }
             param->baseFps = m_encFps;
             param->matrix = VuiFiltered.matrix;
             //インタレ保持であれば、CPU側にフレームを戻す必要がある
@@ -3483,6 +3486,9 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
         param->frameIn = inputFrame;
         param->frameOut = inputFrame;
         param->frameOut.csp = cropOutCsp;
+        if (cspShiftUsed(cropOutCsp)) {
+            param->frameOut.bitdepth = GetEncoderBitDepth(inputParam);
+        }
         param->frameOut.mem_type = outMemType;
         param->baseFps = m_encFps;
         param->matrix = VuiFiltered.matrix;

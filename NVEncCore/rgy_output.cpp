@@ -1434,15 +1434,14 @@ RGY_ERR RGYOutFrame::WriteNextFrame(RGYFrame *pSurface) {
         if (bytes > 0) memcpy(dst, src, bytes);
     };
 
-    const int lumaShiftDown = csp == RGY_CSP_P010 ? RGY_CSP_P010_SHIFT_TO_10BIT : 0;
     const auto& luma = planes[0];
     uint8_t *const frameBuffer = m_frameBuffer.get();
     for (size_t j = 0; j < luma.rows; j++) {
         uint8_t *const dst = frameBuffer + j * luma.rowBytes;
         copyLine(dst, luma.src + j * luma.pitch, luma.rowBytes);
-        if (lumaShiftDown > 0) {
+        if (csp == RGY_CSP_P010) {
             uint16_t *const line = (uint16_t *)dst;
-            for (int i = 0; i < frame.width; i++) line[i] >>= lumaShiftDown;
+            for (int i = 0; i < frame.width; i++) line[i] = (uint16_t)conv_bit_depth_<16 - RGY_CSP_P010_SHIFT_TO_10BIT, 16, 0>(line[i]);
         }
     }
     if (hasUV) {

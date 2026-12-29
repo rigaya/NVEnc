@@ -3616,6 +3616,30 @@ tstring NVEncFilterParamCrop::print() const {
     return filterInfo;
 }
 
+// P010/P210の上位詰め出力で、切り捨て前に指定精度へ丸める。
+template<int depth>
+__global__ void kernel_round_output(uint8_t *dst, int pitch, int width, int height) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x < width && y < height) {
+        auto line = (uint16_t *)(dst + (size_t)y * pitch);
+        line[x] = (uint16_t)(conv_bit_depth_<depth, 16, 0>(line[x]) << (16 - depth));
+    }
+}
+
+template<int depth>
+static RGY_ERR round_output(RGYFrameInfo *frame, cudaStream_t stream) {
+    for (const auto plane : { RGY_PLANE_Y, RGY_PLANE_C }) {
+        const auto dst = getPlane(frame, plane);
+        const dim3 block(32, 8);
+        const dim3 grid(divCeil(frame->width, block.x), divCeil(dst.height, block.y));
+        kernel_round_output<depth><<<grid, block, 0, stream>>>(dst.ptr[0], dst.pitch[0], frame->width, dst.height);
+        const auto err = cudaGetLastError();
+        if (err != cudaSuccess) return err_to_rgy(err);
+    }
+    return RGY_ERR_NONE;
+}
+
 RGY_ERR NVEncFilterCspCrop::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) {
     RGY_ERR sts = RGY_ERR_NONE;
 
@@ -3742,6 +3766,16 @@ RGY_ERR NVEncFilterCspCrop::run_filter(const RGYFrameInfo *pInputFrame, RGYFrame
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("Failed to copy alpha plane: %s.\n"), get_err_mes(sts));
             return sts;
+        }
+    }
+    const auto& out = pCropParam->frameOut;
+    if (sts == RGY_ERR_NONE && out.mem_type == RGY_MEM_TYPE_GPU
+        && (out.csp == RGY_CSP_P010 || out.csp == RGY_CSP_P210)
+        && RGY_CSP_BIT_DEPTH[pInputFrame->csp] > out.bitdepth) {
+        switch (out.bitdepth) {
+        case 10: return round_output<10>(ppOutputFrames[0], stream);
+        case 12: return round_output<12>(ppOutputFrames[0], stream);
+        case 14: return round_output<14>(ppOutputFrames[0], stream);
         }
     }
     return sts;
