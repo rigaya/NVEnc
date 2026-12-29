@@ -3700,24 +3700,24 @@ Input and output levels and scene change thresholds are specified in 8-bit units
 The filter is based on the behavior of AutoLevels by Theodor Anschütz, Jim Battle, and StainlessS.
 
 ### --vpp-stab [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
-CUDA camera-shake stabilizer that estimates frame-to-frame translation from the luma plane using phase correlation and warps the frame to compensate.
+Stabilize camera shake using phase correlation and block motion estimation on the GPU.
 
 - **Parameters**
-  - strength=&lt;float&gt; (default=1.0, 0.0 - 1.0)  
-    Correction strength.
-  - damping=&lt;float&gt; (default=0.9, 0.0 - 1.0)  
-    Smoothing damping.
-  - trust=&lt;float&gt; (default=0.3, 0.0 - 1.0)  
-    Trust threshold for phase-correlation peaks.
-  - max_shift=&lt;float&gt; (default=32.0, 1 - 256)  
-    Maximum compensated shift in pixels.
-  - border=&lt;string&gt; (default=black)  
-    Border mode, one of black, clamp, mirror.
+  - strength=&lt;float&gt; (default=1.0, 0.0-1.0)  
+    Correction strength. At 0.0 correction is disabled. At 1.0 the full correction is applied. Each axis is set to zero if its correction is below 0.1 pixels before scaling.
+  - damping=&lt;float&gt; (default=0.9, 0.0-1.0)  
+    Temporal smoothing of the picture position. Higher values follow camera motion more slowly. At 0.0 correction is disabled. At 1.0 previous corrections do not decay over time.
+  - trust=&lt;float&gt; (default=0.25, 0.0-1.0)  
+    Minimum agreement between blocks, with less weight given to blocks with little detail. Below this threshold, ignore new motion and decay the previous correction according to damping. Below half the threshold, reset the correction immediately.
+  - max_shift=&lt;float&gt; (default=8.0, 1.0-256.0)  
+    Maximum correction per axis in luma pixels. A steady pan is excluded, but the picture may briefly lag or overshoot when a pan starts or stops. If motion after subtracting the pan speed exceeds this limit on either axis, ignore the new motion on both axes.
+  - border=&lt;black|clamp|mirror&gt; (default=black)  
+    Border fill mode for pixels sampled from outside the source frame.
 
 - examples
   ```
   --vpp-stab
-  --vpp-stab strength=0.8,damping=0.95,trust=0.25,max_shift=48,border=mirror
+  --vpp-stab strength=0.8,damping=0.95,trust=0.3,max_shift=16,border=mirror
   ```
 
 ### --vpp-colorfix [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...

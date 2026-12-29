@@ -3765,24 +3765,24 @@ H.264の非強フィルタ相当の空間デブロックフィルタ。エンコ
 Theodor Anschütz、Jim Battle、StainlessSによるAutoLevelsの動作を参考にした。
 
 ### --vpp-stab [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
-CUDAによる手ぶれ補正フィルタ。輝度成分から位相相関でフレーム間の平行移動を推定し、フレームをワープして補正する。
+連続フレームの輝度面から位相相関とブロックごとの動き推定を用いて平行移動量を求め、手ぶれを補正するCUDAフィルタ。
 
 - **パラメータ**
-  - strength=&lt;float&gt; (default=1.0, 0.0 - 1.0)  
-    補正の強さ。
-  - damping=&lt;float&gt; (default=0.9, 0.0 - 1.0)  
-    補正量の平滑化の強さ。
-  - trust=&lt;float&gt; (default=0.3, 0.0 - 1.0)  
-    位相相関ピークの信頼度しきい値。
-  - max_shift=&lt;float&gt; (default=32.0, 1 - 256)  
-    補正する最大移動量のピクセル数。
-  - border=&lt;string&gt; (default=black)  
-    境界処理。black, clamp, mirror から選択。
+  - strength=&lt;float&gt; (default=1.0, 0.0-1.0)  
+    補正の強度。0.0で補正なし、1.0で算出した補正量をそのまま適用する。強度を掛ける前の補正量が0.1画素未満の軸は補正しない。
+  - damping=&lt;float&gt; (default=0.9, 0.0-1.0)  
+    画面位置の時間方向の平滑化係数。大きいほどカメラの動きへの追従が遅くなる。0.0で補正なし。1.0では過去の補正量が時間とともに減衰しない。
+  - trust=&lt;float&gt; (default=0.25, 0.0-1.0)  
+    ブロックごとの動きの一致度に対するしきい値。輪郭の少ないブロックの重みは小さくなる。しきい値未満では新たな動きを補正せず、過去の補正量をdampingに従って減衰させる。しきい値の半分未満ではシーンチェンジとみなし、補正量をただちに0に戻す。
+  - max_shift=&lt;float&gt; (default=8.0, 1.0-256.0)  
+    水平・垂直方向それぞれの補正量の上限を輝度画素単位で指定する。一定速度のパンは補正対象から除く。パンの開始時や停止時には一時的に画面が遅れたり行き過ぎたりすることがある。パン速度を差し引いた移動量がどちらかの軸で上限を超えると、そのフレームの移動は両軸とも補正対象から除く。
+  - border=&lt;black|clamp|mirror&gt; (default=black)  
+    補正後にフレーム外を参照する画素の埋め方。
 
 - 使用例
   ```
   --vpp-stab
-  --vpp-stab strength=0.8,damping=0.95,trust=0.25,max_shift=48,border=mirror
+  --vpp-stab strength=0.8,damping=0.95,trust=0.3,max_shift=16,border=mirror
   ```
 
 ### --vpp-colorfix [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...

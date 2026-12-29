@@ -18273,9 +18273,10 @@ tstring gen_cmd_help_vpp() {
         _T("     camera-shake stabilisation via phase correlation.\n")
         _T("    params\n")
         _T("      strength=<float>          correction strength (default: %.2f, range: 0.0..1.0)\n")
-        _T("      damping=<float>           temporal smoothing of detected shift (default: %.2f, range: 0.0..1.0)\n")
-        _T("      trust=<float>             minimum normalized correlation peak (default: %.2f, range: 0.0..1.0)\n")
-        _T("      max_shift=<float>         maximum shift in luma pixels (default: %.1f, range: 1.0..256.0)\n")
+        _T("      damping=<float>           position smoothing, 0 disables correction (default: %.2f, range: 0.0..1.0)\n")
+        _T("      trust=<float>             minimum weighted block agreement (default: %.2f, range: 0.0..1.0)\n")
+        _T("                                  below half the threshold, reset the correction\n")
+        _T("      max_shift=<float>         per-axis correction limit in luma pixels (default: %.1f, range: 1.0..256.0)\n")
         _T("      border=<string> Border mode for warped pixels (default: black)\n")
         _T("        values: black, clamp, mirror\n")
         _T("\n"),

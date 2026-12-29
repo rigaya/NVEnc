@@ -3784,24 +3784,24 @@ H.264 非强滤波风格的空间去块滤镜。这是作用于输入图像的 V
 参考了Theodor Anschütz、Jim Battle和StainlessS的AutoLevels行为。
 
 ### --vpp-stab [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
-CUDA 相机抖动稳定器。通过相位相关性从亮度平面估计帧间平移，并对画面进行形变补偿。
+CUDA 相机抖动稳定器。在GPU上通过相位相关和分块运动估计校正画面抖动。
 
 - **参数**
   - strength=&lt;float&gt; （默认=1.0，0.0 - 1.0）  
-    校正强度。
+    校正强度。0关闭校正，1应用全部校正。缩放前不足0.1像素的轴不校正。
   - damping=&lt;float&gt; （默认=0.9，0.0 - 1.0）  
-    平滑阻尼。
-  - trust=&lt;float&gt; （默认=0.3，0.0 - 1.0）  
-    相位相关峰的置信阈值。
-  - max_shift=&lt;float&gt; （默认=32.0，1 - 256）  
-    最大补偿位移（像素）。
+    画面位置的时间平滑系数。越大跟随越慢，0关闭校正，1使之前的校正量不衰减。
+  - trust=&lt;float&gt; （默认=0.25，0.0 - 1.0）  
+    各块运动的一致性阈值，细节少的块权重较低。低于阈值时忽略新运动，按damping衰减之前的校正量。低于阈值一半时立即清零。
+  - max_shift=&lt;float&gt; （默认=8.0，1 - 256）  
+    每个轴的最大校正量（亮度像素）。排除匀速平移，开始或停止平移时可能短暂滞后或过冲。减去平移速度后任一轴超限时，忽略两轴的新运动。
   - border=&lt;string&gt; （默认=black）  
     边界模式：black、clamp、mirror 之一。
 
 - 示例
   ```
   --vpp-stab
-  --vpp-stab strength=0.8,damping=0.95,trust=0.25,max_shift=48,border=mirror
+  --vpp-stab strength=0.8,damping=0.95,trust=0.3,max_shift=16,border=mirror
   ```
 
 ### --vpp-colorfix [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...

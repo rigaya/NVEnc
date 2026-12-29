@@ -714,8 +714,8 @@ static const int    FILTER_DEFAULT_AUTOLEVELS_MIN_RANGE = 100;
 static const int    FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO = -1;
 static const float FILTER_DEFAULT_STAB_STRENGTH = 1.0f;
 static const float FILTER_DEFAULT_STAB_DAMPING = 0.9f;
-static const float FILTER_DEFAULT_STAB_TRUST_THRESHOLD = 0.3f;
-static const float FILTER_DEFAULT_STAB_MAX_SHIFT = 32.0f;
+static const float FILTER_DEFAULT_STAB_TRUST_THRESHOLD = 0.25f;
+static const float FILTER_DEFAULT_STAB_MAX_SHIFT = 8.0f;
 enum VppStabBorder {
     VPP_STAB_BORDER_BLACK  = 0,
     VPP_STAB_BORDER_CLAMP  = 1,

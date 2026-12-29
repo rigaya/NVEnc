@@ -17,13 +17,6 @@ static const int STAB_FFT_N = 256;
 static const int STAB_FFT_LOG2_N = 8;
 static const __device__  float STAB_PI_F = 3.14159265358979323846f;
 
-static float stab_parabolic_refine(float a, float b, float c) {
-    const float denom = a - 2.0f * b + c;
-    if (std::abs(denom) < 1e-9f) return 0.0f;
-    const float frac = 0.5f * (a - c) / denom;
-    return clamp(frac, -0.5f, 0.5f);
-}
-
 __device__ __forceinline__ int stab_bitrev8(int x) {
     x = ((x & 0xF0) >> 4) | ((x & 0x0F) << 4);
     x = ((x & 0xCC) >> 2) | ((x & 0x33) << 2);
@@ -128,13 +121,218 @@ __device__ __forceinline__ float stab_sample(const uint8_t *src, const int srcPi
     return (float)ptr[0];
 }
 
+#define STAB_PAN_FRAMES 9
+typedef struct {
+    float2 correction;
+    float2 previousStats;
+    float2 gainBias;
+    float2 history[STAB_PAN_FRAMES];
+    int count;
+    int next;
+    float4 candidate[3];
+} StabState;
+typedef char StabStateSizeCheck[sizeof(StabState) <= 256 ? 1 : -1];
+
+// 輝度の上下5%を除外して平均と標準偏差を求める。
+// 相関面のピーク探索と同じ256スレッドで処理する。
+__global__ void stab_prepare(const float2 *luma, const float2 *corr,
+                           StabState *state, int first) {
+    const int i = threadIdx.x;
+    __shared__ uint hist[256];
+    __shared__ int peak[256];
+    hist[i] = 0;
+    __syncthreads();
+    int best = i;
+    float value = -INFINITY;
+    for (int j = i; j < STAB_FFT_N * STAB_FFT_N; j += 256) {
+        if (j % 7 == 0) {
+            atomicAdd(&hist[__float2uint_rn(clamp(luma[j].x, 0.0f, 1.0f) * 255.0f)], 1u);
+        }
+        if (!first && corr[j].x > value) {
+            best = j;
+            value = corr[j].x;
+        }
+    }
+    peak[i] = best;
+    __syncthreads();
+    if (i != 0) return;
+
+    const int samples = (STAB_FFT_N * STAB_FFT_N + 6) / 7;
+    const int trim = samples / 20;
+    int seen = 0;
+    float sum = 0.0f, sum2 = 0.0f;
+    int pos = 0;
+    for (int j = 0; j < 256; j++) {
+        const int end = seen + (int)hist[j];
+        const int n = max(0, min(end, samples - trim) - max(seen, trim));
+        const float v = j / 255.0f;
+        sum += n * v;
+        sum2 += n * v * v;
+        seen = end;
+        if (!first) {
+            const int p = peak[j];
+            if (corr[p].x > corr[pos].x || (corr[p].x == corr[pos].x && p < pos)) pos = p;
+        }
+    }
+    const float mean = sum / (samples - 2 * trim);
+    const float dev = sqrtf(fmaxf(0.0f, sum2 / (samples - 2 * trim) - mean * mean));
+    if (first) {
+        state->count = state->next = 0;
+        state->correction = make_float2(0.0f, 0.0f);
+    } else {
+        const float2 prev = state->previousStats;
+        const float gain = prev.y > 0.01f ? dev / prev.y : 1.0f;
+        state->gainBias = make_float2(gain, mean - gain * prev.x);
+        int x = pos % STAB_FFT_N, y = pos / STAB_FFT_N;
+        if (x > STAB_FFT_N / 2) x -= STAB_FFT_N;
+        if (y > STAB_FFT_N / 2) y -= STAB_FFT_N;
+        state->candidate[0] = state->candidate[1] = make_float4(0, 0, 0, 0);
+        state->candidate[2] = make_float4(x, y, 0, (x == 0 && y == 0) ? 1.0f : 0.0f);
+    }
+    state->previousStats = make_float2(mean, dev);
+}
+
+#define STAB_BLOCKS 900
+// 各ブロックの勾配行列と残差、信頼度の分子・分母を並列に集計する。
+struct StabSum {
+    float s0, s1, s2, s3, s4, s5, s6;
+
+    __device__ void operator+=(const StabSum& v) {
+        s0 += v.s0;
+        s1 += v.s1;
+        s2 += v.s2;
+        s3 += v.s3;
+        s4 += v.s4;
+        s5 += v.s5;
+        s6 += v.s6;
+    }
+};
+
+__device__ inline StabSum stab_sum(StabSum *tmp, StabSum val, int i) {
+    tmp[i] = val;
+    for (int step = blockDim.x / 2; step; step >>= 1) {
+        __syncthreads();
+        if (i < step) tmp[i] += tmp[i + step];
+    }
+    return i == 0 ? tmp[0] : StabSum{};
+}
+
+// 8×8の外周1ブロックを除く30×30ブロック。候補は微動、原点、相関ピークの順。
+__global__ void stab_measure(const float2 *cur, const float2 *prev,
+                           const StabState *state, StabSum *sums, int round) {
+    const int group = blockIdx.x;
+    const int k = group / STAB_BLOCKS, b = group % STAB_BLOCKS;
+    const float4 c = state->candidate[k];
+    if ((k == 0 && round < 2) || c.w != 0.0f) return;
+    const int i = threadIdx.x;
+    const int2 origin = make_int2((b % 30 + 1) * 8, (b / 30 + 1) * 8);
+    const int2 shift = make_int2(__float2int_rd(-c.x), __float2int_rd(-c.y));
+    const int2 start = make_int2(origin.x + shift.x, origin.y + shift.y);
+    const bool valid = start.x >= 0 && start.y >= 0 && start.x + 8 < STAB_FFT_N && start.y + 8 < STAB_FFT_N;
+    const int p = (origin.y + i / 8) * STAB_FFT_N + origin.x + i % 8;
+    const float gx = (cur[p+1].x - cur[p-1].x) * 0.5f;
+    const float gy = (cur[p+STAB_FFT_N].x - cur[p-STAB_FFT_N].x) * 0.5f;
+    float diff = 0.0f;
+    if (valid) {
+        const int q = p + shift.y * STAB_FFT_N + shift.x;
+        const float2 f = make_float2(-c.x - shift.x, -c.y - shift.y);
+        const float a = prev[q].x + (prev[q+1].x - prev[q].x) * f.x;
+        const float btm = prev[q+STAB_FFT_N].x + (prev[q+STAB_FFT_N+1].x - prev[q+STAB_FFT_N].x) * f.x;
+        const float v = a + (btm - a) * f.y;
+        diff = cur[p].x - (v * state->gainBias.x + state->gainBias.y);
+    }
+    __shared__ StabSum tmp[64];
+    StabSum s = stab_sum(tmp, StabSum{gx*gx, gx*gy, gy*gy, gx*diff, gy*diff, 0, 0}, i);
+    if (i == 0) {
+        const float limit = round == 0 ? 0.5f : round == 1 ? 0.25f : round == 2 ? 0.12f : 0.08f;
+        const float detail = s.s0 + s.s2;
+        const float weight = 1.0f / (detail + 0.012f);
+        const float dist = (s.s3*s.s3 + s.s4*s.s4) / (detail * detail + 1e-12f);
+        const float agree = valid ? weight * expf(-0.5f * dist / (limit * limit)) : 0.0f;
+        s.s0 *= agree;
+        s.s1 *= agree;
+        s.s2 *= agree;
+        s.s3 *= agree;
+        s.s4 *= agree;
+        s.s5 = agree * detail;
+        s.s6 = weight * detail;
+        sums[group] = s;
+    }
+}
+
+__global__ void stab_refine(StabState *state, const StabSum *sums, int round) {
+    const int k = blockIdx.x, i = threadIdx.x;
+    float4 c = state->candidate[k];
+    if ((k == 0 && round < 2) || c.w != 0.0f) return;
+    StabSum s = {};
+    for (int j = i; j < STAB_BLOCKS; j += 128) s += sums[k * STAB_BLOCKS + j];
+    __shared__ StabSum tmp[128];
+    s = stab_sum(tmp, s, i);
+    if (i == 0) {
+        const float det = s.s0 * s.s2 - s.s1 * s.s1;
+        if (det < 1e-6f) {
+            c.z = 0.0f;
+            c.w = 1.0f;
+        } else {
+            c.x -= clamp((s.s2*s.s3 - s.s1*s.s4) / det, -1.0f, 1.0f);
+            c.y -= clamp((s.s0*s.s4 - s.s1*s.s3) / det, -1.0f, 1.0f);
+            c.z = s.s5 / s.s6;
+        }
+        state->candidate[k] = c;
+    }
+}
+
+// 画面全体の移動からパン速度を除き、平滑化した位置と現在位置の差を保持する。
+__global__ void stab_update(StabState *state, int width, int height,
+                          float trust, float damping, float maxShift) {
+    float4 best = state->candidate[0];
+    for (int i = 1; i < 3; i++) {
+        if (state->candidate[i].z > best.z + 0.1f) best = state->candidate[i];
+    }
+    float2 move = make_float2(0, 0);
+    if (best.z < trust) {
+        state->count = state->next = 0;
+        if (best.z < trust * 0.5f) state->correction = make_float2(0.0f, 0.0f);
+    } else {
+        const float2 raw = make_float2(best.x * width / STAB_FFT_N, best.y * height / STAB_FFT_N);
+        state->history[state->next] = raw;
+        state->next = (state->next + 1) % STAB_PAN_FRAMES;
+        const int n = min(state->count + 1, STAB_PAN_FRAMES);
+        state->count = n;
+        if (n >= 3) {
+            // 単発の揺れがパン速度に残らないよう各軸の最大・最小を除く。
+            float2 sum = make_float2(0, 0), lo = raw, hi = raw;
+            for (int i = 0; i < n; i++) {
+                const float2 v = state->history[i];
+                sum += v;
+                lo = make_float2(fminf(lo.x, v.x), fminf(lo.y, v.y));
+                hi = make_float2(fmaxf(hi.x, v.x), fmaxf(hi.y, v.y));
+            }
+            move = raw - (sum - lo - hi) * (1.0f / (n - 2));
+            if (fabsf(move.x) > maxShift || fabsf(move.y) > maxShift) {
+                move = make_float2(0, 0);
+                state->count = state->next = 0;
+            }
+        }
+    }
+    const float2 correction = (state->correction - move) * damping;
+    state->correction.x = fabsf(correction.x) < 0.1f ? 0.0f : clamp(correction.x, -maxShift, maxShift);
+    state->correction.y = fabsf(correction.y) < 0.1f ? 0.0f : clamp(correction.y, -maxShift, maxShift);
+}
+
 template<typename Type, int bit_depth>
 __global__ void kernel_stab_warp(const uint8_t *src, const int srcPitch, uint8_t *dst, const int dstPitch,
-    const int width, const int height, const float shiftX, const float shiftY, const int borderMode, const int fillValue) {
+    const int width, const int height, const StabState *state, const float scaleX, const float scaleY, const int borderMode, const int fillValue) {
     const int ox = blockIdx.x * blockDim.x + threadIdx.x;
     const int oy = blockIdx.y * blockDim.y + threadIdx.y;
     if (ox >= width || oy >= height) return;
 
+    const float shiftX = state->correction.x * scaleX;
+    const float shiftY = state->correction.y * scaleY;
+    if (shiftX == 0.0f && shiftY == 0.0f) {
+        ((Type *)(dst + oy * dstPitch))[ox] = ((const Type *)(src + oy * srcPitch))[ox];
+        return;
+    }
     const float sxF = (float)ox + 0.5f - shiftX;
     const float syF = (float)oy + 0.5f - shiftY;
     const float sxc = sxF - 0.5f;
@@ -192,19 +390,19 @@ static RGY_ERR stab_cross(CUMemBuf *cur, CUMemBuf *prev, CUMemBuf *out, cudaStre
 
 template<typename Type, int bit_depth>
 static RGY_ERR stab_warp_plane(RGYFrameInfo *pOut, const RGYFrameInfo *pInputFrame, RGY_PLANE plane,
-    float shiftX, float shiftY, int border, int fillValue, cudaStream_t stream) {
+    const StabState *state, float scaleX, float scaleY, int border, int fillValue, cudaStream_t stream) {
     const auto src = getPlane(pInputFrame, plane);
     auto dst = getPlane(pOut, plane);
     dim3 block(32, 8);
     dim3 grid(divCeil(src.width, block.x), divCeil(src.height, block.y));
     kernel_stab_warp<Type, bit_depth><<<grid, block, 0, stream>>>(src.ptr[0], src.pitch[0],
-        dst.ptr[0], dst.pitch[0], src.width, src.height, shiftX, shiftY, border, fillValue);
+        dst.ptr[0], dst.pitch[0], src.width, src.height, state, scaleX, scaleY, border, fillValue);
     auto cudaerr = cudaGetLastError();
     return (cudaerr == cudaSuccess) ? RGY_ERR_NONE : err_to_rgy(cudaerr);
 }
 
 static RGY_ERR stab_warp_frame(RGYFrameInfo *pOut, const RGYFrameInfo *pInputFrame, const VppStab& prm,
-    float shiftX, float shiftY, cudaStream_t stream) {
+    const StabState *state, cudaStream_t stream) {
     const int planes = std::min<int>(RGY_CSP_PLANES[pInputFrame->csp], RGY_CSP_PLANES[rgy_csp_no_alpha(pInputFrame->csp)]);
     const int bitDepth = RGY_CSP_BIT_DEPTH[pInputFrame->csp];
     const auto pY = getPlane(pInputFrame, RGY_PLANE_Y);
@@ -216,14 +414,14 @@ static RGY_ERR stab_warp_frame(RGYFrameInfo *pOut, const RGYFrameInfo *pInputFra
     }
     const int chromaFill = 1 << (bitDepth - 1);
     for (int i = 0; i < planes; i++) {
-        const float planeShiftX = (i == 0) ? shiftX : (shiftX / (float)subX);
-        const float planeShiftY = (i == 0) ? shiftY : (shiftY / (float)subY);
+        const float scaleX = prm.strength / (i == 0 ? 1 : subX);
+        const float scaleY = prm.strength / (i == 0 ? 1 : subY);
         const int fillValue = (i == 0) ? 0 : chromaFill;
         RGY_ERR sts = RGY_ERR_NONE;
         if (bitDepth > 8) {
-            sts = stab_warp_plane<uint16_t, 16>(pOut, pInputFrame, (RGY_PLANE)i, planeShiftX, planeShiftY, prm.border, fillValue, stream);
+            sts = stab_warp_plane<uint16_t, 16>(pOut, pInputFrame, (RGY_PLANE)i, state, scaleX, scaleY, prm.border, fillValue, stream);
         } else {
-            sts = stab_warp_plane<uint8_t, 8>(pOut, pInputFrame, (RGY_PLANE)i, planeShiftX, planeShiftY, prm.border, fillValue, stream);
+            sts = stab_warp_plane<uint8_t, 8>(pOut, pInputFrame, (RGY_PLANE)i, state, scaleX, scaleY, prm.border, fillValue, stream);
         }
         if (sts != RGY_ERR_NONE) return sts;
     }
@@ -236,12 +434,10 @@ NVEncFilterStab::NVEncFilterStab() :
     m_prevFreq(),
     m_corrFreq(),
     m_corrReal(),
-    m_corrHost(),
-    m_havePrev(false),
-    m_smoothShiftX(0.0f),
-    m_smoothShiftY(0.0f),
-    m_haveSmoothing(false),
-    m_lowTrustFrames(0) {
+    m_prevReal(),
+    m_sums(),
+    m_state(),
+    m_havePrev(false) {
     m_name = _T("stab");
 }
 
@@ -306,13 +502,10 @@ RGY_ERR NVEncFilterStab::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RG
     if ((sts = allocWorkBuf(m_prevFreq, fftBytes, _T("prevFreq"))) != RGY_ERR_NONE) return sts;
     if ((sts = allocWorkBuf(m_corrFreq, fftBytes, _T("corrFreq"))) != RGY_ERR_NONE) return sts;
     if ((sts = allocWorkBuf(m_corrReal, fftBytes, _T("corrReal"))) != RGY_ERR_NONE) return sts;
-    m_corrHost.assign((size_t)STAB_FFT_N * (size_t)STAB_FFT_N * 2, 0.0f);
-
+    if ((sts = allocWorkBuf(m_prevReal, fftBytes, _T("prevReal"))) != RGY_ERR_NONE) return sts;
+    if ((sts = allocWorkBuf(m_sums, 3 * STAB_BLOCKS * sizeof(StabSum), _T("sums"))) != RGY_ERR_NONE) return sts;
+    if ((sts = allocWorkBuf(m_state, sizeof(StabState), _T("state"))) != RGY_ERR_NONE) return sts;
     m_havePrev = false;
-    m_smoothShiftX = 0.0f;
-    m_smoothShiftY = 0.0f;
-    m_haveSmoothing = false;
-    m_lowTrustFrames = 0;
 
     setFilterInfo(prm->print());
     m_param = prm;
@@ -342,78 +535,33 @@ RGY_ERR NVEncFilterStab::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInf
     if ((sts = stab_fft_1d(m_srcReal.get(), m_curFreq.get(), 1, +1.0f, stream)) != RGY_ERR_NONE) return sts;
     if ((sts = stab_fft_1d(m_curFreq.get(), m_curFreq.get(), STAB_FFT_N, +1.0f, stream)) != RGY_ERR_NONE) return sts;
 
-    bool haveCorrelation = false;
-    int peakX = 0, peakY = 0;
-    float peakValue = 0.0f, meanValue = 1.0f, refineX = 0.0f, refineY = 0.0f;
     if (m_havePrev) {
         if ((sts = stab_cross(m_curFreq.get(), m_prevFreq.get(), m_corrFreq.get(), stream)) != RGY_ERR_NONE) return sts;
         if ((sts = stab_fft_1d(m_corrFreq.get(), m_corrReal.get(), 1, -1.0f, stream)) != RGY_ERR_NONE) return sts;
         if ((sts = stab_fft_1d(m_corrReal.get(), m_corrReal.get(), STAB_FFT_N, -1.0f, stream)) != RGY_ERR_NONE) return sts;
-        auto cudaerr = cudaMemcpyAsync(m_corrHost.data(), m_corrReal->ptr, m_corrReal->nSize, cudaMemcpyDeviceToHost, stream);
-        if (cudaerr != cudaSuccess) return err_to_rgy(cudaerr);
-        cudaerr = cudaStreamSynchronize(stream);
-        if (cudaerr != cudaSuccess) return err_to_rgy(cudaerr);
-
-        const int N = STAB_FFT_N;
-        float pk = m_corrHost[0];
-        int pi = 0;
-        double sum = 0.0;
-        for (int i = 0; i < N * N; i++) {
-            const float v = m_corrHost[(size_t)i * 2];
-            sum += (double)v;
-            if (v > pk) {
-                pk = v;
-                pi = i;
-            }
-        }
-        peakX = pi % N;
-        peakY = pi / N;
-        peakValue = pk;
-        meanValue = (float)(sum / (double)(N * N));
-        auto getPx = [&](int x, int y) -> float {
-            if (x < 0) x += N; else if (x >= N) x -= N;
-            if (y < 0) y += N; else if (y >= N) y -= N;
-            return m_corrHost[((size_t)y * (size_t)N + (size_t)x) * 2];
-        };
-        refineX = stab_parabolic_refine(getPx(peakX - 1, peakY), getPx(peakX, peakY), getPx(peakX + 1, peakY));
-        refineY = stab_parabolic_refine(getPx(peakX, peakY - 1), getPx(peakX, peakY), getPx(peakX, peakY + 1));
-        haveCorrelation = true;
     }
-
-    float rawShiftX = 0.0f, rawShiftY = 0.0f, trust = 0.0f;
-    if (haveCorrelation) {
-        int sx = peakX;
-        int sy = peakY;
-        if (sx > STAB_FFT_N / 2) sx -= STAB_FFT_N;
-        if (sy > STAB_FFT_N / 2) sy -= STAB_FFT_N;
-        rawShiftX = ((float)sx + refineX) * (float)prm->frameOut.width / (float)STAB_FFT_N;
-        rawShiftY = ((float)sy + refineY) * (float)prm->frameOut.height / (float)STAB_FFT_N;
-        trust = (meanValue > 1e-12f) ? (peakValue / meanValue) : 0.0f;
-        const float trustNorm = trust / (trust + 100.0f);
-        rawShiftX = clamp(rawShiftX, -prm->stab.max_shift, prm->stab.max_shift);
-        rawShiftY = clamp(rawShiftY, -prm->stab.max_shift, prm->stab.max_shift);
-        if (trustNorm < prm->stab.trust_threshold) {
-            m_lowTrustFrames++;
-        } else if (!m_haveSmoothing) {
-            m_smoothShiftX = rawShiftX;
-            m_smoothShiftY = rawShiftY;
-            m_haveSmoothing = true;
-        } else {
-            const float d = prm->stab.damping;
-            m_smoothShiftX = d * m_smoothShiftX + (1.0f - d) * rawShiftX;
-            m_smoothShiftY = d * m_smoothShiftY + (1.0f - d) * rawShiftY;
+    auto state = (StabState *)m_state->ptr;
+    auto sums = (StabSum *)m_sums->ptr;
+    stab_prepare<<<1, 256, 0, stream>>>((const float2 *)m_srcReal->ptr, (const float2 *)m_corrReal->ptr, state, !m_havePrev);
+    if ((sts = err_to_rgy(cudaGetLastError())) != RGY_ERR_NONE) return sts;
+    if (m_havePrev) {
+        for (int round = 0; round < 5; round++) {
+            stab_measure<<<3 * STAB_BLOCKS, 64, 0, stream>>>((const float2 *)m_srcReal->ptr, (const float2 *)m_prevReal->ptr, state, sums, round);
+            if ((sts = err_to_rgy(cudaGetLastError())) != RGY_ERR_NONE) return sts;
+            stab_refine<<<3, 128, 0, stream>>>(state, sums, round);
+            if ((sts = err_to_rgy(cudaGetLastError())) != RGY_ERR_NONE) return sts;
         }
-    }
-
-    if (m_haveSmoothing) {
-        sts = stab_warp_frame(ppOutputFrames[0], pInputFrame, prm->stab,
-            prm->stab.strength * m_smoothShiftX, prm->stab.strength * m_smoothShiftY, stream);
+        stab_update<<<1, 1, 0, stream>>>(state, prm->frameOut.width, prm->frameOut.height,
+            prm->stab.trust_threshold, prm->stab.damping, prm->stab.max_shift);
+        if ((sts = err_to_rgy(cudaGetLastError())) != RGY_ERR_NONE) return sts;
+        sts = stab_warp_frame(ppOutputFrames[0], pInputFrame, prm->stab, state, stream);
     } else {
         sts = copyFrameAsync(ppOutputFrames[0], pInputFrame, stream);
     }
     if (sts != RGY_ERR_NONE) return sts;
 
     std::swap(m_curFreq, m_prevFreq);
+    std::swap(m_srcReal, m_prevReal);
     m_havePrev = true;
 
     ppOutputFrames[0]->timestamp = pInputFrame->timestamp;
@@ -425,19 +573,14 @@ RGY_ERR NVEncFilterStab::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInf
 }
 
 void NVEncFilterStab::close() {
-    if (m_lowTrustFrames > 0) {
-        AddMessage(RGY_LOG_INFO, _T("stab: rejected %d low-trust frames during analysis.\n"), m_lowTrustFrames);
-    }
     m_srcReal.reset();
     m_curFreq.reset();
     m_prevFreq.reset();
     m_corrFreq.reset();
     m_corrReal.reset();
-    m_corrHost.clear();
+    m_prevReal.reset();
+    m_sums.reset();
+    m_state.reset();
     m_havePrev = false;
-    m_smoothShiftX = 0.0f;
-    m_smoothShiftY = 0.0f;
-    m_haveSmoothing = false;
-    m_lowTrustFrames = 0;
     m_frameBuf.clear();
 }
