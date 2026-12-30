@@ -1,5 +1,24 @@
 # NVEnc Release Notes
 
+## 9.46
+
+- Fix combing remaining in 60p output of [--vpp-kfm](./NVEncC_Options.en.md#--vpp-kfm-param1value1param2value2) due to a still-frame decision mismatch.
+- Load `libvsscript.so` on Linux when the traditional VapourSynth library name is not found.
+- Share bob output of [--vpp-rtgmc](./NVEncC_Options.en.md#--vpp-rtgmc-param1value1) and the source cache of [--vpp-kfm](./NVEncC_Options.en.md#--vpp-kfm-param1value1param2value2) with zero-copy to reduce unnecessary frame copies.
+- Fix correction direction and scene-change detection of [--vpp-stab](./NVEncC_Options.en.md#--vpp-stab-param1value1param2value2), and process from motion estimation to correction on the GPU. ( QSVEnc#357 )
+- Round CUDA output to the specified bit depth, and align luma and chroma rounding in P010 raw output. ( QSVEnc#358 )
+- Synchronize the output header and error state between threads, and reflect mux failures during shutdown in the exit code. ( QSVEnc#360 )
+- Fix audio or subtitles being dropped on short videos when the output thread is delayed. ( QSVEnc#360 )
+- Support multiple HEVC SEI messages, temporal layers, and AV1 HDR10+ version 0 in [--dhdr10-info copy](./NVEncC_Options.en.md#--dhdr10-info-copy-hevc-av1). ( QSVEnc#353 )
+- Fix HDR10+ metadata being lost or shifted during denoise, deinterlace, [--vpp-ivtc](./NVEncC_Options.en.md#--vpp-ivtc-param1value1param2value2), and frame decimation with [--dhdr10-info copy](./NVEncC_Options.en.md#--dhdr10-info-copy-hevc-av1). ( QSVEnc#352 )
+- Keep NV12 and P010 UV pitch for [--raw](./NVEncC_Options.en.md#--raw) and shared-memory input.
+- Fix row-end handling and rounding in color conversion, and add scalar/AVX512BW conversion and `--check-csp`. ( QSVEnc#351 )
+- Speed up CUDA Spline/Lanczos [--vpp-resize](./NVEncC_Options.en.md#--vpp-resize-string-or-param1value1param2value2) with a single-kernel separable convolution, and implement Gauss interpolation.
+- Fix resize integer conversion truncating fractions, so Jinc could not output the maximum value. ( QSVEnc#356 )
+- Fix [--vpp-bm3d](./NVEncC_Options.en.md#--vpp-bm3d-param1value1param2value2) rejecting 16-bit internal format. ( QSVEnc#355 )
+- Add [--bframes-ignore-cap](./NVEncC_Options.en.md#--bframes-ignore-cap) to allow [--bframes](./NVEncC_Options.en.md#-b---bframes-int) above the maximum reported by the driver. ( #827 )
+- Fix out-of-range access when releasing buffers with a large B-frame count, and the order of applying [--bluray](./NVEncC_Options.en.md#--bluray-h264) limits. ( #827 )
+
 ## 9.45
 
 - Add [--vpp-mosquitonr](./NVEncC_Options.en.md#--vpp-mosquitonr-param1value1param2value2) to reduce mosquito noise around edges.
