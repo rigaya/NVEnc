@@ -148,6 +148,11 @@ static void referenceChroma(const ConvertCSP& entry, const void **src, void **ds
 
 // 422→444は参照式がないので、crop済みの入力を同じ変換に通した結果と比較する。
 static bool selfReferencePair(RGY_CSP from, RGY_CSP to) {
+    // 4:2:0のplanar出力と、packed 4:2:2からNV12への変換も参照式がないので、
+    // crop済みの入力を同じ変換に通した結果と比較して、cropの読み出し位置を検査する。
+    if (RGY_CSP_CHROMA_FORMAT[from] == RGY_CHROMAFMT_YUV420 && RGY_CSP_CHROMA_FORMAT[to] == RGY_CHROMAFMT_YUV420
+        && to != RGY_CSP_NV12 && to != RGY_CSP_P010) return true;
+    if ((from == RGY_CSP_YUY2 || from == RGY_CSP_UYVY) && to == RGY_CSP_NV12) return true;
     return (from == RGY_CSP_YUV422 || (from >= RGY_CSP_YUV422_09 && from <= RGY_CSP_YUV422_16)) && is444(to);
 }
 
@@ -171,8 +176,46 @@ static bool checkScalarPair(RGY_CSP from, RGY_CSP to) {
     }
 }
 
+// packed 4:2:2→NV12のスカラー版はdst[1]を使わずY面の直後にUVを書くので、面を分ける通常の検査とは別に扱う。
+// cropありの出力が、入力位置を先に合わせたcropなしの出力と一致することを確認する。
+static bool checkPacked422Crop(const ConvertCSP& entry, const Case& c, int field) {
+    const int width = c.width + c.left + c.right;
+    const int outHeight = c.rows;
+    const int height = outHeight + c.top + c.bottom;
+    const int srcPitch = width * 2 + c.srcPadding;
+    const int dstPitch = c.width + c.padding;
+    const int guard = 1024;
+    constexpr uint8_t sentinel = 0xcd;
+    std::vector<uint8_t> input((size_t)srcPitch * height + guard);
+    unsigned seed = 0x64327u;
+    for (auto& v : input) {
+        seed = seed * 1664525u + 1013904223u;
+        v = (uint8_t)(seed >> 24);
+    }
+    std::vector<uint8_t> expected((size_t)dstPitch * outHeight * 3 / 2 + 2 * guard, sentinel);
+    auto actual = expected;
+    const void *src[4] = { input.data() };
+    const void *cropped[4] = { input.data() + (size_t)c.top * srcPitch + c.left * 2 };
+    void *dstExpected[4] = { expected.data() + guard };
+    void *dstActual[4] = { actual.data() + guard };
+    int noCrop[4] = {};
+    int crop[4] = { c.left, c.top, c.right, c.bottom };
+    entry.func[field](dstExpected, cropped, c.width, srcPitch, srcPitch, dstPitch, dstPitch, outHeight, outHeight, 0, 1, noCrop);
+    for (int id = 0; id < c.threads; id++) {
+        entry.func[field](dstActual, src, width, srcPitch, srcPitch, dstPitch, dstPitch, height, outHeight, id, c.threads, crop);
+    }
+    if (expected == actual) return true;
+    const int offset = (int)(std::mismatch(expected.begin(), expected.end(), actual.begin()).first - expected.begin()) - guard;
+    _ftprintf(stderr, _T("幅=%d crop=%d,%d,%d,%d pitch=%d 行=%d 行内バイト=%d\n"),
+        width, c.left, c.top, c.right, c.bottom, dstPitch, offset / dstPitch, offset % dstPitch);
+    return false;
+}
+
 // 先頭スレッドだけでも次の担当範囲への書き込みを検出できるよう、各担当を独立に検査する。
 static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const Case& c, int field) {
+    if (simd.simd == RGY_SIMD::NONE && (simd.csp_from == RGY_CSP_YUY2 || simd.csp_from == RGY_CSP_UYVY) && simd.csp_to == RGY_CSP_NV12) {
+        return checkPacked422Crop(simd, c, field);
+    }
     const bool half = RGY_CSP_CHROMA_FORMAT[simd.csp_from] == RGY_CHROMAFMT_YUV420;
     const bool dstHalf = RGY_CSP_CHROMA_FORMAT[simd.csp_to] == RGY_CHROMAFMT_YUV420;
     const bool packed422 = simd.csp_from == RGY_CSP_YUY2;
@@ -227,8 +270,7 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
         for (int p = 0; p < planes; p++) ptr[p] = out[p].data() + guard;
         return ptr;
     };
-    // スカラー版のP010入力には左cropをバイト単位で加算する経路がある。
-    // 比較側だけ入力位置を先に合わせ、cropなしの変換で期待値を作る。
+    // 比較側は入力位置を画素単位で先に合わせ、cropなしの変換で期待値を作る。
     const void *cropped[4] = {};
     for (int p = 0; p < srcPlanes; p++) {
         const int y = p && half ? c.top / 2 : c.top;

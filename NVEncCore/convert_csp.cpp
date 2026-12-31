@@ -428,7 +428,7 @@ static void RGY_FORCEINLINE convert_nv12_to_yv12_c_base(void **dst, const void *
     // Y plane
     if (!uv_only) {
         const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-        const char *srcYLine = (const char *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left;
+        const char *srcYLine = (const char *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left * sizeof(Tin);
         char *dstLine = (char *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
         for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
             if (in_bit_depth == out_bit_depth && sizeof(Tin) == sizeof(Tout)) {
@@ -445,7 +445,7 @@ static void RGY_FORCEINLINE convert_nv12_to_yv12_c_base(void **dst, const void *
 
     // UV planes
     const auto uv_range = thread_y_range(crop_up >> 1, (height - crop_bottom) >> 1, thread_id, thread_n);
-    const char *srcUVLine = (const char *)src[1] + src_uv_pitch_byte * uv_range.start_src + crop_left;
+    const char *srcUVLine = (const char *)src[1] + src_uv_pitch_byte * uv_range.start_src + crop_left * sizeof(Tin);
     char *dstUline = (char *)dst[1] + dst_uv_pitch_byte * uv_range.start_dst;
     char *dstVline = (char *)dst[2] + dst_uv_pitch_byte * uv_range.start_dst;
     for (int y = 0; y < uv_range.len; y++, srcUVLine += src_uv_pitch_byte, dstUline += dst_uv_pitch_byte, dstVline += dst_uv_pitch_byte) {
@@ -504,10 +504,7 @@ void convert_p010_to_yuv420_10_c(void **dst, const void **src, int width, int sr
 }
 
 void convert_p010_to_yuv420_09_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    // 既存のスカラー実装は左端をバイト単位で加算するため、先に画素単位で合わせる。
-    const void *planes[] = { (const uint16_t *)src[0] + crop[0], (const uint16_t *)src[1] + crop[0] };
-    int adjusted[] = { 0, crop[1], crop[2], crop[3] };
-    convert_nv12_to_yv12_c_base<uint16_t, 16, uint16_t, 9, false>(dst, planes, width - crop[0], src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, adjusted);
+    convert_nv12_to_yv12_c_base<uint16_t, 16, uint16_t, 9, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
 template<typename Tin, int in_bit_depth, typename Tout, int out_bit_depth, bool uv_only>
@@ -522,7 +519,7 @@ static void RGY_FORCEINLINE convert_yv12_to_yv12_c_base(void **dst, const void *
     // Y plane
     if (!uv_only) {
         const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-        const char *srcYLine = (const char *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left;
+        const char *srcYLine = (const char *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left * sizeof(Tin);
         char *dstLine = (char *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
         for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
             if (in_bit_depth == out_bit_depth && sizeof(Tin) == sizeof(Tout)) {
@@ -540,7 +537,7 @@ static void RGY_FORCEINLINE convert_yv12_to_yv12_c_base(void **dst, const void *
     // UV planes
     const auto uv_range = thread_y_range(crop_up >> 1, (height - crop_bottom) >> 1, thread_id, thread_n);
     for (int i = 1; i <= 2; i++) {
-        const char *srcCLine = (const char *)src[i] + src_uv_pitch_byte * uv_range.start_src + (crop_left >> 1);
+        const char *srcCLine = (const char *)src[i] + src_uv_pitch_byte * uv_range.start_src + (crop_left >> 1) * sizeof(Tin);
         char *dstCline = (char *)dst[i] + dst_uv_pitch_byte * uv_range.start_dst;
         for (int y = 0; y < uv_range.len; y++, srcCLine += src_uv_pitch_byte, dstCline += dst_uv_pitch_byte) {
             if (in_bit_depth == out_bit_depth && sizeof(Tin) == sizeof(Tout)) {
@@ -675,7 +672,7 @@ void convert_yuy2_uyvy_to_nv12(void **dst_array, const void **src_array, int wid
     for (int y = y_range.start_dst; y < (y_range.start_dst + y_range.len); y += 2) {
         uint8_t *dstY = dstYFrame +   dst_y_pitch_byte * y;
         uint8_t *dstC = dstCFrame + ((dst_y_pitch_byte * y) >> 1);
-        uint8_t *srcP = srcFrame  +   src_y_pitch_byte * (y + crop_up) + crop_left;
+        uint8_t *srcP = srcFrame  +   src_y_pitch_byte * (y + crop_up) + crop_left * 2; // packed 4:2:2は1画素2バイト
         const int x_fin = width - crop_right - crop_left;
         for (int x = 0; x < x_fin; x += 2, dstY += 2, dstC += 2, srcP += 4) {
             dstY[0*dst_y_pitch_byte  + 0] = srcP[0*src_y_pitch_byte + y0_idx];
@@ -714,7 +711,7 @@ void convert_yuy2_uyvy_to_nv12_i(void **dst_array, const void **src_array, int w
     for (int y = y_range.start_dst; y < (y_range.start_dst + y_range.len); y += 4) {
         uint8_t *dstY = dstYFrame +   dst_y_pitch_byte * y;
         uint8_t *dstC = dstCFrame + ((dst_y_pitch_byte * y) >> 1);
-        uint8_t *srcP = srcFrame  +   src_y_pitch_byte * (y + crop_up) + crop_left;
+        uint8_t *srcP = srcFrame  +   src_y_pitch_byte * (y + crop_up) + crop_left * 2; // packed 4:2:2は1画素2バイト
         const int x_fin = width - crop_right - crop_left;
         for (int x = 0; x < x_fin; x += 2, dstY += 2, dstC += 2, srcP += 4) {
             dstY[0*dst_y_pitch_byte   + 0] = srcP[0*src_y_pitch_byte + y0_idx];
