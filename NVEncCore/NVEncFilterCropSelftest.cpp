@@ -161,12 +161,6 @@ public:
             mes = _T(" 以前のケースの不正アクセスでCUDAが使えないため未実行");
             return RGY_ERR_UNKNOWN;
         }
-        // NV24はchroma formatがYUV444のためフィルタがplanarの3面として読み、nullptrの面にアクセスする。
-        // CUDAは不正アクセスの後はプロセスを終了するまで使えず残りのケースを検査できないので、実行せず失敗とする。
-        if (m_dev->info.csp == RGY_CSP_NV24 && csp != RGY_CSP_NV24) {
-            mes = _T(" NV24入力の変換はフィルタが不正アドレスを読むため未実行");
-            return RGY_ERR_UNKNOWN;
-        }
         RGYFrameInfo srcFrame = m_dev->info;
         srcFrame.picstruct = interlace ? RGY_PICSTRUCT_FRAME_TFF : RGY_PICSTRUCT_FRAME;
 

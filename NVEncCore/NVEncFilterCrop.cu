@@ -2824,8 +2824,15 @@ RGY_ERR NVEncFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const
         const auto planeInputV = getPlane(pInputFrame, RGY_PLANE_V);
         auto planeOutputU = getPlane(pOutputFrame, RGY_PLANE_U);
         auto planeOutputV = getPlane(pOutputFrame, RGY_PLANE_V);
-        convertYBitDepth(&planeOutputU, &planeInputU, stream);
-        convertYBitDepth(&planeOutputV, &planeInputV, stream);
+        //未対応のbit深度の組では何も書かないので、戻り値を捨てると色差が未書き込みのまま成功扱いになる
+        auto sts = convertYBitDepth(&planeOutputU, &planeInputU, stream);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        sts = convertYBitDepth(&planeOutputV, &planeInputV, stream);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
         return RGY_ERR_NONE;
     }
     // NV12 - UV
@@ -3124,13 +3131,21 @@ RGY_ERR NVEncFilterCspCrop::convertCspFromYUV444(RGYFrameInfo *pOutputFrame, con
         const auto planeInputV = getPlane(pInputFrame, RGY_PLANE_V);
         auto planeOutputU = getPlane(pOutputFrame, RGY_PLANE_U);
         auto planeOutputV = getPlane(pOutputFrame, RGY_PLANE_V);
-        convertYBitDepth(&planeOutputU, &planeInputU, stream);
-        convertYBitDepth(&planeOutputV, &planeInputV, stream);
+        //未対応のbit深度の組では何も書かないので、戻り値を捨てると色差が未書き込みのまま成功扱いになる
+        auto sts = convertYBitDepth(&planeOutputU, &planeInputU, stream);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        sts = convertYBitDepth(&planeOutputV, &planeInputV, stream);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
         CUDA_DEBUG_SYNC_ERR;
         return RGY_ERR_NONE;
     }
     AddMessage(RGY_LOG_ERROR, _T("unsupported csp conversion: %s -> %s.\n"), RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp]);
-    return RGY_ERR_NONE;
+    //ここでRGY_ERR_NONEを返すと、色差が未書き込みの出力がエラーなしで後段に渡る
+    return RGY_ERR_UNSUPPORTED;
 }
 
 RGY_ERR NVEncFilterCspCrop::convertCspFromRGB(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, cudaStream_t stream) {
@@ -3487,6 +3502,23 @@ static RGY_CSP yuv444IntermediateCspForCrop(const RGY_CSP csp) {
     return (RGY_CSP_BIT_DEPTH[csp] > 8) ? RGY_CSP_YUV444_16 : RGY_CSP_YUV444;
 }
 
+//packed YUVへ書き出す変換カーネルはない
+static bool cspIsPackedYUV(const RGY_CSP csp) {
+    switch (csp) {
+    case RGY_CSP_YUY2:
+    case RGY_CSP_UYVY:
+    case RGY_CSP_Y210:
+    case RGY_CSP_Y216:
+    case RGY_CSP_VUYA:
+    case RGY_CSP_VUYA_16:
+    case RGY_CSP_Y410:
+    case RGY_CSP_Y416:
+        return true;
+    default:
+        return false;
+    }
+}
+
 RGY_ERR NVEncFilterCspCrop::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) {
     RGY_ERR sts = RGY_ERR_NONE;
     m_pLog = pPrintMes;
@@ -3513,6 +3545,15 @@ RGY_ERR NVEncFilterCspCrop::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr
         && RGY_CSP_CHROMA_FORMAT[pCropParam->frameOut.csp] == RGY_CHROMAFMT_YUV420
         && (pCropParam->frameIn.picstruct & RGY_PICSTRUCT_INTERLACED) != 0) {
         pCropParam->frameOut.csp = (RGY_CSP_BIT_DEPTH[pCropParam->frameOut.csp] > 8) ? RGY_CSP_YUV444_16 : RGY_CSP_YUV444;
+    }
+    //cspの組だけで変換できないと分かるものは初期化で断る。それ以外の非対応(インタレ等を含む)は実行時に返す。
+    if (pCropParam->frameOut.csp != pCropParam->frameIn.csp
+        //NV24はchroma formatがYUV444のため、3面のplanarとして読んで存在しない面(nullptr)にアクセスしてしまう
+        && (pCropParam->frameIn.csp == RGY_CSP_NV24
+            //packed YUVは1面目のコピーがpitch不足のCUDAエラーになり、非対応と区別できない
+            || cspIsPackedYUV(pCropParam->frameOut.csp))) {
+        AddMessage(RGY_LOG_ERROR, _T("unsupported csp conversion: %s -> %s.\n"), RGY_CSP_NAMES[pCropParam->frameIn.csp], RGY_CSP_NAMES[pCropParam->frameOut.csp]);
+        return RGY_ERR_UNSUPPORTED;
     }
     pCropParam->frameOut.picstruct = pCropParam->frameIn.picstruct;
     pCropParam->frameOut.height = pCropParam->frameIn.height - pCropParam->crop.e.bottom - pCropParam->crop.e.up;
@@ -3761,6 +3802,11 @@ RGY_ERR NVEncFilterCspCrop::run_filter(const RGYFrameInfo *pInputFrame, RGYFrame
         } else {
             AddMessage(RGY_LOG_ERROR, _T("converting csp from %s is not supported.\n"), RGY_CSP_NAMES[pCropParam->frameIn.csp]);
             sts = RGY_ERR_UNSUPPORTED;
+        }
+        //変換の失敗はここで返す。以前はアルファのコピーの戻り値で上書きされ、
+        //未対応の変換でも成功扱いになって、壊れた出力がそのままエンコードされていた。
+        if (sts != RGY_ERR_NONE) {
+            return sts;
         }
         sts = copyPlaneAlphaAsync(ppOutputFrames[0], pInputFrame, stream);
         if (sts != RGY_ERR_NONE) {
