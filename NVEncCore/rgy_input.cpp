@@ -167,8 +167,8 @@ int RGYConvertCSP::run(int interlaced, void **dst, const void **src, int width, 
                         prm->width, prm->src_y_pitch_byte, prm->src_uv_pitch_byte, prm->dst_y_pitch_byte, prm->dst_uv_pitch_byte,
                         prm->height, prm->dst_height, ithId, threadN, prm->crop);
                     if (alphafunc) {
-                        const int dstPlaneOffset = RGY_CSP_PLANES[csp_from] - 1;
-                        const int srcPlaneOffset = RGY_CSP_PLANES[csp_to] - 1;
+                        const int dstPlaneOffset = RGY_CSP_PLANES[csp_to] - 1;
+                        const int srcPlaneOffset = RGY_CSP_PLANES[csp_from] - 1;
                         alphafunc(prm->dst + dstPlaneOffset, prm->src + srcPlaneOffset,
                             prm->width, prm->src_y_pitch_byte, 0, prm->dst_y_pitch_byte, prm->dst_uv_pitch_byte,
                             prm->height, prm->dst_height, ithId, threadN, prm->crop);
@@ -202,8 +202,8 @@ int RGYConvertCSP::run(int interlaced, void **dst, const void **src, int width, 
             width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte,
             height, dst_height, 0, 1, crop);
         if (m_alpha) {
-            const int dstPlaneOffset = RGY_CSP_PLANES[m_csp_from] - 1;
-            const int srcPlaneOffset = RGY_CSP_PLANES[m_csp_to] - 1;
+            const int dstPlaneOffset = RGY_CSP_PLANES[m_csp_to] - 1;
+            const int srcPlaneOffset = RGY_CSP_PLANES[m_csp_from] - 1;
             m_alpha(dst + dstPlaneOffset, src + srcPlaneOffset,
                 width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte,
                 height, dst_height, 0, 1, crop);

@@ -594,8 +594,17 @@ static void RGY_FORCEINLINE convert_rgb_to_rgb32_simd(void **dst, const void **s
     uint8_t *srcGLine = (uint8_t *)src[(plane_from >>  8) & 0xff] + src_y_pitch_byte * y_range.start_src + crop_left;
     uint8_t *srcBLine = (uint8_t *)src[(plane_from >> 16) & 0xff] + src_y_pitch_byte * y_range.start_src + crop_left;
     uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
+    // 4番目の面番号が0xff以外なら、その面を4バイト目(アルファ)に書く。0xffなら0を書く。
+    // MSVCはラムダ内のif constexprで非staticのconstexprローカルを参照できないためstaticにする。
+    static constexpr uint32_t plane_a = (plane_from >> 24) & 0xff;
+    const uint8_t *srcALine = nullptr;
+    if constexpr (plane_a != 0xff) {
+        srcALine = (const uint8_t *)src[plane_a] + src_y_pitch_byte * y_range.start_src + crop_left;
+    }
     for (int y = 0; y < y_range.len; y++, dstLine += dst_y_pitch_byte, srcRLine += src_y_pitch_byte, srcGLine += src_y_pitch_byte, srcBLine += src_y_pitch_byte) {
         const int pixels = width - crop_left - crop_right;
+        const uint8_t *lineA = nullptr;
+        if constexpr (plane_a != 0xff) lineA = srcALine + (size_t)src_y_pitch_byte * y;
         csp_simd_loop<16>(pixels, [&](int x) {
             auto ptr_srcR = srcRLine + x;
             auto ptr_srcG = srcGLine + x;
@@ -607,8 +616,10 @@ static void RGY_FORCEINLINE convert_rgb_to_rgb32_simd(void **dst, const void **s
 
             __m128i xRG0 = _mm_unpacklo_epi8(xR, xG);
             __m128i xRG1 = _mm_unpackhi_epi8(xR, xG);
-            __m128i xB0 = _mm_unpacklo_epi8(xB, _mm_setzero_si128());
-            __m128i xB1 = _mm_unpackhi_epi8(xB, _mm_setzero_si128());
+            __m128i xA = _mm_setzero_si128();
+            if constexpr (plane_a != 0xff) xA = _mm_loadu_si128((const __m128i *)(lineA + x));
+            __m128i xB0 = _mm_unpacklo_epi8(xB, xA);
+            __m128i xB1 = _mm_unpackhi_epi8(xB, xA);
 
             __m128i x0 = _mm_unpacklo_epi16(xRG0, xB0);
             __m128i x1 = _mm_unpackhi_epi16(xRG0, xB0);
@@ -624,7 +635,8 @@ static void RGY_FORCEINLINE convert_rgb_to_rgb32_simd(void **dst, const void **s
                 dstLine[4 * x] = srcRLine[x];
                 dstLine[4 * x + 1] = srcGLine[x];
                 dstLine[4 * x + 2] = srcBLine[x];
-                dstLine[4 * x + 3] = 0;
+                if constexpr (plane_a != 0xff) dstLine[4 * x + 3] = lineA[x];
+                else dstLine[4 * x + 3] = 0;
             }
         });
     }

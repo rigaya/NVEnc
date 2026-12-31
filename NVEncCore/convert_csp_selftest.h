@@ -35,7 +35,17 @@ static void referenceRGB(RGY_CSP from, RGY_CSP to, const void **src, int srcPitc
         const int offset = (reverse ? h - 1 - y : y) * srcPitch;
         for (int x = 0; x < w; x++) {
             const auto pixel = (const uint8_t *)src[0] + offset + x * in;
-            if (out) {
+            if (out && !in) {
+                // planar入力からpacked RGB32。4バイト目は入力のアルファ、A面がなければ0。
+                auto d = (uint8_t *)dst[0] + y * dstPitch + x * out;
+                const bool gbr = from == RGY_CSP_GBR || from == RGY_CSP_GBRA;
+                for (int c = 0; c < 3; c++) {
+                    const int plane = gbr ? (c + 2) % 3 : c;
+                    d[to == RGY_CSP_BGR32 ? 2 - c : c] = ((const uint8_t *)src[plane])[offset + x];
+                }
+                const bool alpha = from == RGY_CSP_RGBA || from == RGY_CSP_GBRA;
+                d[3] = alpha ? ((const uint8_t *)src[3])[offset + x] : 0;
+            } else if (out) {
                 auto d = (uint8_t *)dst[0] + y * dstPitch + x * out;
                 const int r = to == RGY_CSP_BGR24 || to == RGY_CSP_BGR32 ? 0 : 2;
                 d[0] = pixel[r];
@@ -155,7 +165,8 @@ static bool checkScalarPair(RGY_CSP from, RGY_CSP to) {
     case RGY_CSP_BGR32R: return to == RGY_CSP_BGR32 || to == RGY_CSP_RGB || to == RGY_CSP_RGBA;
     case RGY_CSP_RGB32: return to == RGY_CSP_RGBA;
     case RGY_CSP_ARGB32: case RGY_CSP_ABGR32: return to == RGY_CSP_RGB || to == RGY_CSP_RGBA;
-    case RGY_CSP_RGB: case RGY_CSP_GBR: return to == RGY_CSP_RGB;
+    case RGY_CSP_RGB: case RGY_CSP_GBR: return to == RGY_CSP_RGB || to == RGY_CSP_RGB32 || to == RGY_CSP_BGR32;
+    case RGY_CSP_RGBA: case RGY_CSP_GBRA: return to == RGY_CSP_RGB32 || to == RGY_CSP_BGR32;
     default: return false;
     }
 }

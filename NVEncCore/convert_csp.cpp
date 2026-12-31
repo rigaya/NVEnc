@@ -119,6 +119,7 @@ void convert_abgr32_to_rgba_sse2(void **dst, const void **src, int width, int sr
 
 void convert_gbr_to_rgb24_ssse3(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 void convert_gbr_to_rgb32_sse2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
+void convert_gbra_to_rgb32_sse2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 
 void convert_bgr24_to_rgb24_ssse3(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 void convert_bgr32_to_rgb32_ssse3(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
@@ -2104,7 +2105,7 @@ void convert_bgr32_to_bgr24_c(void **dst, const void **src, int width, int src_y
     return convert_rgb_packed_to_rgb_packed_c<3, 2, 1, 0, 4, 2, 1, 0>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
-template<int dst_byte_per_pix, int dstR, int dstG, int dstB, int srcR, int srcG, int srcB>
+template<int dst_byte_per_pix, int dstR, int dstG, int dstB, int srcR, int srcG, int srcB, bool srcAlpha = false>
 static void RGY_FORCEINLINE convert_rgb_to_rgb_packed_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     const int crop_left   = crop[0];
     const int crop_up     = crop[1];
@@ -2115,7 +2116,13 @@ static void RGY_FORCEINLINE convert_rgb_to_rgb_packed_c(void **dst, const void *
     uint8_t *srcGLine = (uint8_t *)src[srcG] + src_y_pitch_byte * y_range.start_src + crop_left;
     uint8_t *srcBLine = (uint8_t *)src[srcB] + src_y_pitch_byte * y_range.start_src + crop_left;
     uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
+    // A面はアルファ付きの入力でだけ参照する(アルファのない入力のsrc[3]は未設定のことがある)。
+    const uint8_t *srcALine = nullptr;
+    if constexpr (srcAlpha) {
+        if (src[3]) srcALine = (const uint8_t *)src[3] + src_y_pitch_byte * y_range.start_src + crop_left;
+    }
     for (int y = 0; y < y_range.len; y++, dstLine += dst_y_pitch_byte, srcRLine += src_y_pitch_byte, srcGLine += src_y_pitch_byte, srcBLine += src_y_pitch_byte) {
+        const uint8_t *ptr_srcA = srcALine ? srcALine + (size_t)src_y_pitch_byte * y : nullptr;
         const uint8_t *ptr_srcR = srcRLine;
         const uint8_t *ptr_srcG = srcGLine;
         const uint8_t *ptr_srcB = srcBLine;
@@ -2125,6 +2132,10 @@ static void RGY_FORCEINLINE convert_rgb_to_rgb_packed_c(void **dst, const void *
             ptr_dst[dstR] = ptr_srcR[0];
             ptr_dst[dstG] = ptr_srcG[0];
             ptr_dst[dstB] = ptr_srcB[0];
+            if constexpr (dst_byte_per_pix == 4) {
+                // 4バイト目はアルファ。入力にA面がなければ0を書く(SIMD版、GPUと同じ)。
+                ptr_dst[3] = ptr_srcA ? ptr_srcA[x] : 0;
+            }
         }
     }
 }
@@ -2163,6 +2174,22 @@ void convert_rgb_to_rgb24_c(void **dst, const void **src, int width, int src_y_p
 
 void convert_rgb_to_rgb32_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     return convert_rgb_to_rgb_packed_c<4, 0, 1, 2, 0, 1, 2>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
+}
+
+void convert_gbra_to_bgr32_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
+    return convert_rgb_to_rgb_packed_c<4, 2, 1, 0, 2, 0, 1, true>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
+}
+
+void convert_gbra_to_rgb32_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
+    return convert_rgb_to_rgb_packed_c<4, 0, 1, 2, 2, 0, 1, true>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
+}
+
+void convert_rgba_to_bgr32_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
+    return convert_rgb_to_rgb_packed_c<4, 2, 1, 0, 0, 1, 2, true>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
+}
+
+void convert_rgba_to_rgb32_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
+    return convert_rgb_to_rgb_packed_c<4, 0, 1, 2, 0, 1, 2, true>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
 void convert_rgb_to_gbr32_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
@@ -2426,21 +2453,21 @@ static const ConvertCSP funcList[] = {
     FUNC_SSE(  RGY_CSP_GBR,    RGY_CSP_RGB24, false, convert_gbr_to_rgb24_ssse3,       convert_gbr_to_rgb24_ssse3,     SSSE3|SSE2)
     FUNC_SSE(  RGY_CSP_GBRA,   RGY_CSP_RGB24, false, convert_gbr_to_rgb24_ssse3,       convert_gbr_to_rgb24_ssse3,     SSSE3|SSE2)
     FUNC_SSE(  RGY_CSP_GBR,    RGY_CSP_RGB32, false, convert_gbr_to_rgb32_sse2,        convert_gbr_to_rgb32_sse2,      SSE2 )
-    FUNC_SSE(  RGY_CSP_GBRA,   RGY_CSP_RGB32, false, convert_gbr_to_rgb32_sse2,        convert_gbr_to_rgb32_sse2,      SSE2 )
+    FUNC_SSE(  RGY_CSP_GBRA,   RGY_CSP_RGB32, false, convert_gbra_to_rgb32_sse2,       convert_gbra_to_rgb32_sse2,     SSE2 )
 
     FUNC__C_(  RGY_CSP_GBR,    RGY_CSP_RGB24, false, convert_gbr_to_rgb24_c,           convert_gbr_to_rgb24_c,         NONE )
     FUNC__C_(  RGY_CSP_GBRA,   RGY_CSP_RGB24, false, convert_gbr_to_rgb24_c,           convert_gbr_to_rgb24_c,         NONE )
     FUNC__C_(  RGY_CSP_GBR,    RGY_CSP_RGB32, false, convert_gbr_to_rgb32_c,           convert_gbr_to_rgb32_c,         NONE )
-    FUNC__C_(  RGY_CSP_GBRA,   RGY_CSP_RGB32, false, convert_gbr_to_rgb32_c,           convert_gbr_to_rgb32_c,         NONE )
+    FUNC__C_(  RGY_CSP_GBRA,   RGY_CSP_RGB32, false, convert_gbra_to_rgb32_c,          convert_gbra_to_rgb32_c,        NONE )
     FUNC__C_(  RGY_CSP_GBR,    RGY_CSP_BGR32, false, convert_gbr_to_bgr32_c,           convert_gbr_to_bgr32_c,         NONE )
-    FUNC__C_(  RGY_CSP_GBRA,   RGY_CSP_BGR32, false, convert_gbr_to_bgr32_c,           convert_gbr_to_bgr32_c,         NONE )
+    FUNC__C_(  RGY_CSP_GBRA,   RGY_CSP_BGR32, false, convert_gbra_to_bgr32_c,          convert_gbra_to_bgr32_c,        NONE )
 
     FUNC__C_(  RGY_CSP_RGB,    RGY_CSP_RGB24, false, convert_rgb_to_rgb24_c,           convert_rgb_to_rgb24_c,         NONE )
     FUNC__C_(  RGY_CSP_RGBA,   RGY_CSP_RGB24, false, convert_rgb_to_rgb24_c,           convert_rgb_to_rgb24_c,         NONE )
     FUNC__C_(  RGY_CSP_RGB,    RGY_CSP_RGB32, false, convert_rgb_to_rgb32_c,           convert_rgb_to_rgb32_c,         NONE )
-    FUNC__C_(  RGY_CSP_RGBA,   RGY_CSP_RGB32, false, convert_rgb_to_rgb32_c,           convert_rgb_to_rgb32_c,         NONE )
-    FUNC__C_(  RGY_CSP_RGB,    RGY_CSP_RGB32, false, convert_rgb_to_bgr32_c,           convert_rgb_to_bgr32_c,         NONE )
-    FUNC__C_(  RGY_CSP_RGBA,   RGY_CSP_RGB32, false, convert_rgb_to_bgr32_c,           convert_rgb_to_bgr32_c,         NONE )
+    FUNC__C_(  RGY_CSP_RGBA,   RGY_CSP_RGB32, false, convert_rgba_to_rgb32_c,          convert_rgba_to_rgb32_c,        NONE )
+    FUNC__C_(  RGY_CSP_RGB,    RGY_CSP_BGR32, false, convert_rgb_to_bgr32_c,           convert_rgb_to_bgr32_c,         NONE )
+    FUNC__C_(  RGY_CSP_RGBA,   RGY_CSP_BGR32, false, convert_rgba_to_bgr32_c,          convert_rgba_to_bgr32_c,        NONE )
 
     FUNC_SSE(  RGY_CSP_RGB,    RGY_CSP_RGB,   false, copy_rgb_to_rgb_sse2,             copy_rgb_to_rgb_sse2,           SSE2 )
     FUNC__C_RGB(RGY_CSP_RGB, RGY_CSP_RGB)
@@ -3063,7 +3090,10 @@ const ConvertCSP *get_convert_csp_func(RGY_CSP csp_from, RGY_CSP csp_to, bool uv
     if (rgy_csp_has_alpha(csp_from) && rgy_csp_has_alpha(csp_to)) {
         return get_convert_csp_func(rgy_csp_alpha_base(csp_from), rgy_csp_alpha_base(csp_to), uv_only, simd);
     }
-    if (rgy_csp_has_alpha(csp_from)) {
+    // planar RGBA/GBRAからpacked RGB32へは4バイト目にアルファを書くので、アルファ付きのまま専用の登録を選ぶ。
+    const bool packAlpha = (csp_from == RGY_CSP_RGBA || csp_from == RGY_CSP_GBRA)
+        && (csp_to == RGY_CSP_RGB32 || csp_to == RGY_CSP_BGR32);
+    if (rgy_csp_has_alpha(csp_from) && !packAlpha) {
         return get_convert_csp_func(rgy_csp_alpha_base(csp_from), csp_to, uv_only, simd);
     }
     if (csp_from == RGY_CSP_YC48 && (!FOR_AUO || (CLFILTERS_AUF && csp_to != RGY_CSP_YUV444_16))) return nullptr;
