@@ -164,6 +164,11 @@ static int bytesPerPix(RGY_CSP csp) {
     return pixsize;
 }
 
+// 1画素に複数の成分を持つpacked形式かどうか。
+static bool cspIsPacked(RGY_CSP csp) {
+    return bytesPerPix(csp) > (RGY_CSP_BIT_DEPTH[csp] + 7) / 8;
+}
+
 RGYFrameInfo getPlane(const RGYFrameInfo *frameInfo, const RGY_PLANE plane);
 
 static sInputCrop getPlane(const sInputCrop *crop, const RGY_CSP csp, const RGY_PLANE plane) {
