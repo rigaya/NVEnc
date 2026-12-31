@@ -136,12 +136,16 @@ static void referenceChroma(const ConvertCSP& entry, const void **src, void **ds
     }
 }
 
+// 422→444は参照式がないので、crop済みの入力を同じ変換に通した結果と比較する。
+static bool selfReferencePair(RGY_CSP from, RGY_CSP to) {
+    return (from == RGY_CSP_YUV422 || (from >= RGY_CSP_YUV422_09 && from <= RGY_CSP_YUV422_16)) && is444(to);
+}
+
 // 画素単位の参照式で直接検査できるスカラー変換。
 static bool checkScalarPair(RGY_CSP from, RGY_CSP to) {
-    if (from == RGY_CSP_NV24) return true;
+    if (from == RGY_CSP_NV24 || selfReferencePair(from, to)) return true;
     if (is420(from)) {
-        return packed444(to) || (is444(to) && (from == RGY_CSP_NV12 || from == RGY_CSP_P010
-            || (to != RGY_CSP_YUV444 && to != RGY_CSP_YUV444_16)));
+        return packed444(to) || is444(to);
     }
     if (is444(from)) return is420(to) && to != RGY_CSP_NV12 && to != RGY_CSP_P010;
     switch (from) {
@@ -373,7 +377,8 @@ static int run(const tstring& options = {}) {
         if (bench && !resample && !packed444(from) && (from == entry.csp_to || !is420(from) || !is420(entry.csp_to))) continue;
         const bool yc48 = from == RGY_CSP_YC48 || entry.csp_to == RGY_CSP_YC48;
         // UVのみの実装も全成分版のスカラー出力を参照し、Yは番兵値のままか調べる。
-        auto scalar = scalarOnly ? nullptr : get_convert_csp_func(from, entry.csp_to, false, RGY_SIMD::NONE);
+        auto scalar = scalarOnly ? (selfReferencePair(from, entry.csp_to) ? &entry : nullptr)
+            : get_convert_csp_func(from, entry.csp_to, false, RGY_SIMD::NONE);
         if (yc48) {
             for (size_t j = 0; j < count; j++) {
                 if (list[j].csp_from == from && list[j].csp_to == entry.csp_to && list[j].simd == RGY_SIMD::SSE2) scalar = &list[j];
@@ -381,7 +386,7 @@ static int run(const tstring& options = {}) {
         }
         bool ok = scalarOnly || scalar != nullptr;
         for (int field = 0; ok && field < 2; field++) {
-            if (!yc48 && !nv24 && scalar && entry.func[field] == scalar->func[field]) continue;
+            if (!yc48 && !nv24 && !selfReferencePair(from, entry.csp_to) && scalar && entry.func[field] == scalar->func[field]) continue;
             if (field && entry.func[0] == entry.func[1] && (!scalar || scalar->func[0] == scalar->func[1])) continue;
             auto check = [&](Case c) {
                 if (ok) ok = checkPlanes(entry, scalar, c, field);
@@ -394,7 +399,8 @@ static int run(const tstring& options = {}) {
             check({ 1458, 230, 232, 4, 4, 0, 8 });
             check({ 1366, 0, 0, 0, 0, 32, 4, 32 });
             const auto chroma = RGY_CSP_CHROMA_FORMAT[entry.csp_to];
-            const int unit = resample || chroma == RGY_CHROMAFMT_YUV420 || chroma == RGY_CHROMAFMT_YUV422 ? 2 : 1;
+            const int unit = resample || selfReferencePair(from, entry.csp_to)
+                || chroma == RGY_CHROMAFMT_YUV420 || chroma == RGY_CHROMAFMT_YUV422 ? 2 : 1;
             if (resample) {
                 if (!field || checkScalarPair(from, entry.csp_to)) {
                     check({ 34, 2, 4, 2, 2, 8, 4, 8, 4, 2 });

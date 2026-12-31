@@ -1831,7 +1831,8 @@ static void convert_yuv422_to_yuv444_c(void **dst, const void **src, int width, 
         uint8_t *srcYLine = (uint8_t *)src[0] + src_y_pitch_byte * y_range.start_src + crop_left * sizeof(Tin);
         uint8_t *dstLine = (uint8_t *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
         const int y_width = width - crop_right - crop_left;
-        for (int y = crop_up; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
+        // lenはcrop後の担当行数なので0から数える (crop_upから始めると末尾の行が出力されない)
+        for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
             if (in_bit_depth == out_bit_depth && sizeof(Tin) == sizeof(Tout)) {
                 memcpy(dstLine, srcYLine, y_width * sizeof(Tin));
             } else {
@@ -1846,8 +1847,8 @@ static void convert_yuv422_to_yuv444_c(void **dst, const void **src, int width, 
     //UV成分のコピー
     for (int ic = 1; ic < 3; ic++) {
         uint8_t *srcCLine = (uint8_t *)src[ic] + src_uv_pitch_byte * y_range.start_src + (crop_left >> 1) * sizeof(Tin);
-        uint8_t *dstLine = (uint8_t *)dst[ic] + dst_y_pitch_byte * y_range.start_dst;
-        for (int y = 0; y < y_range.len; y++, srcCLine += src_uv_pitch_byte, dstLine += dst_y_pitch_byte) {
+        uint8_t *dstLine = (uint8_t *)dst[ic] + dst_uv_pitch_byte * y_range.start_dst;
+        for (int y = 0; y < y_range.len; y++, srcCLine += src_uv_pitch_byte, dstLine += dst_uv_pitch_byte) {
             Tout *dstC = (Tout *)dstLine;
             const Tin *srcP = (const Tin *)srcCLine;
             const int x_fin = width - crop_right - crop_left;
@@ -1936,294 +1937,6 @@ static void convert_yuy2_to_yuv444(void **dst, const void **src, int width, int 
 }
 static void convert_uyvy_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     convert_yuy2_uyvy_to_yuv444<false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-template<typename Tin, int in_bit_depth, typename Tout, int out_bit_depth, bool uv_only>
-static void RGY_FORCEINLINE convert_yv12_p_to_yuv444_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    static_assert((sizeof(Tin)  == 1 && in_bit_depth  == 8) || (sizeof(Tin)  == 2 && 8 < in_bit_depth  && in_bit_depth  <= 16), "invalid input bit depth.");
-    static_assert((sizeof(Tout) == 1 && out_bit_depth == 8) || (sizeof(Tout) == 2 && 8 < out_bit_depth && out_bit_depth <= 16), "invalid output bit depth.");
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    const int src_y_pitch = src_y_pitch_byte / sizeof(Tin);
-    const int dst_y_pitch = dst_y_pitch_byte / sizeof(Tout);
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    //Y成分のコピー
-    if (!uv_only) {
-        Tin *srcYLine = (Tin *)src[0] + src_y_pitch * y_range.start_src + crop_left;
-        Tout *dstLine = (Tout *)dst[0] + dst_y_pitch * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
-        for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch) {
-            if (in_bit_depth == out_bit_depth && sizeof(Tin) == sizeof(Tout)) {
-                memcpy(dstLine, srcYLine, y_width * sizeof(Tin));
-            } else {
-                for (int x = 0; x < y_width; x++) {
-                    dstLine[x] = (Tout)CHANGE_BIT_DEPTH_1(srcYLine[x], 0);
-                }
-            }
-        }
-    }
-    //UV成分のコピー
-    const int src_uv_pitch = src_uv_pitch_byte / sizeof(Tin);
-    for (int ic = 1; ic < 3; ic++) {
-        Tin *srcCLine = (Tin *)src[ic] + (((src_uv_pitch * y_range.start_src) + crop_left) >> 1);
-        Tout *dstLine = (Tout *)dst[ic] + dst_y_pitch * y_range.start_dst;
-        for (int y = 0; y < y_range.len; y += 2, srcCLine += src_uv_pitch, dstLine += dst_y_pitch * 2) {
-            Tout *dstC = dstLine;
-            Tin *srcP = srcCLine;
-            const int x_fin = width - crop_right - crop_left;
-            if (y == 0) {
-                for (int x = 0; x < x_fin; x += 2, dstC += 2, srcP++) {
-                    int cxplus = (x + 2 < x_fin);
-                    int cy0x0 = srcP[ 0*src_uv_pitch + 0];
-                    int cy2x0 = srcP[ 0*src_uv_pitch + 0];
-                    int cy4x0 = srcP[ 1*src_uv_pitch + 0];
-                    int cy0x1 = srcP[ 0*src_uv_pitch + cxplus];
-                    int cy2x1 = srcP[ 0*src_uv_pitch + cxplus];
-                    int cy4x1 = srcP[ 1*src_uv_pitch + cxplus];
-
-                    int cy1x0 = (cy0x0 * 1 + cy2x0 * 3);
-                    int cy3x0 = (cy2x0 * 3 + cy4x0 * 1);
-                    int cy1x1 = (cy0x1 * 1 + cy2x1 * 3);
-                    int cy3x1 = (cy2x1 * 3 + cy4x1 * 1);
-                    CHANGE_BIT_DEPTH_4(cy1x0, cy3x0, cy1x1, cy3x1, 2);
-
-                    dstC[0*dst_y_pitch   + 0] = (Tout)cy1x0;
-                    dstC[0*dst_y_pitch   + 1] = (Tout)((cy1x0 + cy1x1 + 1) >> 1);
-                    dstC[1*dst_y_pitch   + 0] = (Tout)cy3x0;
-                    dstC[1*dst_y_pitch   + 1] = (Tout)((cy3x0 + cy3x1 + 1) >> 1);
-                }
-            } else if (y_range.start_dst + y >= height-2) {
-                for (int x = 0; x < x_fin; x += 2, dstC += 2, srcP++) {
-                    int cxplus = (x + 2 < x_fin);
-                    int cy0x0 = srcP[-1*src_uv_pitch + 0];
-                    int cy2x0 = srcP[ 0*src_uv_pitch + 0];
-                    int cy4x0 = srcP[ 0*src_uv_pitch + 0];
-                    int cy0x1 = srcP[-1*src_uv_pitch + cxplus];
-                    int cy2x1 = srcP[ 0*src_uv_pitch + cxplus];
-                    int cy4x1 = srcP[ 0*src_uv_pitch + cxplus];
-
-                    int cy1x0 = (cy0x0 * 1 + cy2x0 * 3);
-                    int cy3x0 = (cy2x0 * 3 + cy4x0 * 1);
-                    int cy1x1 = (cy0x1 * 1 + cy2x1 * 3);
-                    int cy3x1 = (cy2x1 * 3 + cy4x1 * 1);
-                    CHANGE_BIT_DEPTH_4(cy1x0, cy3x0, cy1x1, cy3x1, 2);
-
-                    dstC[0*dst_y_pitch   + 0] = (Tout)cy1x0;
-                    dstC[0*dst_y_pitch   + 1] = (Tout)((cy1x0 + cy1x1 + 1) >> 1);
-                    dstC[1*dst_y_pitch   + 0] = (Tout)cy3x0;
-                    dstC[1*dst_y_pitch   + 1] = (Tout)((cy3x0 + cy3x1 + 1) >> 1);
-                }
-            } else {
-                for (int x = 0; x < x_fin; x += 2, dstC += 2, srcP++) {
-                    int cxplus = (x + 2 < x_fin);
-                    int cy0x0 = srcP[-1*src_uv_pitch + 0];
-                    int cy2x0 = srcP[ 0*src_uv_pitch + 0];
-                    int cy4x0 = srcP[ 1*src_uv_pitch + 0];
-                    int cy0x1 = srcP[-1*src_uv_pitch + cxplus];
-                    int cy2x1 = srcP[ 0*src_uv_pitch + cxplus];
-                    int cy4x1 = srcP[ 1*src_uv_pitch + cxplus];
-
-                    int cy1x0 = (cy0x0 * 1 + cy2x0 * 3);
-                    int cy3x0 = (cy2x0 * 3 + cy4x0 * 1);
-                    int cy1x1 = (cy0x1 * 1 + cy2x1 * 3);
-                    int cy3x1 = (cy2x1 * 3 + cy4x1 * 1);
-                    CHANGE_BIT_DEPTH_4(cy1x0, cy3x0, cy1x1, cy3x1, 2);
-
-                    dstC[0*dst_y_pitch   + 0] = (Tout)cy1x0;
-                    dstC[0*dst_y_pitch   + 1] = (Tout)((cy1x0 + cy1x1 + 1) >> 1);
-                    dstC[1*dst_y_pitch   + 0] = (Tout)cy3x0;
-                    dstC[1*dst_y_pitch   + 1] = (Tout)((cy3x0 + cy3x1 + 1) >> 1);
-                }
-            }
-        }
-    }
-}
-
-template<typename Tin, int in_bit_depth, typename Tout, int out_bit_depth, bool uv_only>
-static void RGY_FORCEINLINE convert_yv12_i_to_yuv444_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    static_assert((sizeof(Tin)  == 1 && in_bit_depth  == 8) || (sizeof(Tin)  == 2 && 8 < in_bit_depth  && in_bit_depth  <= 16), "invalid input bit depth.");
-    static_assert((sizeof(Tout) == 1 && out_bit_depth == 8) || (sizeof(Tout) == 2 && 8 < out_bit_depth && out_bit_depth <= 16), "invalid output bit depth.");
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    const int src_y_pitch = src_y_pitch_byte / sizeof(Tin);
-    const int dst_y_pitch = dst_y_pitch_byte / sizeof(Tout);
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    //Y成分のコピー
-    if (!uv_only) {
-        Tin *srcYLine = (Tin *)src[0] + src_y_pitch * y_range.start_src + crop_left;
-        Tout *dstLine = (Tout *)dst[0] + dst_y_pitch * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
-        for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch) {
-            if (in_bit_depth == out_bit_depth) {
-                memcpy(dstLine, srcYLine, y_width * sizeof(Tin));
-            } else {
-                for (int x = 0; x < y_width; x++) {
-                    dstLine[x] = (Tout)conv_bit_depth_<out_bit_depth, in_bit_depth, 0>(srcYLine[x]);
-                }
-            }
-        }
-    }
-    //UV成分のコピー
-    const int uv_fin = height - crop_bottom;
-    const int src_uv_pitch = src_uv_pitch_byte / sizeof(Tin);
-    for (int ic = 1; ic < 3; ic++) {
-        Tin *srcCLine = (Tin *)src[ic] + (((src_uv_pitch * y_range.start_src) + crop_left) >> 1);
-        Tout *dstLine = (Tout *)dst[ic] + dst_y_pitch * y_range.start_dst;
-        for (int y = 0; y < y_range.len; y += 4, srcCLine += src_uv_pitch * 2, dstLine += dst_y_pitch * 4) {
-            Tout *dstC = dstLine;
-            Tin *srcP = srcCLine;
-            const int x_fin = width - crop_right - crop_left;
-
-            int y_m2 = (y >= 4) ? -2 : 0;
-            int y_m1 = (y >= 2) ? -1 : 1;
-            int y_p1 = (y < uv_fin - 2) ? 1 : -1;
-            int y_p2 = (y < uv_fin - 4) ? 2 :  0;
-            int y_p3 = (y < uv_fin - 6) ? 3 : ((y < uv_fin - 2) ? 1 : -1);
-
-            int sy0x0 = srcP[y_m2*src_uv_pitch + 0];
-            int sy1x0 = srcP[y_m1*src_uv_pitch + 0];
-            int sy2x0 = srcP[   0*src_uv_pitch + 0];
-            int sy3x0 = srcP[y_p1*src_uv_pitch + 0];
-            int sy4x0 = srcP[y_p2*src_uv_pitch + 0];
-            int sy5x0 = srcP[y_p3*src_uv_pitch + 0];
-
-            int cy0x0 = (sy0x0 * 1 + sy2x0 * 7);
-            int cy1x0 = (sy1x0 * 3 + sy3x0 * 5);
-            int cy2x0 = (sy2x0 * 5 + sy4x0 * 3);
-            int cy3x0 = (sy3x0 * 7 + sy5x0 * 1);
-            CHANGE_BIT_DEPTH_4(cy0x0, cy1x0, cy2x0, cy3x0, 3);
-
-            for (int x = 0; x < x_fin; x += 2, dstC += 2, srcP++) {
-                int cxplus = (x + 2 < x_fin);
-                int sy0x1 = srcP[y_m2*src_uv_pitch + cxplus];
-                int sy1x1 = srcP[y_m1*src_uv_pitch + cxplus];
-                int sy2x1 = srcP[   0*src_uv_pitch + cxplus];
-                int sy3x1 = srcP[y_p1*src_uv_pitch + cxplus];
-                int sy4x1 = srcP[y_p2*src_uv_pitch + cxplus];
-                int sy5x1 = srcP[y_p3*src_uv_pitch + cxplus];
-
-                int cy0x1 = (sy0x1 * 1 + sy2x1 * 7);
-                int cy1x1 = (sy1x1 * 3 + sy3x1 * 5);
-                int cy2x1 = (sy2x1 * 5 + sy4x1 * 3);
-                int cy3x1 = (sy3x1 * 7 + sy5x1 * 1);
-                CHANGE_BIT_DEPTH_4(cy0x1, cy1x1, cy2x1, cy3x1, 3);
-
-                dstC[0*dst_y_pitch   + 0] = (Tout)cy0x0;
-                dstC[0*dst_y_pitch   + 1] = (Tout)((cy0x0 + cy0x1 + 1) >> 1);
-                dstC[1*dst_y_pitch   + 0] = (Tout)cy1x0;
-                dstC[1*dst_y_pitch   + 1] = (Tout)((cy1x0 + cy1x1 + 1) >> 1);
-                dstC[2*dst_y_pitch   + 0] = (Tout)cy2x0;
-                dstC[2*dst_y_pitch   + 1] = (Tout)((cy2x0 + cy2x1 + 1) >> 1);
-                dstC[3*dst_y_pitch   + 0] = (Tout)cy3x0;
-                dstC[3*dst_y_pitch   + 1] = (Tout)((cy3x0 + cy3x1 + 1) >> 1);
-
-                cy0x0 = cy0x1;
-                cy1x0 = cy1x1;
-                cy2x0 = cy2x1;
-                cy3x0 = cy3x1;
-            }
-        }
-    }
-}
-
-static void convert_yv12_p_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint8_t, 8, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_i_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint8_t, 8, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_p_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint8_t, 8, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_i_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint8_t, 8, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_16_p_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint16_t, 16, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_16_i_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint16_t, 16, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_14_p_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint16_t, 14, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_14_i_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint16_t, 14, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_12_p_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint16_t, 12, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_12_i_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint16_t, 12, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_10_p_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint16_t, 10, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_10_i_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint16_t, 10, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_09_p_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint16_t, 9, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_09_i_to_yuv444(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint16_t, 9, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_16_p_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint16_t, 16, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_16_i_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint16_t, 16, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_14_p_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint16_t, 14, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_14_i_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint16_t, 14, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_12_p_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint16_t, 12, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_12_i_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint16_t, 12, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_10_p_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint16_t, 10, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_10_i_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint16_t, 10, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_09_p_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_p_to_yuv444_c<uint16_t, 9, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
-}
-
-static void convert_yv12_09_i_to_yuv444_16bit(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    convert_yv12_i_to_yuv444_c<uint16_t, 9, uint16_t, 16, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
 template<bool uv_only>
@@ -2653,7 +2366,7 @@ static const ConvertCSP funcList[] = {
     FUNC_SSE(  RGY_CSP_YV12, RGY_CSP_NV12, false, convert_yv12_to_nv12_sse2,     convert_yv12_to_nv12_sse2,     SSE2 )
     FUNC__C_(  RGY_CSP_YV12, RGY_CSP_NV12, false, convert_yv12_to_nv12_c,        convert_yv12_to_nv12_c,        NONE )
     FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444,     8,  8)
-    FUNC__C_(  RGY_CSP_YV12, RGY_CSP_YUV444, false, convert_yv12_p_to_yuv444,    convert_yv12_i_to_yuv444,      NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444,     8,  8)
     FUNC_AVX512(RGY_CSP_YV12, RGY_CSP_NV12, true, convert_yv12_avx512<8, false, true>)
     FUNC_AVX2( RGY_CSP_YV12, RGY_CSP_NV12, true,  convert_uv_yv12_to_nv12_avx2,  convert_uv_yv12_to_nv12_avx2,  AVX2|AVX )
     FUNC_AVX(  RGY_CSP_YV12, RGY_CSP_NV12, true,  convert_uv_yv12_to_nv12_avx,   convert_uv_yv12_to_nv12_avx,   AVX )
@@ -2769,7 +2482,7 @@ static const ConvertCSP funcList[] = {
     FUNC_SSE(  RGY_CSP_YV12,      RGY_CSP_P010,      false, convert_yv12_to_p010_sse2,           convert_yv12_to_p010_sse2,    SSE2 )
     FUNC__C_(  RGY_CSP_YV12,      RGY_CSP_P010,      false, convert_yv12_to_p010,                convert_yv12_to_p010,         NONE )
     FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_16,  8, 16)
-    FUNC__C_(  RGY_CSP_YV12,      RGY_CSP_YUV444_16, false, convert_yv12_p_to_yuv444_16bit,      convert_yv12_i_to_yuv444_16bit, NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_16,  8, 16)
     FUNC_AVX512(RGY_CSP_YV12_16, RGY_CSP_NV12, false, convert_yv12_avx512<16, false>)
     FUNC_AVX2( RGY_CSP_YV12_16,   RGY_CSP_NV12,      false, convert_yv12_16_to_nv12_avx2,        convert_yv12_16_to_nv12_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_16,   RGY_CSP_NV12,      false, convert_yv12_16_to_nv12_sse2,        convert_yv12_16_to_nv12_sse2, SSE2 )
@@ -2875,25 +2588,25 @@ static const ConvertCSP funcList[] = {
     FUNC__C_(  RGY_CSP_YV12_16,   RGY_CSP_YV12_10,   false, convert_yuv420_16_to_yuv420_10_c,    convert_yuv420_16_to_yuv420_10_c,    NONE )
 
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444,    16,  8)
-    FUNC__C_(  RGY_CSP_YV12_16,   RGY_CSP_YUV444,    false, convert_yv12_16_p_to_yuv444,         convert_yv12_16_i_to_yuv444,  NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444,    16,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444,    14,  8)
-    FUNC__C_(  RGY_CSP_YV12_14,   RGY_CSP_YUV444,    false, convert_yv12_14_p_to_yuv444,         convert_yv12_14_i_to_yuv444,  NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444,    14,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444,    12,  8)
-    FUNC__C_(  RGY_CSP_YV12_12,   RGY_CSP_YUV444,    false, convert_yv12_12_p_to_yuv444,         convert_yv12_12_i_to_yuv444,  NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444,    12,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444,    10,  8)
-    FUNC__C_(  RGY_CSP_YV12_10,   RGY_CSP_YUV444,    false, convert_yv12_10_p_to_yuv444,         convert_yv12_10_i_to_yuv444,  NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444,    10,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444,     9,  8)
-    FUNC__C_(  RGY_CSP_YV12_09,   RGY_CSP_YUV444,    false, convert_yv12_09_p_to_yuv444,         convert_yv12_09_i_to_yuv444,  NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444,     9,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_16, 16, 16)
-    FUNC__C_(  RGY_CSP_YV12_16,   RGY_CSP_YUV444_16, false, convert_yv12_16_p_to_yuv444_16bit,   convert_yv12_16_i_to_yuv444_16bit, NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_16, 16, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_16, 14, 16)
-    FUNC__C_(  RGY_CSP_YV12_14,   RGY_CSP_YUV444_16, false, convert_yv12_14_p_to_yuv444_16bit,   convert_yv12_14_i_to_yuv444_16bit, NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_16, 14, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_16, 12, 16)
-    FUNC__C_(  RGY_CSP_YV12_12,   RGY_CSP_YUV444_16, false, convert_yv12_12_p_to_yuv444_16bit,   convert_yv12_12_i_to_yuv444_16bit, NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_16, 12, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_16, 10, 16)
-    FUNC__C_(  RGY_CSP_YV12_10,   RGY_CSP_YUV444_16, false, convert_yv12_10_p_to_yuv444_16bit,   convert_yv12_10_i_to_yuv444_16bit, NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_16, 10, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_16,  9, 16)
-    FUNC__C_(  RGY_CSP_YV12_09,   RGY_CSP_YUV444_16, false, convert_yv12_09_p_to_yuv444_16bit,   convert_yv12_09_i_to_yuv444_16bit, NONE )
+    FUNC__C_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_16,  9, 16)
     // YV12から中間ビット深度のYUV444へ
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_14, 16, 14)
     FUNC__C_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_14, 16, 14)
