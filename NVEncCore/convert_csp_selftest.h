@@ -201,11 +201,31 @@ static bool checkPacked422Crop(const ConvertCSP& entry, const Case& c, int field
     int noCrop[4] = {};
     int crop[4] = { c.left, c.top, c.right, c.bottom };
     entry.func[field](dstExpected, cropped, c.width, srcPitch, srcPitch, dstPitch, dstPitch, outHeight, outHeight, 0, 1, noCrop);
+    // cropなしの出力は参照式と比較する。インタレの色差は同じフィールドの2行を3:1(下フィールドは1:3)で混ぜる。
+    std::vector<uint8_t> reference(expected.size(), sentinel);
+    const bool uyvy = entry.csp_from == RGY_CSP_UYVY;
+    for (int y = 0; y < outHeight; y++) {
+        const auto row = (const uint8_t *)cropped[0] + (size_t)y * srcPitch;
+        for (int x = 0; x < c.width; x++) {
+            reference[guard + (size_t)y * dstPitch + x] = row[2 * x + (uyvy ? 1 : 0)];
+        }
+    }
+    for (int y = 0; y < outHeight / 2; y++) {
+        const auto row = (const uint8_t *)cropped[0] + (size_t)(field ? 2 * y - (y & 1) : 2 * y) * srcPitch;
+        const auto next = row + (size_t)(field ? 2 : 1) * srcPitch;
+        const int weight = field ? ((y & 1) ? 1 : 3) : 2;
+        for (int x = 0; x < c.width; x++) {
+            const int pos = 2 * x + (uyvy ? 0 : 1);
+            reference[guard + (size_t)(outHeight + y) * dstPitch + x] = (uint8_t)((weight * row[pos] + (4 - weight) * next[pos] + 2) / 4);
+        }
+    }
     for (int id = 0; id < c.threads; id++) {
         entry.func[field](dstActual, src, width, srcPitch, srcPitch, dstPitch, dstPitch, height, outHeight, id, c.threads, crop);
     }
-    if (expected == actual) return true;
-    const int offset = (int)(std::mismatch(expected.begin(), expected.end(), actual.begin()).first - expected.begin()) - guard;
+    if (reference == expected && expected == actual) return true;
+    const auto& wrong = reference != expected ? expected : actual;
+    const auto& correct = reference != expected ? reference : expected;
+    const int offset = (int)(std::mismatch(correct.begin(), correct.end(), wrong.begin()).first - correct.begin()) - guard;
     _ftprintf(stderr, _T("幅=%d crop=%d,%d,%d,%d pitch=%d 行=%d 行内バイト=%d\n"),
         width, c.left, c.top, c.right, c.bottom, dstPitch, offset / dstPitch, offset % dstPitch);
     return false;
@@ -312,17 +332,7 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
         if (packed422) reference[0].resize(reference[0].size() + pitches[1] * outHeight / 2);
         scalar->func[field](pointers(reference).data(), cropped, c.width, srcPitch, uvPitch, pitches[0], pitches[1],
             outHeight, outHeight, 0, 1, noCrop);
-        if (packed422 && field) {
-            // スカラー版の第2フィールドはUVの行送りが半分なので、色差だけは仕様の重みから計算する。
-            for (int y = 0; y < outHeight / 2; y++) {
-                const auto row = (const uint8_t *)cropped[0] + (2 * y - (y & 1)) * srcPitch;
-                const int weight = (y & 1) ? 1 : 3;
-                for (int x = 0; x < c.width; x++) {
-                    reference[1][guard + y * pitches[1] + x] = (uint8_t)((weight * row[2*x+1]
-                        + (4 - weight) * row[2*srcPitch+2*x+1] + 2) / 4);
-                }
-            }
-        } else if (packed422) {
+        if (packed422) {
             memcpy(reference[1].data() + guard, reference[0].data() + guard + pitches[0] * outHeight, pitches[1] * outHeight / 2);
         }
     } else {
