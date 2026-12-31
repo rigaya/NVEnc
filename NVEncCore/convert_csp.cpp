@@ -993,9 +993,10 @@ static void RGY_FORCEINLINE convert_nv24_to_nv12_p_c(void **dst, const void **sr
     }
     //UV成分のコピー
     const int src_uv_pitch = src_uv_pitch_byte / sizeof(Tin);
+    const int dst_uv_pitch = dst_uv_pitch_byte / sizeof(Tout);
     Tin *srcLine  = (Tin *)src[1] + ((src_uv_pitch * y_range.start_src) + crop_left * 2);
-    Tout *dstLine = (Tout *)dst[1] + (dst_y_pitch >> 1) * y_range.start_dst;
-    for (int y = 0; y < y_range.len; y += 2, srcLine += src_uv_pitch * 2, dstLine += dst_y_pitch) {
+    Tout *dstLine = (Tout *)dst[1] + dst_uv_pitch * (y_range.start_dst >> 1);
+    for (int y = 0; y < y_range.len; y += 2, srcLine += src_uv_pitch * 2, dstLine += dst_uv_pitch) {
         Tout *dstC = dstLine;
         Tin *srcC = srcLine;
         const int x_fin = width - crop_right - crop_left;
@@ -1043,9 +1044,11 @@ static void RGY_FORCEINLINE convert_nv24_to_nv12_i_c(void **dst, const void **sr
     }
     //UV成分のコピー
     const int src_uv_pitch = src_uv_pitch_byte / sizeof(Tin);
-    Tin *srcLine = (Tin *)src[1] + ((src_uv_pitch * y_range.start_src) + crop_left);
-    Tout *dstLine = (Tout *)dst[1] + (dst_y_pitch >> 1) * y_range.start_dst;
-    for (int y = 0; y < y_range.len; y += 4, srcLine += src_uv_pitch * 4, dstLine += dst_y_pitch * 2) {
+    const int dst_uv_pitch = dst_uv_pitch_byte / sizeof(Tout);
+    // NV24の色差は1画素あたりU,Vの2要素なので、左cropは2倍になる。
+    Tin *srcLine = (Tin *)src[1] + ((src_uv_pitch * y_range.start_src) + crop_left * 2);
+    Tout *dstLine = (Tout *)dst[1] + dst_uv_pitch * (y_range.start_dst >> 1);
+    for (int y = 0; y < y_range.len; y += 4, srcLine += src_uv_pitch * 4, dstLine += dst_uv_pitch * 2) {
         Tout *dstC = dstLine;
         Tin *srcC = srcLine;
         const int x_fin = width - crop_right - crop_left;
@@ -1065,10 +1068,10 @@ static void RGY_FORCEINLINE convert_nv24_to_nv12_i_c(void **dst, const void **sr
             int cv_y1 = cy1v * 1 + cy3v * 3;
             CHANGE_BIT_DEPTH_4(cu_y0, cu_y1, cv_y0, cv_y1, 2);
 
-            dstC[0*dst_y_pitch + 0] = (Tout)cu_y0;
-            dstC[0*dst_y_pitch + 1] = (Tout)cv_y0;
-            dstC[1*dst_y_pitch + 0] = (Tout)cu_y1;
-            dstC[1*dst_y_pitch + 1] = (Tout)cv_y1;
+            dstC[0] = (Tout)cu_y0;
+            dstC[1] = (Tout)cv_y0;
+            dstC[1*dst_uv_pitch + 0] = (Tout)cu_y1;
+            dstC[1*dst_uv_pitch + 1] = (Tout)cv_y1;
         }
     }
 }
@@ -1116,11 +1119,13 @@ static void RGY_FORCEINLINE convert_nv24_to_yuv444_c(void **dst, const void **sr
         }
     }
     //UV成分のコピー
+    // NV24の色差はY面と同じ行数なので、pitchは1行ずつ進める。
     const int src_uv_pitch = src_uv_pitch_byte / sizeof(Tin);
+    const int dst_uv_pitch = dst_uv_pitch_byte / sizeof(Tout);
     Tin *srcLine  = (Tin *)src[1] + ((src_uv_pitch * y_range.start_src) + crop_left * 2);
-    Tout *dstULine = (Tout *)dst[1] + (dst_y_pitch >> 1) * y_range.start_dst;
-    Tout *dstVLine = (Tout *)dst[2] + (dst_y_pitch >> 1) * y_range.start_dst;
-    for (int y = 0; y < y_range.len; y++, srcLine += src_uv_pitch * 2, dstULine += dst_y_pitch, dstVLine += dst_y_pitch) {
+    Tout *dstULine = (Tout *)dst[1] + dst_uv_pitch * y_range.start_dst;
+    Tout *dstVLine = (Tout *)dst[2] + dst_uv_pitch * y_range.start_dst;
+    for (int y = 0; y < y_range.len; y++, srcLine += src_uv_pitch, dstULine += dst_uv_pitch, dstVLine += dst_uv_pitch) {
         Tout *dstU = dstULine;
         Tout *dstV = dstVLine;
         Tin *srcC = srcLine;

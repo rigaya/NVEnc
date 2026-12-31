@@ -84,15 +84,16 @@ static void referenceChroma(const ConvertCSP& entry, const void **src, void **ds
         const int denom = divisor << from;
         return (int)std::min<int64_t>((1 << to) - 1, (((int64_t)sum << to) + denom / 2) / denom);
     };
+    const bool shrink = !expand && is420(entry.csp_to); // 444から420は色差を間引く
     for (int c = 0; c < 3; c++) {
         const bool packed = c && RGY_CSP_PLANES[entry.csp_to] == 2;
-        for (int y = 0; y < (c && !expand ? h / 2 : h); y++) {
+        for (int y = 0; y < (c && shrink ? h / 2 : h); y++) {
             const bool single = packed444(entry.csp_to);
             auto row = (uint8_t *)dst[single ? 0 : packed ? 1 : c] + y * outPitch[!single && c != 0];
-            for (int x = 0; x < (c && !expand ? w / 2 : w); x++) {
+            for (int x = 0; x < (c && shrink ? w / 2 : w); x++) {
                 int val;
-                if (!c) {
-                    val = scale(read(0, x, y), 1);
+                if (!c || (!expand && !shrink)) {
+                    val = scale(read(c, x, y), 1);
                 } else if (expand) {
                     const auto vertical = [&](int col) {
                         // 各フィールドの先頭と末尾では同一フィールドの端を複製する。
@@ -137,6 +138,7 @@ static void referenceChroma(const ConvertCSP& entry, const void **src, void **ds
 
 // 画素単位の参照式で直接検査できるスカラー変換。
 static bool checkScalarPair(RGY_CSP from, RGY_CSP to) {
+    if (from == RGY_CSP_NV24) return true;
     if (is420(from)) {
         return packed444(to) || (is444(to) && (from == RGY_CSP_NV12 || from == RGY_CSP_P010
             || (to != RGY_CSP_YUV444 && to != RGY_CSP_YUV444_16)));
@@ -161,6 +163,7 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
     const bool packed422 = simd.csp_from == RGY_CSP_YUY2;
     const bool subsampled = half || RGY_CSP_CHROMA_FORMAT[simd.csp_from] == RGY_CHROMAFMT_YUV422;
     const bool planarSrc = simd.csp_from != RGY_CSP_NV12 && simd.csp_from != RGY_CSP_P010;
+    const bool nv24 = simd.csp_from == RGY_CSP_NV24; // 色差は1画素にU,Vの2要素
     const int depth = RGY_CSP_BIT_DEPTH[simd.csp_from];
     const int srcBytes = packed444(simd.csp_from) ? 4 : simd.csp_from == RGY_CSP_YC48 ? 6 : packed422 || depth > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_from));
     const int srcPlanes = RGY_CSP_PLANES[simd.csp_from];
@@ -177,7 +180,7 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
     using Buffer = std::vector<uint8_t>;
     std::array<Buffer, 4> input;
     const int srcPitch = width * srcBytes + c.srcPadding;
-    const int uvPitch = srcPitch / (subsampled && planarSrc ? 2 : 1);
+    const int uvPitch = nv24 ? srcPitch * 2 : srcPitch / (subsampled && planarSrc ? 2 : 1);
     unsigned seed = 0x64327u;
     const void *src[4] = {};
     for (int p = 0; p < srcPlanes; p++) {
@@ -214,7 +217,7 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
     const void *cropped[4] = {};
     for (int p = 0; p < srcPlanes; p++) {
         const int y = p && half ? c.top / 2 : c.top;
-        const int x = p && subsampled && planarSrc ? c.left / 2 : c.left;
+        const int x = p && nv24 ? c.left * 2 : p && subsampled && planarSrc ? c.left / 2 : c.left;
         const bool reverse = simd.csp_from == RGY_CSP_BGR24R || simd.csp_from == RGY_CSP_BGR32R;
         cropped[p] = (const uint8_t *)src[p] + (reverse ? c.bottom : y) * (p ? uvPitch : srcPitch) + x * srcBytes;
     }
@@ -241,6 +244,9 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
             for (int y = 0; y < (p && dstHalf ? outHeight / 2 : outHeight); y++)
                 memcpy(reference[p].data() + guard + y * pitches[0], dstAligned[p].data() + y * aligned * dstBytes, c.width * dstBytes);
         }
+    } else if (nv24) {
+        // NV24はスカラー版しかないので、参照式と比較する。
+        referenceChroma(simd, cropped, pointers(reference).data(), srcPitch, uvPitch, pitches, c.width, outHeight, field != 0);
     } else if ((!scalar && (is444(simd.csp_from) || is444(simd.csp_to) || packed444(simd.csp_to)))
         || (half && outHeight == 2 && is444(simd.csp_to) && !checkScalarPair(simd.csp_from, simd.csp_to))) {
         referenceChroma(simd, cropped, pointers(reference).data(), srcPitch, uvPitch, pitches, c.width, outHeight, field != 0);
@@ -353,12 +359,16 @@ static int run(const tstring& options = {}) {
     int tested = 0, failed = 0;
     for (size_t i = 0; i < count; i++) {
         const auto& entry = list[i];
-        if ((entry.simd == RGY_SIMD::NONE) != scalarOnly || (available & entry.simd) != entry.simd) continue;
         const auto from = entry.csp_from;
+        // NV24はスカラー版しかないので、SIMDの指定がない場合も検査する。
+        const bool nv24 = from == RGY_CSP_NV24;
+        const bool targetImpl = nv24 ? entry.simd == RGY_SIMD::NONE : (entry.simd == RGY_SIMD::NONE) == scalarOnly;
+        if (!targetImpl || (available & entry.simd) != entry.simd) continue;
         if (scalarOnly && !checkScalarPair(from, entry.csp_to)) continue;
         if ((!input.empty() && _tcsicmp(input.c_str(), RGY_CSP_NAMES[from]))
             || (!output.empty() && _tcsicmp(output.c_str(), RGY_CSP_NAMES[entry.csp_to]))
             || (!scalarOnly && !simd.empty() && _tcsicmp(simd.c_str(), get_simd_str(entry.simd)))) continue;
+        const auto implName = entry.simd == RGY_SIMD::NONE ? _T("none") : get_simd_str(entry.simd);
         const bool resample = (is444(from) && is420(entry.csp_to)) || (is420(from) && (is444(entry.csp_to) || packed444(entry.csp_to)));
         if (bench && !resample && !packed444(from) && (from == entry.csp_to || !is420(from) || !is420(entry.csp_to))) continue;
         const bool yc48 = from == RGY_CSP_YC48 || entry.csp_to == RGY_CSP_YC48;
@@ -371,7 +381,7 @@ static int run(const tstring& options = {}) {
         }
         bool ok = scalarOnly || scalar != nullptr;
         for (int field = 0; ok && field < 2; field++) {
-            if (!yc48 && scalar && entry.func[field] == scalar->func[field]) continue;
+            if (!yc48 && !nv24 && scalar && entry.func[field] == scalar->func[field]) continue;
             if (field && entry.func[0] == entry.func[1] && (!scalar || scalar->func[0] == scalar->func[1])) continue;
             auto check = [&](Case c) {
                 if (ok) ok = checkPlanes(entry, scalar, c, field);
@@ -405,7 +415,7 @@ static int run(const tstring& options = {}) {
         tested++;
         failed += !ok;
         _ftprintf(stderr, _T("%s %s→%s %s%s\n"), ok ? _T("OK") : _T("NG"), RGY_CSP_NAMES[from],
-            RGY_CSP_NAMES[entry.csp_to], scalarOnly ? _T("none") : get_simd_str(entry.simd), entry.uv_only ? _T(" UVのみ") : _T(""));
+            RGY_CSP_NAMES[entry.csp_to], implName, entry.uv_only ? _T(" UVのみ") : _T(""));
         if (ok && bench) {
             const auto cached = benchmark(entry, 256, 64);
             const auto full = benchmark(entry, 3840, 2160);
