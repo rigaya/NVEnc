@@ -945,6 +945,8 @@ nvenccore_sources = files(
   'NVEncCore/NVEncCore.cpp',
   'NVEncCore/NVEncDevice.cpp',
   'NVEncCore/NVEncFilter.cpp',
+  'NVEncCore/NVEncFilterCropSelftest.cpp',
+  'NVEncCore/rgy_filter_crop_selftest_common.cpp',
   # 解像度変更から参照されるため、診断構成でもリサイズの実装は残す。
   'NVEncCore/NVEncFilterLibplacebo.cpp',
   'NVEncCore/NVEncFilterNGX.cpp',
