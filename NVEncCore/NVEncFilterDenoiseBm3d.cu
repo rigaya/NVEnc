@@ -177,7 +177,7 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
     constexpr bool packed = sizeof(Type) == 1;
     constexpr int candidates = packed ? 8 : 4;
     // 上位候補の保持量が増えるほど、打ち切りまでに使う参照行を優先する。
-    constexpr int cacheRows = (packed || capacity <= 8) ? 8 : (capacity <= 16 ? 4 : 1);
+    constexpr int cacheRows = (packed || capacity <= 16) ? 8 : 4;
     float ref[8][8];
     unsigned refWords[8][2], refSq[8];
 #pragma unroll
@@ -200,11 +200,12 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
             }
         }
     }
-    float distances[capacity];
+    // 距離15ビット、履歴と相対座標17ビットで上位候補を1ワードに収める。
+    const float scale = threshold > 0.0f ? 32766.0f / threshold : 0.0f;
+    const float step = threshold / 32766.0f;
     unsigned positions[capacity];
 #pragma unroll
     for (int i = 0; i < capacity; i++) {
-        distances[i] = 1e30f;
         positions[i] = UINT_MAX;
     }
     int count = 0;
@@ -213,7 +214,9 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
         const int slot = back ? (ringCursor + ringRadius - back) % ringRadius : 0;
         const uint8_t *frame = back ? (const uint8_t *)ring + (size_t)slot * slotStride : (const uint8_t *)src;
         const int pitch = back ? ringPitch : srcPitch;
-        for (int wy = -bmRange; wy <= bmRange; wy++) {
+        // 中心から外側へ進み、早い段階で打ち切り距離を絞る。
+        for (int rowIdx = 0; rowIdx <= 2 * bmRange; rowIdx++) {
+            const int wy = (rowIdx & 1) ? (rowIdx + 1) / 2 : -(rowIdx / 2);
             for (int wx = first; wx <= bmRange; wx += candidates) {
                 const int x = rx + wx;
                 float dist[candidates] = {};
@@ -246,7 +249,7 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
                             sum[c] += bm3dDot(p, p, mid) - 2 * prod0;
                             sum[c + 4] += bm3dDot(r, r, mid) - 2 * prod1;
                         }
-                        if (j == 1 || j == 4) {
+                        if (j <= 1 || j == 3 || j == 5) {
                             const unsigned lo = min(min(sum[0], sum[1]), min(sum[2], sum[3]));
                             const unsigned hi = min(min(sum[4], sum[5]), min(sum[6], sum[7]));
                             if (min(lo, hi) > limit) break;
@@ -256,7 +259,8 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
                     for (int c = 0; c < 8; c++) dist[c] = (float)sum[c];
                 } else {
                     // 部分SSDが全候補で上限を超えたら残りを省略する。
-                    const float limit = fminf(threshold, distances[capacity - 1]);
+                    const unsigned worst = positions[capacity - 1] >> 17;
+                    const float limit = worst < 32767u ? (worst + 1) * step : threshold;
 #pragma unroll
                     for (int j = 0; j < 8; j++) {
                         const Type *row = (const Type *)(frame + (size_t)max(0, min(ry + wy + j, height - 1)) * pitch);
@@ -280,30 +284,15 @@ __global__ void kernelBm3dMatch(const Type *src, int srcPitch,
                 for (int c = 0; c < candidates; c++) {
                     const float d = dist[c];
                     if (wx + c < -bmRange || wx + c > bmRange || d > threshold) continue;
-                    // 下位17bitは探索順（履歴3bit、縦横各7bit）。同距離は先着優先。
                     const unsigned pos = (back << 14) | ((wy + 32) << 7) | (wx + c + 32);
-                    if (packed) {
-                        // 8bit原画の採用距離は0～2500なので位置と合わせて1ワードに収まる。
-                        const unsigned key = ((unsigned)d << 17) | pos;
-                        if (key >= positions[capacity - 1]) continue;
+                    const unsigned qd = packed ? (unsigned)d : min(__float2uint_rn(d * scale), 32766u);
+                    const unsigned key = (qd << 17) | pos;
+                    if (key >= positions[capacity - 1]) continue;
 #pragma unroll
-                        for (int i = capacity - 1; i > 0; i--) {
-                            positions[i] = min(max(key, positions[i - 1]), positions[i]);
-                        }
-                        positions[0] = min(positions[0], key);
-                    } else {
-                        if (d >= distances[capacity - 1]) continue;
-#pragma unroll
-                        for (int i = capacity - 1; i > 0; i--) {
-                            const unsigned p = d < distances[i - 1] ? positions[i - 1] : pos;
-                            positions[i] = d < distances[i] ? p : positions[i];
-                            distances[i] = fminf(fmaxf(d, distances[i - 1]), distances[i]);
-                        }
-                        if (d < distances[0]) {
-                            distances[0] = d;
-                            positions[0] = pos;
-                        }
+                    for (int i = capacity - 1; i > 0; i--) {
+                        positions[i] = min(max(key, positions[i - 1]), positions[i]);
                     }
+                    positions[0] = min(positions[0], key);
                     count = min(count + 1, groupSize);
                 }
             }
