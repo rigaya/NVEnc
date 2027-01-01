@@ -1331,13 +1331,14 @@ __global__ void kernel_kfm_switch_flag_from_super(
 __global__ void kernel_kfm_switch_flag_box2(uint8_t *dst, int pitch, const uint8_t *srcY, const uint8_t *srcC,
     int width, int height, int thY, int thC) {
     constexpr int stride = 37, rows = 13;
-    __shared__ uint2 tile[2][stride * rows];
+    // YとCを16ビットずつ保持する。9画素の和は最大2295なので桁上がりしない。
+    __shared__ unsigned tile[2][stride * rows];
     const int bx = blockIdx.x * 32, by = blockIdx.y * 8;
     const int tid = threadIdx.y * 32 + threadIdx.x;
     for (int p = tid; p < stride * rows; p += 256) {
         const int x = bx + p % stride - 2, y = by + p / stride - 2;
         const int idx = y * width + x;
-        tile[0][p] = x >= 0 && x < width && y >= 0 && y < height ? make_uint2(srcY[idx], srcC[idx]) : make_uint2(0, 0);
+        tile[0][p] = x >= 0 && x < width && y >= 0 && y < height ? (unsigned)srcY[idx] | ((unsigned)srcC[idx] << 16) : 0u;
     }
     __syncthreads();
     #pragma unroll
@@ -1347,18 +1348,17 @@ __global__ void kernel_kfm_switch_flag_box2(uint8_t *dst, int pitch, const uint8
             const int u = i % w + 1 + pass, v = i / w + 1 + pass;
             const int x = bx + u - 2, y = by + v - 2;
             const int p = v * stride + u;
-            uint2 sum = make_uint2(0, 0);
+            unsigned sum = 0;
             #pragma unroll
             for (int j = -1; j <= 1; j++) {
                 #pragma unroll
                 for (int k = -1; k <= 1; k++) {
                     const auto val = tile[pass][p + j * stride + k];
-                    sum.x += val.x;
-                    sum.y += val.y;
+                    sum += val;
                 }
             }
             tile[1-pass][p] = x >= 4 && x < width-4 && y >= 2 && y < height-2
-                ? make_uint2(min(sum.x >> 2, 255u), min(sum.y >> 2, 255u)) : make_uint2(0, 0);
+                ? min((sum & 0xffffu) >> 2, 255u) | (min(sum >> 18, 255u) << 16) : 0u;
         }
         __syncthreads();
     }
@@ -1373,7 +1373,7 @@ __global__ void kernel_kfm_switch_flag_box2(uint8_t *dst, int pitch, const uint8
             for (int i = 0; i <= 1; i++) {
                 const auto val = tile[0][p + (y == 2 && height > 5 ? 1 : y < height-3 ? j : 0) * stride
                     + (x == 4 && width > 9 ? 1 : x < width-5 ? i : 0)];
-                hit |= (int)val.x >= thY || (int)val.y >= thC;
+                hit |= (int)(val & 0xffffu) >= thY || (int)(val >> 16) >= thC;
             }
         }
     }
