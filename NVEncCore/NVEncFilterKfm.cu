@@ -734,6 +734,7 @@ __device__ __forceinline__ void kfm_static_rows(const KfmStaticSources& src, int
     }
     #pragma unroll
     for (int j = 0; j < 2; j++) {
+        if ((j == 0 && threadIdx.y == 0) || (j == 1 && threadIdx.y == 15)) continue;
         auto& out = j ? bottom : top;
         const int row = 2 * y + j;
         #pragma unroll
@@ -777,29 +778,29 @@ __device__ __forceinline__ void kfm_static_apply(KfmCopyPlanes flag, int x, int 
     const auto hi = avg(a.v[1], b.v[1]);
     const auto uv = make_uchar4(lo.x, lo.y, hi.x, hi.y);
     ((uchar4 *)(flag.ptr[1] + y * flag.pitch[1]))[x] = uv;
-    ((uchar4 *)(flag.ptr[2] + y * flag.pitch[2]))[x] = uv;
+    if (flag.ptr[2]) ((uchar4 *)(flag.ptr[2] + y * flag.pitch[2]))[x] = uv;
 }
 
 // 上下各1行の色差に対応する判定値を共有し、中央14行だけを出力する。
 __global__ void kernel_kfm_static_all_420(KfmCopyPlanes flag, KfmStaticSources src, int w, int h) {
-    __shared__ KfmStaticRow rows[32][16];
+    // 自分の2行はレジスタに残し、隣のスレッドが参照する行だけを共有する。
+    __shared__ KfmStaticRow above[14][16], below[14][16];
     const int lx = threadIdx.x, ly = threadIdx.y;
     const int x = blockIdx.x * 16 + lx;
     const int y = (int)blockIdx.y * 14 + ly - 1;
-    const int r = 2 * ly;
+    KfmStaticRow top, bottom;
     if (x < w) {
-        KfmStaticRow top, bottom;
         kfm_static_rows(src, x, clamp(y, 0, h - 1), h, top, bottom);
-        rows[r][lx] = top;
-        rows[r + 1][lx] = bottom;
+        if (ly < 14) above[ly][lx] = bottom;
+        if (ly >= 2) below[ly - 2][lx] = top;
     }
     __syncthreads();
     if (x >= w || ly == 0 || ly == 15 || y >= h) return;
-    kfm_static_apply(flag, x, y, rows[y == 0 ? r : r - 1][lx], rows[r][lx],
-        rows[r + 1][lx], rows[y == h - 1 ? r + 1 : r + 2][lx]);
+    kfm_static_apply(flag, x, y, y == 0 ? top : above[ly - 1][lx], top, bottom,
+        y == h - 1 ? bottom : below[ly - 1][lx]);
 }
 
-RGY_ERR run_kfm_static_420(RGYFrameInfo *flag, const RGYFrameInfo *const *frames, cudaStream_t stream) {
+RGY_ERR run_kfm_static_420(RGYFrameInfo *flag, const RGYFrameInfo *const *frames, bool skipV, cudaStream_t stream) {
     const int w = flag->width, h = flag->height;
     KfmCopyPlanes out;
     KfmStaticSources src;
@@ -808,6 +809,7 @@ RGY_ERR run_kfm_static_420(RGYFrameInfo *flag, const RGYFrameInfo *const *frames
         if (!kfm_static_planes(src.frame[i], frames[i], w, h, 8)) return RGY_ERR_UNSUPPORTED;
     }
     const dim3 block(16, 16), grid(divCeil(w / 8, 16), divCeil(h / 2, 14));
+    if (skipV) out.ptr[2] = nullptr;
     kernel_kfm_static_all_420<<<grid, block, 0, stream>>>(out, src, w / 8, h / 2);
     return err_to_rgy(cudaGetLastError());
 }

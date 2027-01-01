@@ -3984,7 +3984,7 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
     if (m_staticFlag->frame.csp == RGY_CSP_YV12) {
         auto sts = kfmWaitEvents(stream, sourceWaitEvents);
         if (sts != RGY_ERR_NONE) return sts;
-        sts = run_kfm_static_420(&m_staticFlag->frame, staticSources, stream);
+        sts = run_kfm_static_420(&m_staticFlag->frame, staticSources, m_stageDumpDir.empty(), stream);
         if (sts != RGY_ERR_UNSUPPORTED) {
             if (sts != RGY_ERR_NONE) return sts;
             sts = kfmRecordEvent(stream, &m_staticFlagCacheEvent);
@@ -4225,7 +4225,9 @@ RGY_ERR NVEncFilterKfm::mergeStatic(RGYFrameInfo *pOutputFrame, const RGYFrameIn
         auto dst = getPlane(pOutputFrame, (RGY_PLANE)iplane);
         auto src60 = getPlane(pDeint60Frame, (RGY_PLANE)iplane);
         auto src30 = getPlane(pSourceFrame, (RGY_PLANE)iplane);
-        auto flag = getPlane(&m_staticFlag->frame, (RGY_PLANE)iplane);
+        // 4:2:0の静止判定はUV共通なのでVにもUの判定結果を使う。
+        const auto plane = pOutputFrame->csp == RGY_CSP_YV12 && iplane == (int)RGY_PLANE_V ? RGY_PLANE_U : (RGY_PLANE)iplane;
+        auto flag = getPlane(&m_staticFlag->frame, plane);
         const int width4 = dst.width >> 2;
         if (width4 <= 0 || (dst.width & 3) != 0) {
             AddMessage(RGY_LOG_ERROR, _T("KFM mode=60 requires plane width to be multiple of 4 (plane %d, width %d).\n"), iplane, dst.width);
