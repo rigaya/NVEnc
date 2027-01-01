@@ -55,13 +55,13 @@ RGY_ERR launchNVEncDegrainBuildSubpelPlanes(
     const uint8_t *src, int pitch, CUMemBuf &dst, int planeStride,
     int width, int height, int subpelInterp, cudaStream_t stream);
 RGY_ERR launchNVEncDegrainMotionSearchExpandCoarseVectors(
-    const CUMemBuf &srcVectorsFinal, CUMemBuf &dstVectors, CUMemBuf &dstVectorsPrev, bool seedGlobal,
+    const CUMemBuf &srcVectorsFinal, CUMemBuf &dstVectors, CUMemBuf *dstVectorsPrev, bool seedGlobal, int batch,
     int srcFinalBase, int dstPlaneBase, int srcBlockCount,
     int dstBlockCount, int srcBlocksX, int srcBlocksY, int dstBlocksX, cudaStream_t stream);
 RGY_ERR launchNVEncDegrainMotionSearchExportSad(
     CUMemBuf &vectorsFinal, CUMemBuf *outputMotion, CUMemBuf *outputSad,
     int finalBase, int blockCount, int outOffset,
-    int referenceDirection, int refs, cudaStream_t stream);
+    int referenceDirection, int refs, int batch, cudaStream_t stream);
 RGY_ERR launchNVEncDegrainAddChromaSad(
     const RGYFrameInfo &curU, const RGYFrameInfo &curV,
     const RGYFrameInfo &refU, const RGYFrameInfo &refV,
@@ -3016,7 +3016,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
 
     auto profileStepStart = profileNow();
     RGYCudaEvent previousEvent;
-    for (int dir = 0; dir < refs; dir++) {
+    const auto searchLevel1 = [&](int dir) -> RGY_ERR {
         const int planeBase1 = levelPlaneBase(dir, planeStride1);
         const int blockBase1 = blockPlaneBase(dir, blockCount1);
 
@@ -3153,39 +3153,11 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
             return err;
         }
 
+        return RGY_ERR_NONE;
+    };
+    const auto searchLevel0 = [&](int dir, const RGYCudaEvent& interpolateEvent) -> RGY_ERR {
         const int planeBase0 = levelPlaneBase(dir, planeStride0);
         const int blockBase0 = blockPlaneBase(dir, blockCount0);
-        RGYCudaEvent interpolateEvent;
-        profileStepStart = profileNow();
-        err = degrainWaitEvents(stream, { level1VectorReadyEvent });
-        if (err == RGY_ERR_NONE) {
-            err = launchNVEncDegrainMotionSearchExpandCoarseVectors(
-                *ws.level1.vectorsFinal,
-                *ws.level0.vectors,
-                *ws.level0.vectorsPrev,
-                prm->degrain.globalMotion,
-                blockBase1,
-                planeBase0,
-                blockCount1,
-                blockCount0,
-                m_analysis.layoutLevel1.blocksX,
-                m_analysis.layoutLevel1.blocksY,
-                m_analysis.layout.blocksX,
-                stream);
-        }
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to interpolate degrain motion search predictor: %s.\n"), get_err_mes(err));
-            return err;
-        }
-        err = degrainRecordEvent(stream, &interpolateEvent);
-        if (err != RGY_ERR_NONE) {
-            return err;
-        }
-        err = profileFinishStep(_T("interpolate"), profileInterpolateMs, profileStepStart, dir);
-        if (err != RGY_ERR_NONE) {
-            return err;
-        }
-
         RGYCudaEvent searchLevel0Event;
         profileStepStart = profileNow();
         err = degrainWaitEvents(stream, { interpolateEvent });
@@ -3290,10 +3262,57 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
             return err;
         }
 
+        return RGY_ERR_NONE;
+    };
+    // サブペル画像は方向間で使い回すため、その場合は従来どおり方向ごとに処理する。
+    // 全処理が同じストリームに並ぶので、展開と書き出しは各方向の探索完了後にまとめられる。
+    const int batch = !useSubpelPlanes && !profileEnabled ? refs : 1;
+    if (batch < 1) return RGY_ERR_UNSUPPORTED;
+    for (int dir = 0; dir < refs; dir += batch) {
+        for (int i = 0; i < batch; i++) {
+            err = searchLevel1(dir + i);
+            if (err != RGY_ERR_NONE) return err;
+        }
+        const int planeBase0 = levelPlaneBase(dir, planeStride0);
+        const int blockBase1 = blockPlaneBase(dir, blockCount1);
+        RGYCudaEvent interpolateEvent;
+        profileStepStart = profileNow();
+        {
+            err = launchNVEncDegrainMotionSearchExpandCoarseVectors(
+                *ws.level1.vectorsFinal,
+                *ws.level0.vectors,
+                spatialRefineCount(0) > 0 ? ws.level0.vectorsPrev.get() : nullptr,
+                prm->degrain.globalMotion, batch,
+                blockBase1,
+                planeBase0,
+                blockCount1,
+                blockCount0,
+                m_analysis.layoutLevel1.blocksX,
+                m_analysis.layoutLevel1.blocksY,
+                m_analysis.layout.blocksX,
+                stream);
+        }
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to interpolate degrain motion search predictor: %s.\n"), get_err_mes(err));
+            return err;
+        }
+        err = degrainRecordEvent(stream, &interpolateEvent);
+        if (err != RGY_ERR_NONE) {
+            return err;
+        }
+        err = profileFinishStep(_T("interpolate"), profileInterpolateMs, profileStepStart, dir);
+        if (err != RGY_ERR_NONE) {
+            return err;
+        }
+
+        for (int i = 0; i < batch; i++) {
+            err = searchLevel0(dir + i, interpolateEvent);
+            if (err != RGY_ERR_NONE) return err;
+        }
+        const int blockBase0 = blockPlaneBase(dir, blockCount0);
         RGYCudaEvent exportLevel0Event;
         profileStepStart = profileNow();
-        err = degrainWaitEvents(stream, { level0VectorReadyEvent });
-        if (err == RGY_ERR_NONE) {
+        {
             err = launchNVEncDegrainMotionSearchExportSad(
                 *ws.level0.vectorsFinal,
                 m_analysis.mv.get(),
@@ -3302,7 +3321,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
                 blockCount0,
                 0,
                 dir,
-                refs,
+                refs, batch,
                 stream);
         }
         if (err != RGY_ERR_NONE) {

@@ -5253,14 +5253,16 @@ static __global__ void kernel_degrain_mv_expand_coarse_vectors_cuda(
     RGYDegrainMotionSearchVector *dstVectors,
     RGYDegrainMotionSearchVector *dstVectorsPrev,
     bool seedGlobal,
-    const int srcFinalBase,
-    const int dstPlaneBase,
+    const int srcBase,
+    const int dstBase,
     const int srcBlockCount,
     const int dstBlockCount,
     const int srcBlocksX,
     const int srcBlocksY,
     const int dstBlocksX) {
     const int block = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int srcFinalBase = srcBase + blockIdx.y * srcBlockCount;
+    const int dstPlaneBase = dstBase + blockIdx.y * (2 + dstBlockCount);
     // 最初のブロックでアンカーも初期化する。集計時は全スレッドが同期に参加する。
     if (blockIdx.x == 0) {
         if (threadIdx.x == 0) {
@@ -5283,18 +5285,20 @@ static __global__ void kernel_degrain_mv_expand_coarse_vectors_cuda(
     vec.pos_x <<= 1;
     vec.pos_y <<= 1;
     dstVectors[degrainMotionSearchVecCurrentIndex(dstPlaneBase, dstBlockCount, block)] = vec;
-    dstVectorsPrev[degrainMotionSearchVecPrevIndex(dstPlaneBase, dstBlockCount, block)] = vec;
+    if (dstVectorsPrev) dstVectorsPrev[degrainMotionSearchVecPrevIndex(dstPlaneBase, dstBlockCount, block)] = vec;
 }
 
 static __global__ void kernel_degrain_mv_export_sad_cuda(
     RGYDegrainMotionSearchVector *vectorsFinal,
     RGYDegrainMV *outputMotion,
     RGYDegrainSAD *outputSad,
-    const int finalBase,
+    const int base,
     const int blockCount,
     const int outOffset,
-    const int referenceDirection,
+    const int firstDirection,
     const int refs) {
+    const int referenceDirection = firstDirection + blockIdx.y;
+    const int finalBase = base + blockIdx.y * blockCount;
     const int block = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (block >= blockCount) {
         return;
@@ -5394,15 +5398,15 @@ static RGY_ERR launchNVEncDegrainAddChromaSadImpl(
 }
 
 static RGY_ERR launchNVEncDegrainMotionSearchExpandCoarseVectorsImpl(
-    const CUMemBuf &srcVectorsFinal, CUMemBuf &dstVectors, CUMemBuf &dstVectorsPrev, bool seedGlobal,
+    const CUMemBuf &srcVectorsFinal, CUMemBuf &dstVectors, CUMemBuf *dstVectorsPrev, bool seedGlobal, int batch,
     const int srcFinalBase, const int dstPlaneBase, const int srcBlockCount,
     const int dstBlockCount, const int srcBlocksX, const int srcBlocksY, const int dstBlocksX, cudaStream_t stream) {
     const int block = DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE;
     const int grid = divCeil(dstBlockCount, block);
-    kernel_degrain_mv_expand_coarse_vectors_cuda<<<grid, block, 0, stream>>>(
+    kernel_degrain_mv_expand_coarse_vectors_cuda<<<dim3(grid, batch), block, 0, stream>>>(
         reinterpret_cast<const RGYDegrainMotionSearchVector *>(srcVectorsFinal.ptr),
         reinterpret_cast<RGYDegrainMotionSearchVector *>(dstVectors.ptr),
-        reinterpret_cast<RGYDegrainMotionSearchVector *>(dstVectorsPrev.ptr),
+        dstVectorsPrev ? reinterpret_cast<RGYDegrainMotionSearchVector *>(dstVectorsPrev->ptr) : nullptr,
         seedGlobal,
         srcFinalBase, dstPlaneBase, srcBlockCount, dstBlockCount, srcBlocksX, srcBlocksY, dstBlocksX);
     return err_to_rgy(cudaGetLastError());
@@ -5411,10 +5415,10 @@ static RGY_ERR launchNVEncDegrainMotionSearchExpandCoarseVectorsImpl(
 static RGY_ERR launchNVEncDegrainMotionSearchExportSadImpl(
     CUMemBuf &vectorsFinal, CUMemBuf *outputMotion, CUMemBuf *outputSad,
     const int finalBase, const int blockCount, const int outOffset,
-    const int referenceDirection, const int refs, cudaStream_t stream) {
+    const int referenceDirection, const int refs, int batch, cudaStream_t stream) {
     const int block = 256;
     const int grid = divCeil(blockCount, block);
-    kernel_degrain_mv_export_sad_cuda<<<grid, block, 0, stream>>>(
+    kernel_degrain_mv_export_sad_cuda<<<dim3(grid, batch), block, 0, stream>>>(
         reinterpret_cast<RGYDegrainMotionSearchVector *>(vectorsFinal.ptr),
         outputMotion ? reinterpret_cast<RGYDegrainMV *>(outputMotion->ptr) : nullptr,
         outputSad ? reinterpret_cast<RGYDegrainSAD *>(outputSad->ptr) : nullptr,
