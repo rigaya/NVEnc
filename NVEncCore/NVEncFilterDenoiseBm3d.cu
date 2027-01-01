@@ -910,7 +910,8 @@ RGY_ERR NVEncFilterDenoiseBm3d::init(shared_ptr<NVEncFilterParam> pParam, shared
         resetTemporalState();
     }
     m_ringRadius = prm->bm3d.radius;
-    if (prev && (prev->bm3d.block_step != prm->bm3d.block_step
+    if (prev && (RGY_CSP_BIT_DEPTH[prev->frameOut.csp] != RGY_CSP_BIT_DEPTH[prm->frameOut.csp]
+        || prev->bm3d.block_step != prm->bm3d.block_step
         || prev->bm3d.group_size != prm->bm3d.group_size
         || prev->bm3d.radius != prm->bm3d.radius)) {
         m_bufSimilarCoords.reset();
