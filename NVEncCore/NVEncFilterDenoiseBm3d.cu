@@ -555,7 +555,7 @@ __device__ __forceinline__ void bm3dClearWeights(float *map, int pitch, int widt
 }
 
 template<typename Type>
-__global__ void kernelBm3dNormalizeF32(float *dst, int dstPitch, const uint8_t *src, int srcPitch,
+__global__ void kernelBm3dNormalizeF32(float *dst, int dstPitch, uint8_t *guide, const uint8_t *src, int srcPitch,
     int width, int height, float *accumulator, int accPitch, const float *weightMap, float *clearMap, int weightPitch) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -564,6 +564,7 @@ __global__ void kernelBm3dNormalizeF32(float *dst, int dstPitch, const uint8_t *
     float *accRow = (float *)((uint8_t *)accumulator + (size_t)y * accPitch);
     float *dstRow = (float *)((uint8_t *)dst + (size_t)y * dstPitch);
     dstRow[x] = (weight <= 0.0f) ? (float)((const Type *)(src + (size_t)y * srcPitch))[x] : accRow[x] / weight;
+    if (guide) guide[(size_t)y * width + x] = (uint8_t)(fminf(fmaxf(dstRow[x], 0.0f), 255.0f) + 0.5f);
     accRow[x] = 0.0f;
     bm3dClearWeights(clearMap, weightPitch, width, height, x, y);
 }
@@ -623,12 +624,20 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
         similarCoords, similarFrameIdx, blockCounts, accumulator, accPitch, weightMap, weightPitch,
         blockStep, basicSize, sigmaScaled);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
+    // 浮動小数点の基本推定値に探索用8bitガイドを続けて配置する。
+    auto guide = sizeof(Type) == 1 ? (uint8_t *)basic + (size_t)basicPitch * height : nullptr;
     kernelBm3dNormalizeF32<Type><<<gridPixel, blockPixel, 0, stream>>>(
-        basic, basicPitch, input->ptr[0], input->pitch[0], width, height,
+        basic, basicPitch, guide, input->ptr[0], input->pitch[0], width, height,
         accumulator, accPitch, weightMap, weightMap2, weightPitch);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
-    match(groupSize <= 8 ? kernelBm3dMatch<float, 8> : groupSize <= 16 ? kernelBm3dMatch<float, 16> : kernelBm3dMatch<float, 32>,
-        basic, basicPitch, basicRing, basicRingPitch, basicSlotStride, groupSize, (float)distThreshold / 6.25f);
+    if constexpr (sizeof(Type) == 1) {
+        const auto pastGuide = basicRing ? (const uint8_t *)basicRing + (size_t)basicSlotStride * ringRadius : nullptr;
+        match(groupSize <= 8 ? kernelBm3dMatch<uint8_t, 8> : groupSize <= 16 ? kernelBm3dMatch<uint8_t, 16> : kernelBm3dMatch<uint8_t, 32>,
+            guide, width, pastGuide, width, width * height, groupSize, (float)distThreshold / 6.25f);
+    } else {
+        match(groupSize <= 8 ? kernelBm3dMatch<float, 8> : groupSize <= 16 ? kernelBm3dMatch<float, 16> : kernelBm3dMatch<float, 32>,
+            basic, basicPitch, basicRing, basicRingPitch, basicSlotStride, groupSize, (float)distThreshold / 6.25f);
+    }
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
     kernelBm3dFilter<Type, temporal, true><<<gridFilter, blockRef, stackBytes(min(groupSize, 24)), stream>>>(
         input->ptr[0], input->pitch[0], noisyRing, noisyRingPitch, noisySlotStride,
@@ -694,7 +703,7 @@ RGY_ERR NVEncFilterDenoiseBm3d::ensureScratch(int width, int height, cudaStream_
     auto blockCounts = allocBuffer(countBytes);
     auto accumulator = allocBuffer(floatBytes);
     auto weightMap = allocBuffer(2 * (size_t)(allocWidth + weightPad) * (allocHeight + weightPad) * sizeof(float));
-    auto basicEstimate = allocBuffer(floatBytes);
+    auto basicEstimate = allocBuffer(floatBytes + (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8 ? (size_t)allocWidth * allocHeight : 0));
     auto similarFrameIdx = (m_ringRadius > 0)
         ? allocBuffer(refCount * BM3D_MAX_GROUP_SIZE_TEMPORAL * sizeof(uint8_t))
         : nullptr;
@@ -738,7 +747,7 @@ RGY_ERR NVEncFilterDenoiseBm3d::ensureRingBuffers(int planeIdx, int width, int h
         return RGY_ERR_NONE;
     }
     auto noisy = std::make_unique<CUMemBuf>((size_t)noisyPitch * height * m_ringRadius);
-    auto basic = std::make_unique<CUMemBuf>((size_t)basicPitch * height * m_ringRadius);
+    auto basic = std::make_unique<CUMemBuf>((size_t)(basicPitch + (bytesPerSample == 1 ? width : 0)) * height * m_ringRadius);
     if (noisy->alloc() != RGY_ERR_NONE || basic->alloc() != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("BM3D時間方向履歴バッファの確保に失敗しました (plane %d)。\n"), planeIdx);
         return RGY_ERR_MEMORY_ALLOC;
@@ -767,8 +776,14 @@ RGY_ERR NVEncFilterDenoiseBm3d::pushBasicToRing(int planeIdx, cudaStream_t strea
     const int slot = m_ringSlotCursor;
     uint8_t *dst = (uint8_t *)m_pastBasicRing[planeIdx]->ptr
         + (size_t)slot * m_ringBasicPitch[planeIdx] * m_ringH[planeIdx];
-    return err_to_rgy(cudaMemcpyAsync(dst, m_bufBasicEstimate->ptr,
-        (size_t)m_ringBasicPitch[planeIdx] * m_ringH[planeIdx], cudaMemcpyDeviceToDevice, stream));
+    const size_t bytes = (size_t)m_ringBasicPitch[planeIdx] * m_ringH[planeIdx];
+    auto err = cudaMemcpyAsync(dst, m_bufBasicEstimate->ptr, bytes, cudaMemcpyDeviceToDevice, stream);
+    if (err == cudaSuccess && RGY_CSP_BIT_DEPTH[m_param->frameOut.csp] == 8) {
+        const size_t pixels = (size_t)m_ringW[planeIdx] * m_ringH[planeIdx];
+        auto pastGuide = (uint8_t *)m_pastBasicRing[planeIdx]->ptr + bytes * m_ringRadius;
+        err = cudaMemcpyAsync(pastGuide + pixels * slot, (uint8_t *)m_bufBasicEstimate->ptr + bytes, pixels, cudaMemcpyDeviceToDevice, stream);
+    }
+    return err_to_rgy(err);
 }
 
 RGY_ERR NVEncFilterDenoiseBm3d::procPlane(int planeIdx, RGYFrameInfo *output, const RGYFrameInfo *input, cudaStream_t stream) {
