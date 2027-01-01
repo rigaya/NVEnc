@@ -7134,6 +7134,20 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
             && src[pair]->sourceIndex == center.sourceIndex - 1 && src[pair + 2]->sourceIndex == center.sourceIndex + 1) {
             clean = slot->clean;
         }
+        // 8bitの4:2:0ではYUVの判定を同時に起動し、各プレーンの結果を同じ組へ加算する。
+        if (csp == RGY_CSP_YV12 && !(frame.width & 7) && !(frame.height & 7)
+            && src[pair]->frame->frame.csp == csp && src[pair + 2]->frame->frame.csp == csp) {
+            const auto& prev = src[pair]->frame->frame;
+            sts = run_kfm_analyze_420(reinterpret_cast<RGYKFM::FMCount *>(pending.countBuf->ptrDevice) + pair * 2,
+                &prev, &frame, &src[pair + 2]->frame->frame, kfmFrameParity(&prev), kfmFrameParity(&frame), countParity,
+                KFM_THRESH_MOVE_Y, KFM_THRESH_MOVE_C, KFM_THRESH_SHIMA_Y, KFM_THRESH_SHIMA_C,
+                KFM_CLEAN_THRESH_Y, KFM_CLEAN_THRESH_C, clean, stream);
+            if (sts != RGY_ERR_UNSUPPORTED) {
+                if (sts != RGY_ERR_NONE) return sts;
+                if (clean) written[pair] = slot;
+                continue;
+            }
+        }
         for (int iplane = 0; iplane < targetPlanes; iplane++) {
             const bool interleavedChroma = interleavedUV && iplane > 0;
             const auto plane = interleavedChroma ? RGY_PLANE_U : (RGY_PLANE)iplane;

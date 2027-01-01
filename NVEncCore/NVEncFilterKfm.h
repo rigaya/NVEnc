@@ -65,6 +65,9 @@ RGY_ERR run_kfm_copy_frame(RGYFrameInfo *dst, const RGYFrameInfo *src, cudaStrea
 RGY_ERR run_kfm_pad_plane(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, int vpad, cudaStream_t stream);
 RGY_ERR run_kfm_padv_inplace_plane(RGYFrameInfo *pFrame, int srcHeight, int vpad, cudaStream_t stream);
 RGY_ERR run_kfm_init_fmcount(RGYKFM::FMCount *dst, cudaStream_t stream);
+RGY_ERR run_kfm_analyze_420(RGYKFM::FMCount *dst, const RGYFrameInfo *prev, const RGYFrameInfo *cur, const RGYFrameInfo *next,
+    int prevParity, int curParity, int countParity, int moveY, int moveC, int shimaY, int shimaC, int cleanY, int cleanC,
+    uchar4 *clean, cudaStream_t stream);
 RGY_ERR run_kfm_analyze_count_cmflags_clean(
     RGYKFM::FMCount *dst,
     int dstOffset,

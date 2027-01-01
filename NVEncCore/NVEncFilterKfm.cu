@@ -388,7 +388,7 @@ __global__ void kernel_kfm_init_fmcount(RGYKFM::FMCount *dst) {
 }
 
 template<typename Type>
-__global__ void kernel_kfm_analyze_count_cmflags_clean(
+__device__ __forceinline__ void kfm_count_plane(
     RGYKFM::FMCount *dst,
     const int dstOffset,
     const uint8_t *prevSrc0,
@@ -447,6 +447,67 @@ __global__ void kernel_kfm_analyze_count_cmflags_clean(
             if (lshima) atomicAdd(&dst[dstIdx].lshima, lshima);
         }
     }
+}
+
+template<typename Type>
+__global__ void kernel_kfm_analyze_count_cmflags_clean(
+    RGYKFM::FMCount *dst,
+    const int dstOffset,
+    const uint8_t *prevSrc0,
+    const uint8_t *prevSrc1,
+    const uint8_t *curSrc0,
+    const uint8_t *curSrc1,
+    const int prevSrcPitch,
+    const int curSrcPitch,
+    const int bitDepth,
+    const int width,
+    const int height,
+    const int prevParity,
+    const int curParity,
+    const int countParity,
+    const int pixelStep,
+    const int pixelOffset,
+    const int threshM,
+    const int threshS,
+    const int threshLS,
+    const int cleanThresh, uchar4 *clean) {
+    kfm_count_plane<Type>(dst, dstOffset, prevSrc0, prevSrc1, curSrc0, curSrc1, prevSrcPitch, curSrcPitch, bitDepth,
+        width, height, prevParity, curParity, countParity, pixelStep, pixelOffset, threshM, threshS, threshLS, cleanThresh, clean);
+}
+
+struct KfmCount420 {
+    struct Plane {
+        const uint8_t *prev, *cur, *next;
+        int pitch, width, height, move, shima, threshold;
+        uchar4 *clean;
+    } planes[3];
+};
+
+__global__ void kernel_kfm_analyze_420(RGYKFM::FMCount *dst, KfmCount420 args, int prevParity, int curParity, int countParity) {
+    const auto& p = args.planes[blockIdx.z];
+    kfm_count_plane<uint8_t>(dst, 0, p.prev, p.cur, p.cur, p.next, p.pitch, p.pitch, 8, p.width, p.height,
+        prevParity, curParity, countParity, 1, 0, p.move, p.shima, 3 * p.shima, p.threshold, p.clean);
+}
+
+RGY_ERR run_kfm_analyze_420(RGYKFM::FMCount *dst, const RGYFrameInfo *prev, const RGYFrameInfo *cur, const RGYFrameInfo *next,
+    int prevParity, int curParity, int countParity, int moveY, int moveC, int shimaY, int shimaC, int cleanY, int cleanC,
+    uchar4 *clean, cudaStream_t stream) {
+    KfmCount420 args = {};
+    for (int i = 0; i < 3; i++) {
+        const auto a = getPlane(prev, (RGY_PLANE)i);
+        const auto b = getPlane(cur, (RGY_PLANE)i);
+        const auto c = getPlane(next, (RGY_PLANE)i);
+        if (!a.ptr[0] || !b.ptr[0] || !c.ptr[0] || a.pitch[0] != b.pitch[0] || b.pitch[0] != c.pitch[0]
+            || a.width != b.width || b.width != c.width || a.height != b.height || b.height != c.height
+            || b.width < 8 || b.height < 8) return RGY_ERR_UNSUPPORTED;
+        args.planes[i] = { a.ptr[0], b.ptr[0], c.ptr[0], b.pitch[0], b.width / 4 - 1, b.height / 4 - 1,
+            i ? moveC : moveY, i ? shimaC : shimaY, i ? cleanC : cleanY, clean };
+        if (clean) clean += (b.width / 4) * (b.height / 4);
+    }
+    const dim3 block(KFM_PAD_BLOCK_X, KFM_PAD_BLOCK_Y);
+    const dim3 grid(divCeil(args.planes[0].width, (int)block.x), divCeil(args.planes[0].height, (int)block.y), 3);
+    kernel_kfm_analyze_420<<<grid, block, 0, stream>>>(dst, args, prevParity, curParity, countParity);
+    return err_to_rgy(cudaGetLastError());
 }
 
 RGY_ERR run_kfm_init_fmcount(RGYKFM::FMCount *dst, cudaStream_t stream) {
