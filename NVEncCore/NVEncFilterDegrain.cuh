@@ -1683,6 +1683,8 @@ __device__ __forceinline__ RGYDegrainMotionSearchCandidate degrainMotionSearchLo
     const int blockCount,
     const int block) {
     RGYDegrainMotionSearchVector motionVector = degrainMotionSearchMakeVector(0, 0, 0u, 0u);
+    // 粗い階層では全候補がゼロなので初期化カーネルとメモリ参照を省く。
+    if (!vectors) return degrainMotionSearchConstrainCandidate(degrainMotionSearchSavedVectorToCandidate(motionVector), context);
     switch (candidateSlot) {
     case 0:
         motionVector = vectors[degrainMotionSearchVecZeroIndex(planeBase)];
@@ -1744,7 +1746,7 @@ __device__ __forceinline__ void degrainMotionSearchSearchOneBlock(
         sourceBlockPixels[i] = (TypePixel)degrainPixelLoad<TypePixel>(sourcePlane, pitch, width, height, sourceBaseX + x, sourceBaseY + y);
     }
 
-    const RGYDegrainMotionSearchVector initialSeed = vectors[degrainMotionSearchVecCurrentIndex(planeBase, blockCount, block)];
+    const RGYDegrainMotionSearchVector initialSeed = level == 1 ? degrainMotionSearchMakeVector(0, 0, 0u, 0u) : vectors[degrainMotionSearchVecCurrentIndex(planeBase, blockCount, block)];
     if (localThreadId == 0) {
         *context = degrainMotionSearchMakeSearchContext(initialSeed, contextWidth, contextHeight, blockGridX, blockGridY, step,
             blockSize, pel, pad, lowSadWeightScale, motionCostScale);
@@ -1752,7 +1754,7 @@ __device__ __forceinline__ void degrainMotionSearchSearchOneBlock(
     __syncthreads();
 
     if (localThreadId < DEGRAIN_MOTION_SEARCH_SEARCH_CANDIDATES) {
-        candidate[localThreadId] = degrainMotionSearchLoadBaseCandidate(vectors, context, localThreadId, planeBase, blockCount, block);
+        candidate[localThreadId] = degrainMotionSearchLoadBaseCandidate(level == 1 ? nullptr : vectors, context, localThreadId, planeBase, blockCount, block);
     }
     if (localThreadId < DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS) {
         candidateCosts[localThreadId] = degrainMotionSearchMakeCandidateCost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
@@ -2414,7 +2416,7 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
             }
         }
     }
-    const RGYDegrainMotionSearchVector initialSeed = vectors[degrainMotionSearchVecCurrentIndex(planeBase, blockCount, block)];
+    const RGYDegrainMotionSearchVector initialSeed = level == 1 ? degrainMotionSearchMakeVector(0, 0, 0u, 0u) : vectors[degrainMotionSearchVecCurrentIndex(planeBase, blockCount, block)];
     if (lane == 0) {
         *context = degrainMotionSearchMakeSearchContext(initialSeed, width, height, blockGridX, blockGridY, kernelStep,
             blockSize, pel, pad, lowSadWeightScale, motionCostScale);
@@ -2438,7 +2440,7 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
     RGYDegrainMotionSearchCandidateCost best = {};
     #pragma unroll
     for (int c = 0; c < DEGRAIN_MOTION_SEARCH_SEARCH_CANDIDATES; c++) {
-        const auto candidate = degrainMotionSearchLoadBaseCandidate(vectors, context, c, planeBase, blockCount, block);
+        const auto candidate = degrainMotionSearchLoadBaseCandidate(level == 1 ? nullptr : vectors, context, c, planeBase, blockCount, block);
         uint32_t sad;
         if (c > 0 && candidate.pos_x == first.pos_x && candidate.pos_y == first.pos_y) {
             sad = first.sad_metric;
@@ -2655,7 +2657,7 @@ static __global__ void kernel_degrain_mv_spatial_refine_cuda(
         return;
     }
 
-    const RGYDegrainMotionSearchVector initialSeed = vectorsPrev[degrainMotionSearchVecPrevIndex(planeBase, blockCount, block)];
+    const RGYDegrainMotionSearchVector initialSeed = !vectorsPrev ? degrainMotionSearchMakeVector(0, 0, 0u, 0u) : vectorsPrev[degrainMotionSearchVecPrevIndex(planeBase, blockCount, block)];
     if (localThreadId == 0) {
         context = degrainMotionSearchMakeSearchContext(initialSeed, width, height, blockGridX, blockGridY, step,
             blockSize, pel, pad, lowSadWeightScale, motionCostScale);
@@ -5246,24 +5248,6 @@ static __device__ void degrain_seed_global_from_coarse(
     }
 }
 
-static __global__ void kernel_degrain_mv_seed_zero_vectors_cuda(
-    RGYDegrainMotionSearchVector *vectors,
-    RGYDegrainMotionSearchVector *vectorsPrev,
-    const int planeBase,
-    const int blockCount) {
-    const int block = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (block >= blockCount) {
-        return;
-    }
-    const auto zero = degrainMotionSearchMakeVector(0, 0, 0u, 0u);
-    if (block == 0) {
-        vectors[degrainMotionSearchVecZeroIndex(planeBase)] = zero;
-        vectors[degrainMotionSearchVecGlobalIndex(planeBase)] = zero;
-    }
-    vectors[degrainMotionSearchVecCurrentIndex(planeBase, blockCount, block)] = zero;
-    vectorsPrev[degrainMotionSearchVecPrevIndex(planeBase, blockCount, block)] = zero;
-}
-
 static __global__ void kernel_degrain_mv_expand_coarse_vectors_cuda(
     const RGYDegrainMotionSearchVector *srcVectorsFinal,
     RGYDegrainMotionSearchVector *dstVectors,
@@ -5409,18 +5393,6 @@ static RGY_ERR launchNVEncDegrainAddChromaSadImpl(
     return err_to_rgy(cudaGetLastError());
 }
 
-static RGY_ERR launchNVEncDegrainMotionSearchSeedZeroVectorsImpl(
-    CUMemBuf &vectors, CUMemBuf &vectorsPrev, const int planeBase,
-    const int blockCount, cudaStream_t stream) {
-    const int block = 256;
-    const int grid = divCeil(blockCount, block);
-    kernel_degrain_mv_seed_zero_vectors_cuda<<<grid, block, 0, stream>>>(
-        reinterpret_cast<RGYDegrainMotionSearchVector *>(vectors.ptr),
-        reinterpret_cast<RGYDegrainMotionSearchVector *>(vectorsPrev.ptr),
-        planeBase, blockCount);
-    return err_to_rgy(cudaGetLastError());
-}
-
 static RGY_ERR launchNVEncDegrainMotionSearchExpandCoarseVectorsImpl(
     const CUMemBuf &srcVectorsFinal, CUMemBuf &dstVectors, CUMemBuf &dstVectorsPrev, bool seedGlobal,
     const int srcFinalBase, const int dstPlaneBase, const int srcBlockCount,
@@ -5490,7 +5462,7 @@ template<typename TypePixel, int blockSize, int pel, int subpelInterp>
 static RGY_ERR launchNVEncDegrainMotionSearchSpatialRefineFixed(
     const uint8_t *sourcePlane, const uint8_t *referencePlane,
     const uint8_t *subpelPlanes, const int subpelPlaneStride,
-    CUMemBuf &vectors, const CUMemBuf &vectorsPrev, CUMemBuf &vectorsFinal,
+    CUMemBuf &vectors, const CUMemBuf *vectorsPrev, CUMemBuf &vectorsFinal,
     const int pitch, const int width, const int height, const int planeBase, const int finalBase,
     const int blockCount, const RGYDegrainBlockLayout &layout,
     const int pad, const int motionCostScale,
@@ -5500,7 +5472,7 @@ static RGY_ERR launchNVEncDegrainMotionSearchSpatialRefineFixed(
     kernel_degrain_mv_spatial_refine_cuda<TypePixel, blockSize, pel, subpelInterp><<<grid, block, 0, stream>>>(
         sourcePlane, referencePlane, subpelPlanes, subpelPlaneStride,
         reinterpret_cast<RGYDegrainMotionSearchVector *>(vectors.ptr),
-        reinterpret_cast<const RGYDegrainMotionSearchVector *>(vectorsPrev.ptr),
+        vectorsPrev ? reinterpret_cast<const RGYDegrainMotionSearchVector *>(vectorsPrev->ptr) : nullptr,
         reinterpret_cast<RGYDegrainMotionSearchVector *>(vectorsFinal.ptr),
         pitch, width, height, planeBase, finalBase, blockCount, layout.blocksX, layout.blocksY, layout.step,
         pad, motionCostScale, lowSadWeightScale, newCandidateCostScale, spatialEarlySadThreshold);
@@ -5556,7 +5528,7 @@ template<typename TypePixel, int blockSize>
 static RGY_ERR launchNVEncDegrainMotionSearchSpatialRefineBlock(
     const uint8_t *sourcePlane, const uint8_t *referencePlane,
     const uint8_t *subpelPlanes, const int subpelPlaneStride,
-    CUMemBuf &vectors, const CUMemBuf &vectorsPrev, CUMemBuf &vectorsFinal,
+    CUMemBuf &vectors, const CUMemBuf *vectorsPrev, CUMemBuf &vectorsFinal,
     const int pitch, const int width, const int height, const int planeBase, const int finalBase,
     const int blockCount, const RGYDegrainBlockLayout &layout,
     const int pel, const int subpelInterp, const int pad, const int motionCostScale,

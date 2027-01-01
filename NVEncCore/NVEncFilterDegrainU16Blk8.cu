@@ -18,7 +18,7 @@ RGY_ERR launchNVEncDegrainMotionSearchSearchParallelU16Blk8(
 RGY_ERR launchNVEncDegrainMotionSearchSpatialRefineU16Blk8(
     const uint8_t *sourcePlane, const uint8_t *referencePlane,
     const uint8_t *subpelPlanes, const int subpelPlaneStride,
-    CUMemBuf &vectors, const CUMemBuf &vectorsPrev, CUMemBuf &vectorsFinal,
+    CUMemBuf &vectors, const CUMemBuf *vectorsPrev, CUMemBuf &vectorsFinal,
     const int pitch, const int width, const int height, const int planeBase, const int finalBase,
     const int blockCount, const RGYDegrainBlockLayout &layout,
     const int pel, const int subpelInterp, const int pad, const int motionCostScale,

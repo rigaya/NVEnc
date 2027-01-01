@@ -41,7 +41,7 @@ RGY_ERR launchNVEncDegrainMotionSearchSearchParallelU##PIXEL##Blk##BLK( \
 RGY_ERR launchNVEncDegrainMotionSearchSpatialRefineU##PIXEL##Blk##BLK( \
     const uint8_t *sourcePlane, const uint8_t *referencePlane, \
     const uint8_t *subpelPlanes, const int subpelPlaneStride, \
-    CUMemBuf &vectors, const CUMemBuf &vectorsPrev, CUMemBuf &vectorsFinal, \
+    CUMemBuf &vectors, const CUMemBuf *vectorsPrev, CUMemBuf &vectorsFinal, \
     const int pitch, const int width, const int height, const int planeBase, const int finalBase, \
     const int blockCount, const RGYDegrainBlockLayout &layout, \
     const int pel, const int subpelInterp, const int pad, const int motionCostScale, \
@@ -71,12 +71,6 @@ RGY_ERR launchNVEncDegrainBuildSubpelPlanes(
     const uint8_t *src, const int pitch, CUMemBuf &dst, const int planeStride,
     const int width, const int height, const int subpelInterp, cudaStream_t stream) {
     return launchNVEncDegrainBuildSubpelPlanesImpl(src, pitch, dst, planeStride, width, height, subpelInterp, stream);
-}
-
-RGY_ERR launchNVEncDegrainMotionSearchSeedZeroVectors(
-    CUMemBuf& vectors, CUMemBuf& vectorsPrev,
-    const int planeBase, const int blockCount, cudaStream_t stream) {
-    return launchNVEncDegrainMotionSearchSeedZeroVectorsImpl(vectors, vectorsPrev, planeBase, blockCount, stream);
 }
 
 RGY_ERR launchNVEncDegrainMotionSearchExpandCoarseVectors(
@@ -142,7 +136,7 @@ RGY_ERR launchNVEncDegrainMotionSearchSearchParallel(
 RGY_ERR launchNVEncDegrainMotionSearchSpatialRefine(
     const uint8_t *sourcePlane, const uint8_t *referencePlane,
     const uint8_t *subpelPlanes, const int subpelPlaneStride,
-    CUMemBuf &vectors, const CUMemBuf &vectorsPrev, CUMemBuf &vectorsFinal,
+    CUMemBuf &vectors, const CUMemBuf *vectorsPrev, CUMemBuf &vectorsFinal,
     const int pitch, const int width, const int height, const int planeBase, const int finalBase,
     const int blockCount, const RGYDegrainBlockLayout &layout, const int pixelBytes,
     const int pel, const int subpelInterp, const int pad, const int motionCostScale,
