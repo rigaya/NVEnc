@@ -104,6 +104,14 @@ public:
 
     virtual const TCHAR *apiName() const override { return _T("CUDA"); }
 
+    // CUDA版のカーネル選択はST240Mを持たず、指定してもBT.601で変換するので比較しない。
+    virtual bool matrixSupported(const CspMatrix matrix) const override { return matrix != RGY_MATRIX_ST240_M; }
+    // integerの入力と出力でfull rangeを反映するのは、RGB32と420の間の変換だけ。
+    virtual bool fullRangeSupported(const RGY_CSP from, const RGY_CSP to) const override {
+        return (from == RGY_CSP_RGB32 && RGY_CSP_CHROMA_FORMAT[to] == RGY_CHROMAFMT_YUV420)
+            || (RGY_CSP_CHROMA_FORMAT[from] == RGY_CHROMAFMT_YUV420 && to == RGY_CSP_RGB32);
+    }
+
     // 先頭のCUDAデバイスを使う。
     virtual bool init(const bool verbose) override {
         // 未対応の組み合わせはフィルタがエラーを出力するので、分類結果と重複しないようverbose時だけ表示する。
@@ -155,7 +163,7 @@ public:
         return err;
     }
 
-    virtual RGY_ERR runFilter(const RGY_CSP csp, const sInputCrop& crop, const int interlace, [[maybe_unused]] const MemMode mem, FilterStage& stage, tstring& mes) override {
+    virtual RGY_ERR runFilter(const RGY_CSP csp, const sInputCrop& crop, const int interlace, [[maybe_unused]] const MemMode mem, const ColorSpec& color, FilterStage& stage, tstring& mes) override {
         stage = FilterStage::Other;
         if (m_broken) {
             mes = _T(" 以前のケースの不正アクセスでCUDAが使えないため未実行");
@@ -172,6 +180,8 @@ public:
         param->frameOut.csp = csp;
         param->frameOut.bitdepth = RGY_CSP_BIT_DEPTH[csp];
         param->crop = crop;
+        param->matrix = color.matrix;
+        param->colorrange = color.range;
         param->bOutOverwrite = false;
         stage = FilterStage::Init;
         auto err = m_filter->init(param, m_filterLog);

@@ -318,8 +318,51 @@ static Result compareFrames(const HostFrame& expect, const HostFrame& actual, co
 // この組はconvert_cspに変換がないので、GPUの結果を確かめるためだけの参照をここに持つ。本番の変換には使わない。
 // 色差の補間/間引きはconvert_cspの420→444・444→420と同じ(crop後の範囲で端を複製、インタレはフィールド単位)。
 // ただしprogressiveのRGB→420は、GPUの実装に合わせて2x2の平均とする(444→420は左の列の縦2点平均)。
-// 行列変換はOpenCL版カーネル(rgy_filter.cl)の定数と演算順をfloatのまま写す。
-// 検査ではフィルタの既定値を使うので、BT.601のlimited rangeだけを持つ。
+// 行列の係数は、GPU側の定数の誤りを検出できるよう、各規格のKr,Kbから標準の式で求める(GPU側の定数は写さない)。
+// 演算順はfloatの行ごとの積和とする。
+
+struct RefMatrix {
+    CspMatrix matrix;
+    const TCHAR *name; // オプションmatrix=の指定名
+    double kr, kb;
+};
+
+// 先頭はフィルタの既定値。
+static const RefMatrix REF_MATRICES[] = {
+    { RGY_MATRIX_ST170_M,    _T("bt601"),  0.299,  0.114  },
+    { RGY_MATRIX_BT709,      _T("bt709"),  0.2126, 0.0722 },
+    { RGY_MATRIX_BT2020_NCL, _T("bt2020"), 0.2627, 0.0593 },
+    { RGY_MATRIX_ST240_M,    _T("st240m"), 0.212,  0.087  },
+};
+
+static const RefMatrix& refMatrix(const CspMatrix matrix) {
+    for (const auto& m : REF_MATRICES) {
+        if (m.matrix == matrix) return m;
+    }
+    return REF_MATRICES[0];
+}
+
+static bool isDefaultColor(const ColorSpec& color) {
+    return color.matrix == ColorSpec().matrix && color.range == ColorSpec().range;
+}
+
+static tstring colorStr(const ColorSpec& color) {
+    return strsprintf(_T("matrix=%s range=%s"), refMatrix(color.matrix).name, color.range == RGY_COLORRANGE_FULL ? _T("full") : _T("limited"));
+}
+
+// 正規化した値(Y:0～1, U,V:-0.5～0.5)と画素値の対応。画素値 = 値×range+offset。
+struct RefRange {
+    float yRange, yOffset, cRange, cOffset;
+};
+
+static RefRange refRange(const CspColorRange range, const int depth) {
+    const float cOffset = (float)(1 << (depth - 1));
+    if (range == RGY_COLORRANGE_FULL) {
+        const float full = (float)((1 << depth) - 1);
+        return { full, 0.0f, full, cOffset };
+    }
+    return { (float)(219 << (depth - 8)), (float)(16 << (depth - 8)), (float)(224 << (depth - 8)), cOffset };
+}
 
 static bool isRefYUV420(const RGY_CSP csp) {
     return csp == RGY_CSP_NV12 || csp == RGY_CSP_P010 || csp == RGY_CSP_YV12
@@ -380,16 +423,25 @@ static int rgbCompIndex(const RGY_CSP csp, const int channel) {
     return csp == RGY_CSP_BGR32 ? 2 - channel : channel;
 }
 
-static void convertReference420ToRGB(const HostFrame& input, HostFrame& output, const sInputCrop& crop, const bool interlaced) {
+static void convertReference420ToRGB(const HostFrame& input, HostFrame& output, const sInputCrop& crop, const bool interlaced, const ColorSpec& color) {
     const int width = output.info.width, height = output.info.height;
     const int inDepth = RGY_CSP_BIT_DEPTH[input.info.csp];
     const int outDepth = RGY_CSP_BIT_DEPTH[output.info.csp];
     const auto& in = input.layout.comps;  // Y,U,V
     const auto& out = output.layout.comps; // planarはR,G,B、packedはバイト順
-    const float yInv = 1.0f / (float)(219 << (inDepth - 8));
-    const float yOffsetInv = -(float)(16 << (inDepth - 8)) * yInv;
-    const float cInv = 1.0f / (float)(224 << (inDepth - 8));
-    const float cOffsetInv = -(float)(1 << (inDepth - 1)) * cInv;
+    const auto range = refRange(color.range, inDepth);
+    const float yInv = 1.0f / range.yRange;
+    const float yOffsetInv = -range.yOffset * yInv;
+    const float cInv = 1.0f / range.cRange;
+    const float cOffsetInv = -range.cOffset * cInv;
+    // R = Y + 2(1-Kr)V, B = Y + 2(1-Kb)U, GはY = KrR + KgG + KbBを解いて求まる。
+    const auto& m = refMatrix(color.matrix);
+    const double kg = 1.0 - m.kr - m.kb;
+    const float coef[3][3] = {
+        { 1.0f, 0.0f, (float)(2.0 * (1.0 - m.kr)) },
+        { 1.0f, (float)(-2.0 * m.kb * (1.0 - m.kb) / kg), (float)(-2.0 * m.kr * (1.0 - m.kr) / kg) },
+        { 1.0f, (float)(2.0 * (1.0 - m.kb)), 0.0f }
+    };
     const float rgbRange = (float)((1ll << outDepth) - 1);
     const float rgbMax = (float)(1ll << outDepth) - 0.5f;
     parallelRows(height, width, [&](const int y) {
@@ -417,11 +469,10 @@ static void convertReference420ToRGB(const HostFrame& input, HostFrame& output, 
             const float yf = clampf((float)input.read(in[0], crop.e.left + x, crop.e.up + y) * yInv + yOffsetInv, 0.0f, 1.0f);
             const float uf = clampf((float)chroma[0] * cInv + cOffsetInv, -0.5f, 0.5f);
             const float vf = clampf((float)chroma[1] * cInv + cOffsetInv, -0.5f, 0.5f);
-            const float rgb[3] = {
-                1.0f * yf + 0.0f * uf + 1.402f * vf,
-                1.0f * yf + -0.344136286f * uf + -0.714136286f * vf,
-                1.0f * yf + 1.772f * uf + 0.0f * vf
-            };
+            float rgb[3];
+            for (int i = 0; i < 3; i++) {
+                rgb[i] = coef[i][0] * yf + coef[i][1] * uf + coef[i][2] * vf;
+            }
             for (int i = 0; i < 3; i++) {
                 output.write(out[rgbCompIndex(output.info.csp, i)], x, y, (uint32_t)clampf(rgb[i] * rgbRange + 0.5f, 0.0f, rgbMax));
             }
@@ -432,7 +483,7 @@ static void convertReference420ToRGB(const HostFrame& input, HostFrame& output, 
     });
 }
 
-static void convertReferenceRGBTo420(const HostFrame& input, HostFrame& output, const sInputCrop& crop, const bool interlaced) {
+static void convertReferenceRGBTo420(const HostFrame& input, HostFrame& output, const sInputCrop& crop, const bool interlaced, const ColorSpec& color) {
     const int width = output.info.width, height = output.info.height;
     const int inDepth = RGY_CSP_BIT_DEPTH[input.info.csp];
     const int outDepth = RGY_CSP_BIT_DEPTH[output.info.csp];
@@ -440,25 +491,31 @@ static void convertReferenceRGBTo420(const HostFrame& input, HostFrame& output, 
     const auto& out = output.layout.comps; // Y,U,V
     const float rgbInv = 1.0f / (float)((1ll << inDepth) - 1);
     const float outMax = (float)(1ll << outDepth) - 0.5f;
-    const float yRange = (float)(219 << (outDepth - 8));
-    const float yOffset = (float)(16 << (outDepth - 8));
-    const float cRange = (float)(224 << (outDepth - 8));
-    const float cOffset = (float)(1 << (outDepth - 1));
+    const auto range = refRange(color.range, outDepth);
+    // Y = KrR + KgG + KbB, U = (B-Y)/(2(1-Kb)), V = (R-Y)/(2(1-Kr))
+    const auto& m = refMatrix(color.matrix);
+    const double kg = 1.0 - m.kr - m.kb;
+    const double uScale = 0.5 / (1.0 - m.kb), vScale = 0.5 / (1.0 - m.kr);
+    const float coef[3][3] = {
+        { (float)m.kr, (float)kg, (float)m.kb },
+        { (float)(-m.kr * uScale), (float)(-kg * uScale), 0.5f },
+        { 0.5f, (float)(-kg * vScale), (float)(-m.kb * vScale) }
+    };
     const auto toYUV = [&](const int x, const int y) {
         float rgb[3];
         for (int i = 0; i < 3; i++) {
             const uint32_t v = input.read(in[rgbCompIndex(input.info.csp, i)], crop.e.left + x, crop.e.up + y);
             rgb[i] = clampf((float)v * rgbInv, 0.0f, 1.0f);
         }
-        return std::array<float, 3>{
-            0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2],
-            -0.168735892f * rgb[0] + -0.331264108f * rgb[1] + 0.5f * rgb[2],
-            0.5f * rgb[0] + -0.418687589f * rgb[1] + -0.081312411f * rgb[2]
-        };
+        std::array<float, 3> yuv;
+        for (int i = 0; i < 3; i++) {
+            yuv[i] = coef[i][0] * rgb[0] + coef[i][1] * rgb[1] + coef[i][2] * rgb[2];
+        }
+        return yuv;
     };
     parallelRows(height, width, [&](const int y) {
         for (int x = 0; x < width; x++) {
-            const float v = toYUV(x, y)[0] * yRange + yOffset + 0.5f;
+            const float v = toYUV(x, y)[0] * range.yRange + range.yOffset + 0.5f;
             output.write(out[0], x, y, (uint32_t)clampf(v, 0.0f, outMax));
         }
     });
@@ -481,7 +538,7 @@ static void convertReferenceRGBTo420(const HostFrame& input, HostFrame& output, 
                 for (int i = 0; i < 2; i++) chroma[i] = (p00[1 + i] + p01[1 + i] + p10[1 + i] + p11[1 + i]) * 0.25f;
             }
             for (int i = 0; i < 2; i++) {
-                output.write(out[1 + i], cx, cy, (uint32_t)clampf(chroma[i] * cRange + cOffset + 0.5f, 0.0f, outMax));
+                output.write(out[1 + i], cx, cy, (uint32_t)clampf(chroma[i] * range.cRange + range.cOffset + 0.5f, 0.0f, outMax));
             }
         }
     });
@@ -499,6 +556,7 @@ struct ConvCase {
     sInputCrop crop;
     int interlace;
     MemMode mem;
+    ColorSpec color; // 420⇔RGBの組だけが使う。他の組は既定値
 };
 
 struct Options {
@@ -508,6 +566,8 @@ struct Options {
     sInputCrop crop = initCrop();
     tstring mem;       // 未指定の場合はlevelごとの組み合わせを使う
     tstring interlace; // 同上
+    tstring matrix;    // 420⇔RGBの行列。指定した場合は420⇔RGBの組だけを比較する
+    tstring range;     // 420⇔RGBのrange。同上
     bool unevenPitch = false; // GPU側の面ごとにpitchを変える
     RGY_SIMD simd = RGY_SIMD::SIMD_ALL;
     bool full = false; // 全解像度×全cropを回す
@@ -556,6 +616,12 @@ static bool parseOptions(const tstring& options, Options& prm) {
         } else if (key == _T("interlace")) {
             prm.interlace = value;
             valid = value == _T("0") || value == _T("1") || value == _T("all");
+        } else if (key == _T("matrix")) {
+            prm.matrix = value;
+            valid = value == _T("all") || std::any_of(std::begin(REF_MATRICES), std::end(REF_MATRICES), [&](const auto& m) { return value == m.name; });
+        } else if (key == _T("range")) {
+            prm.range = value;
+            valid = value == _T("limited") || value == _T("full") || value == _T("all");
         } else if (key == _T("pitch")) {
             valid = value == _T("default") || value == _T("uneven");
             prm.unevenPitch = value == _T("uneven");
@@ -616,10 +682,11 @@ public:
         m_allowedDiff1 = false;
         const auto result = compareRun(c, mes, overrunCpu, overrunGpu);
         const auto& e = c.crop.e;
-        const auto name = strsprintf(_T("比較 %s -> %s %dx%d crop=%d:%d:%d:%d mem=%s interlace=%d"), RGY_CSP_NAMES[c.from], RGY_CSP_NAMES[c.to],
+        auto name = strsprintf(_T("比較 %s -> %s %dx%d crop=%d:%d:%d:%d mem=%s interlace=%d"), RGY_CSP_NAMES[c.from], RGY_CSP_NAMES[c.to],
             c.size.width, c.size.height, e.left, e.up, e.right, e.bottom, MEM_NAMES[(int)c.mem], c.interlace);
+        if (isReferencePair(c.from, c.to)) name += _T(" ") + colorStr(c.color);
         // 網羅数が多いので、同じペア・同じ分類の詳細は最初の数件だけ表示する。
-        const int shown = m_shown[{ c.from, c.to, result, c.mem, c.interlace }]++;
+        const int shown = m_shown[{ c.from, c.to, result, c.mem, c.interlace, (int)c.color.matrix * 4 + (int)c.color.range }]++;
         if (m_prm.verbose || shown < 3) {
             report(result, name, mes);
         }
@@ -717,9 +784,9 @@ private:
 
         if (useRef) {
             if (isRefYUV420(c.from)) {
-                convertReference420ToRGB(input, cpuOut, c.crop, c.interlace != 0);
+                convertReference420ToRGB(input, cpuOut, c.crop, c.interlace != 0, c.color);
             } else {
-                convertReferenceRGBTo420(input, cpuOut, c.crop, c.interlace != 0);
+                convertReferenceRGBTo420(input, cpuOut, c.crop, c.interlace != 0, c.color);
             }
         } else {
             // CPU側はスレッド分割せずに直接呼ぶ(分割の正しさは--check-cspで検査する)。
@@ -749,7 +816,7 @@ private:
             return outputErr == RGY_ERR_UNSUPPORTED ? Result::UNSUP_GPU : Result::ERR;
         }
         auto stage = FilterStage::Other;
-        auto err = m_backend.runFilter(c.to, c.crop, c.interlace, c.mem, stage, mes);
+        auto err = m_backend.runFilter(c.to, c.crop, c.interlace, c.mem, c.color, stage, mes);
         if (err != RGY_ERR_NONE) {
             if (stage == FilterStage::Other) return Result::ERR;
             mes = strsprintf(stage == FilterStage::Init ? _T(" init: %s") : _T(" filter: %s"), get_err_mes(err));
@@ -779,7 +846,7 @@ private:
     CropCspBackend& m_backend;
     HostFrame m_input;          // 直前のケースの入力
     bool m_inputReady = false;  // m_inputをbackendへ設定済みか
-    std::map<std::tuple<RGY_CSP, RGY_CSP, Result, MemMode, int>, int> m_shown;
+    std::map<std::tuple<RGY_CSP, RGY_CSP, Result, MemMode, int, int>, int> m_shown;
     std::map<std::tuple<RGY_CSP, RGY_CSP, int>, int> m_shownOverrun;
     bool m_allowedDiff1 = false;
     int m_overrunCpu = 0;
@@ -933,6 +1000,14 @@ static std::vector<Shape> defaultShapes(const int interlace, const MemMode mem) 
         { { 130, 66 }, makeCrop(6, 2, 10, 2) }, { { 130, 66 }, makeCrop(1, 1, 1, 1) } };
 }
 
+// 既定値以外の行列とrangeを回す条件。係数の違いは画素ごとの計算にしか影響しないので、
+// progressiveとインタレの両方で使える1解像度をcropの有無で回すだけにする。
+// 既定ではbuffer→bufferのみ、level=fullではすべてのmemで回す。
+static const std::vector<Shape>& colorShapes() {
+    static const std::vector<Shape> shapes = { { { 130, 68 }, makeCrop(0, 0, 0, 0) }, { { 130, 68 }, makeCrop(2, 4, 2, 4) } };
+    return shapes;
+}
+
 } // namespace
 
 int run(const tstring& options, CropCspBackend& backend) {
@@ -1011,23 +1086,55 @@ int run(const tstring& options, CropCspBackend& backend) {
             }
         }
     }
+    // 420⇔RGBの組で回す行列とrange。既定値以外はcolorShapesだけで回す。
+    // ただしsize/cropやmatrix/rangeを指定して絞り込んだ場合は、指定の条件すべてで回す。
+    std::vector<ColorSpec> colors;
+    for (const auto& m : REF_MATRICES) {
+        if (!prm.matrix.empty() && prm.matrix != _T("all") && prm.matrix != m.name) continue;
+        if (!backend.matrixSupported(m.matrix)) {
+            _ftprintf(stderr, _T("GPU側が未対応のため比較しない行列: %s\n"), m.name);
+            continue;
+        }
+        for (const auto range : { RGY_COLORRANGE_LIMITED, RGY_COLORRANGE_FULL }) {
+            if (!prm.range.empty() && prm.range != _T("all") && (prm.range == _T("full")) != (range == RGY_COLORRANGE_FULL)) continue;
+            colors.push_back({ m.matrix, range });
+        }
+    }
+    const bool colorOnly = !prm.matrix.empty() || !prm.range.empty(); // 行列に依存しない組は回さない
+    const bool colorAllShapes = prm.size.width > 0 || prm.useCrop || colorOnly;
     std::vector<ConvCase> cases;
     int skipped = 0; // CPU側の仕様外のcropで比較しなかった件数
     for (const auto& pair : pairs) {
         if ((prm.from != RGY_CSP_NA && pair.first != prm.from) || (prm.to != RGY_CSP_NA && pair.second != prm.to)) continue;
+        const bool refPair = isReferencePair(pair.first, pair.second);
+        if (colorOnly && !refPair) continue;
         for (const auto& pass : passes) {
-            for (const auto& shape : pass.shapes) {
-                const auto& size = shape.size;
-                const auto& crop = shape.crop;
-                if (size.width == 3840 && !isMajorPair(pair.first, pair.second) && prm.size.width == 0) continue;
-                const Size out = { size.width - crop.e.left - crop.e.right, size.height - crop.e.up - crop.e.bottom };
-                if (out.width <= 0 || out.height <= 0
-                    || !sizeValid(pair.first, size, pass.interlace) || !sizeValid(pair.second, out, pass.interlace)) continue;
-                if (!isCropSupportedByCpu(pair.first, crop, pass.interlace)) {
-                    skipped++;
-                    continue;
+            const auto addCases = [&](const std::vector<Shape>& shapes, const ColorSpec& color) {
+                for (const auto& shape : shapes) {
+                    const auto& size = shape.size;
+                    const auto& crop = shape.crop;
+                    if (size.width == 3840 && !isMajorPair(pair.first, pair.second) && prm.size.width == 0) continue;
+                    const Size out = { size.width - crop.e.left - crop.e.right, size.height - crop.e.up - crop.e.bottom };
+                    if (out.width <= 0 || out.height <= 0
+                        || !sizeValid(pair.first, size, pass.interlace) || !sizeValid(pair.second, out, pass.interlace)) continue;
+                    if (!isCropSupportedByCpu(pair.first, crop, pass.interlace)) {
+                        skipped++;
+                        continue;
+                    }
+                    cases.push_back({ pair.first, pair.second, size, crop, pass.interlace, pass.mem, color });
                 }
-                cases.push_back({ pair.first, pair.second, size, crop, pass.interlace, pass.mem });
+            };
+            if (!refPair) {
+                addCases(pass.shapes, ColorSpec());
+                continue;
+            }
+            for (const auto& color : colors) {
+                if (color.range == RGY_COLORRANGE_FULL && !backend.fullRangeSupported(pair.first, pair.second)) continue;
+                if (colorAllShapes || isDefaultColor(color)) {
+                    addCases(pass.shapes, color);
+                } else if (prm.full || pass.mem == MemMode::BUF_BUF) {
+                    addCases(colorShapes(), color);
+                }
             }
         }
     }
@@ -1059,7 +1166,7 @@ int run(const tstring& options, CropCspBackend& backend) {
     std::map<Group, Counts> groupCounts;
     std::map<Group, std::map<std::pair<RGY_CSP, RGY_CSP>, Counts>> pairCounts;
     std::vector<std::pair<RGY_CSP, RGY_CSP>> comparedPairs;
-    std::map<tstring, int> failedSizes, failedCrops; // 不一致の解像度・crop別の件数
+    std::map<tstring, int> failedSizes, failedCrops, failedColors; // 不一致の解像度・crop・行列別の件数
     int allowedDiff1 = 0; // 420⇔RGBの組の差1(成功扱い)
     std::map<Group, std::map<std::pair<RGY_CSP, RGY_CSP>, int>> pairAllowed;
     for (const auto& c : cases) {
@@ -1076,6 +1183,7 @@ int run(const tstring& options, CropCspBackend& backend) {
         } else if (result >= (int)Result::PADBIT) {
             failedSizes[strsprintf(_T("%dx%d"), c.size.width, c.size.height)]++;
             failedCrops[strsprintf(_T("%d:%d:%d:%d"), c.crop.e.left, c.crop.e.up, c.crop.e.right, c.crop.e.bottom)]++;
+            if (isReferencePair(c.from, c.to)) failedColors[_T("[") + colorStr(c.color) + _T("]")]++;
         }
     }
     for (const auto& [group, counts] : groupCounts) {
@@ -1118,7 +1226,7 @@ int run(const tstring& options, CropCspBackend& backend) {
         }
         _ftprintf(stderr, _T("%s 集計:%s\n"), label.c_str(), countsStr(counts).c_str());
     }
-    for (const auto& [label, counts] : { std::make_pair(_T("解像度"), &failedSizes), std::make_pair(_T("crop"), &failedCrops) }) {
+    for (const auto& [label, counts] : { std::make_pair(_T("解像度"), &failedSizes), std::make_pair(_T("crop"), &failedCrops), std::make_pair(_T("行列"), &failedColors) }) {
         if (counts->empty()) continue;
         tstring str;
         for (const auto& [key, count] : *counts) str += strsprintf(_T(" %s=%d"), key.c_str(), count);

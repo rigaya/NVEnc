@@ -36,6 +36,7 @@
 #include <memory>
 #include <vector>
 #include "rgy_version.h"
+#include "rgy_def.h"
 #include "rgy_tchar.h"
 #include "rgy_util.h"
 #include "rgy_err.h"
@@ -101,6 +102,12 @@ enum class MemMode { BUF_BUF, IMG_BUF, BUF_IMG, IMG_IMG, COUNT };
 inline bool imageInput(const MemMode mem) { return mem == MemMode::IMG_BUF || mem == MemMode::IMG_IMG; }
 inline bool imageOutput(const MemMode mem) { return mem == MemMode::BUF_IMG || mem == MemMode::IMG_IMG; }
 
+// 420⇔RGBの行列変換に使う係数とrange。他の組の変換には影響しない。
+struct ColorSpec {
+    CspMatrix matrix = RGY_MATRIX_ST170_M;
+    CspColorRange range = RGY_COLORRANGE_LIMITED;
+};
+
 // runFilterが失敗した段階。フィルタが断った(未対応)のか、実行に失敗したのかの分類に使う。
 enum class FilterStage {
     Other, // 準備・出力仕様の確認など。失敗は常にERR。mesは実装側で入れる
@@ -121,6 +128,10 @@ public:
     virtual bool hasImage() const { return false; }
     // cspをimageで比較できるか(hasImageがtrueの場合のみ呼ばれる)。
     virtual bool imageSupported([[maybe_unused]] const RGY_CSP csp) const { return false; }
+    // 420⇔RGBでmatrixの係数を使えるか。falseの行列は比較しない。
+    virtual bool matrixSupported([[maybe_unused]] const CspMatrix matrix) const { return true; }
+    // 420⇔RGBのfrom→toがfull rangeの指定を反映するか。falseの組はlimitedだけを比較する。
+    virtual bool fullRangeSupported([[maybe_unused]] const RGY_CSP from, [[maybe_unused]] const RGY_CSP to) const { return false; }
 
     // ---- 実行 ----
     // デバイスを初期化し、使用するデバイス名を表示する。
@@ -135,7 +146,7 @@ public:
     // 行幅を確保できない形式はRGY_ERR_UNSUPPORTED。
     virtual RGY_ERR allocOutput(const RGY_CSP csp, const int width, const int height, const Layout& layout, const bool unevenPitch, tstring& mes) = 0;
     // 保持している入力からallocOutputした出力へフィルタを実行する。stageは失敗した段階を返す。
-    virtual RGY_ERR runFilter(const RGY_CSP csp, const sInputCrop& crop, const int interlace, const MemMode mem, FilterStage& stage, tstring& mes) = 0;
+    virtual RGY_ERR runFilter(const RGY_CSP csp, const sInputCrop& crop, const int interlace, const MemMode mem, const ColorSpec& color, FilterStage& stage, tstring& mes) = 0;
     // 出力を同期してhost(allocOutputと同じ形式・サイズ)へ読み戻す。
     virtual RGY_ERR download(HostFrame& host) = 0;
     // 出力の面の後ろの番兵が残っているかを調べる。pitch内の余白はGPUが書いてよいので対象にしない。
