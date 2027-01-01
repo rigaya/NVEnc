@@ -2417,6 +2417,34 @@ void crop_rgb_packed_rgb(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputF
         pInputFrame->ptr[0], pInputFrame->pitch[0], pCrop->e.left, pCrop->e.up);
 }
 
+// packed 8bit 4:4:4 (VUYA: メモリ上の並びはV,U,Y,A)をplanarのYUV444へ分解する。
+__global__ void kernel_crop_vuya_yuv444(uint8_t *__restrict__ pDstY, uint8_t *__restrict__ pDstU, uint8_t *__restrict__ pDstV,
+    const int dstPitchY, const int dstPitchU, const int dstPitchV, const int dstWidth, const int dstHeight,
+    const uint8_t *__restrict__ pSrc, const int srcPitch, const int offsetX, const int offsetY) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x < dstWidth && y < dstHeight) {
+        const uint8_t *src = pSrc + (y + offsetY) * srcPitch + (x + offsetX) * 4;
+        pDstV[y * dstPitchV + x] = src[0];
+        pDstU[y * dstPitchU + x] = src[1];
+        pDstY[y * dstPitchY + x] = src[2];
+    }
+}
+
+static void crop_vuya_yuv444(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const sInputCrop *pCrop, cudaStream_t stream) {
+    const auto planeOutputY = getPlane(pOutputFrame, RGY_PLANE_Y);
+    const auto planeOutputU = getPlane(pOutputFrame, RGY_PLANE_U);
+    const auto planeOutputV = getPlane(pOutputFrame, RGY_PLANE_V);
+    dim3 blockSize(32, 4);
+    dim3 gridSize(divCeil(planeOutputY.width, blockSize.x), divCeil(planeOutputY.height, blockSize.y));
+    kernel_crop_vuya_yuv444<<<gridSize, blockSize, 0, stream>>>(
+        planeOutputY.ptr[0], planeOutputU.ptr[0], planeOutputV.ptr[0],
+        planeOutputY.pitch[0], planeOutputU.pitch[0], planeOutputV.pitch[0], planeOutputY.width, planeOutputY.height,
+        pInputFrame->ptr[0], pInputFrame->pitch[0], pCrop->e.left, pCrop->e.up);
+}
+
+static bool cspIsPackedYUV(const RGY_CSP csp);
+
 using CropRGBFunc = void (*)(RGYFrameInfo *, const RGYFrameInfo *, const sInputCrop *, CspMatrix, cudaStream_t);
 
 struct CropRGBConversion {
@@ -2810,6 +2838,22 @@ RGY_ERR NVEncFilterCspCrop::convertCspFromYUV444(RGYFrameInfo *pOutputFrame, con
     if (!pCropParam) {
         AddMessage(RGY_LOG_ERROR, _T("Invalid parameter type.\n"));
         return RGY_ERR_INVALID_PARAM;
+    }
+    //packed形式の入力は、以下のplanar用の処理に回すと画素の並びを取り違える。
+    //専用カーネルがあるのはVUYA→YUV444(8bit)だけで、それ以外は未対応とする。
+    if (cspIsPackedYUV(pInputFrame->csp)) {
+        if (pInputFrame->csp != RGY_CSP_VUYA || pOutputFrame->csp != RGY_CSP_YUV444) {
+            AddMessage(RGY_LOG_ERROR, _T("unsupported csp conversion: %s -> %s.\n"), RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp]);
+            return RGY_ERR_UNSUPPORTED;
+        }
+        crop_vuya_yuv444(pOutputFrame, pInputFrame, &pCropParam->crop, stream);
+        auto cudaerr = cudaGetLastError();
+        if (cudaerr != cudaSuccess) {
+            auto sts = err_to_rgy(cudaerr);
+            AddMessage(RGY_LOG_ERROR, _T("error at crop_vuya_yuv444: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
+        return RGY_ERR_NONE;
     }
     if (pInputFrame->csp == RGY_CSP_YUV444_F32 && pOutputFrame->csp != RGY_CSP_YUV444_F32) {
         RGY_ERR err = RGY_ERR_UNSUPPORTED;
