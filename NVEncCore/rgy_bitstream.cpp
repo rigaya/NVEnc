@@ -819,6 +819,32 @@ std::vector<nal_info> parse_nal_unit_vvc_c(const uint8_t *data, size_t size) {
     return nal_list;
 }
 
+int count_mpeg2_start_code(const uint8_t *data, size_t size, uint8_t code, int maxCount) {
+    if (!data || size < 4 || maxCount <= 0) return 0;
+    static const auto search = get_memmem_func();
+    const uint8_t pattern[] = { 0, 0, 1, code };
+    int count = 0;
+    if (search != rgy_memmem_c) {
+        while (size >= sizeof(pattern)) {
+            const auto pos = search(data, size, pattern, sizeof(pattern));
+            if (pos == RGY_MEMMEM_NOT_FOUND || ++count == maxCount) break;
+            // 00 00 01 00の末尾から始まる次の開始符号も数える。
+            data += pos + 3;
+            size -= pos + 3;
+        }
+        return count;
+    }
+    // SIMD非対応環境では、前後を参照できる範囲で0x01を探す。
+    const auto end = data + size - 1;
+    for (auto cur = data + 2; cur < end; ) {
+        const auto hit = static_cast<const uint8_t *>(std::memchr(cur, 0x01, end - cur));
+        if (!hit) break;
+        if (hit[-2] == 0 && hit[-1] == 0 && hit[1] == code && ++count == maxCount) break;
+        cur = hit + 1;
+    }
+    return count;
+}
+
 size_t find_header_c(const uint8_t *data, size_t size) {
     return rgy_memmem_c(data, size, DOVIRpu::rpu_header, sizeof(DOVIRpu::rpu_header));
 }

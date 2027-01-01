@@ -230,6 +230,9 @@ std::vector<nal_info> parse_nal_unit_hevc_avx512bw(const uint8_t *data, size_t s
 decltype(parse_nal_unit_h264_c)* get_parse_nal_unit_h264_func();
 decltype(parse_nal_unit_hevc_c)* get_parse_nal_unit_hevc_func();
 
+// MPEG-2の指定した開始符号を最大maxCount個まで数える。
+int count_mpeg2_start_code(const uint8_t *data, size_t size, uint8_t code, int maxCount);
+
 size_t find_header_c(const uint8_t *data, size_t size);
 size_t find_header_avx2(const uint8_t *data, size_t size);
 size_t find_header_avx512bw(const uint8_t *data, size_t size);
