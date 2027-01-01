@@ -1302,10 +1302,25 @@ __global__ void kernel_kfm_switch_flag_from_super(
         #pragma unroll
         for (int j = 0; j < 3; j++) {
             const int row = min(2 * iy - 1 + j, combeHeight - 1) * superYPitch;
-            #pragma unroll
-            for (int i = 0; i < 3; i++) {
-                const int p = row + 2 * min(2 * ix - 1 + i, combeWidth - 1);
-                v[j][i] = kfm_temporal_avg3_cuda(superPrevY[p], superY[p], superNextY[p]);
+            if ((((uintptr_t)superPrevY | (uintptr_t)superY | (uintptr_t)superNextY | superYPitch) & 3) == 0) {
+                // 横3点のうち中央と右は同じ整列ワードに入る。各列の和は最大765。
+                const auto pair = [&](const uint8_t *src) {
+                    return ((const unsigned *)(src + row))[ix] & 0x00ff00ffu;
+                };
+                const auto left = [&](const uint8_t *src) {
+                    return (((const unsigned *)(src + row))[ix - 1] >> 16) & 255u;
+                };
+                const unsigned s0 = left(superPrevY) + left(superY) + left(superNextY);
+                const unsigned s12 = pair(superPrevY) + pair(superY) + pair(superNextY);
+                v[j][0] = (s0 * 21846u) >> 16;
+                v[j][1] = ((s12 & 65535u) * 21846u) >> 16;
+                v[j][2] = ((s12 >> 16) * 21846u) >> 16;
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 3; i++) {
+                    const int p = row + 2 * min(2 * ix - 1 + i, combeWidth - 1);
+                    v[j][i] = kfm_temporal_avg3_cuda(superPrevY[p], superY[p], superNextY[p]);
+                }
             }
         }
         #pragma unroll
