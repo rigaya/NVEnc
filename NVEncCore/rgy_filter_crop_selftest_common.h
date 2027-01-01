@@ -85,8 +85,9 @@ struct HostFrame {
     Layout layout;
     std::unique_ptr<uint8_t, AlignedDeleter> buf;
     size_t bufSize = 0;
+    size_t capacity = 0;
 
-    bool alloc(const RGY_CSP csp, const int width, const int height, const uint8_t fill, const int gapRows = 0);
+    bool alloc(const RGY_CSP csp, const int width, const int height, const uint8_t fill, const int gapRows = 0, const int *pitch = nullptr);
     // 番兵で埋めて確保した出力について、有効な行幅の外が書き換えられていないかを調べる。
     bool checkGuard(tstring& mes) const;
     uint32_t read(const Component& c, const int x, const int y) const;
@@ -147,6 +148,8 @@ public:
     virtual RGY_ERR allocOutput(const RGY_CSP csp, const int width, const int height, const Layout& layout, const bool unevenPitch, tstring& mes) = 0;
     // 保持している入力からallocOutputした出力へフィルタを実行する。stageは失敗した段階を返す。
     virtual RGY_ERR runFilter(const RGY_CSP csp, const sInputCrop& crop, const int interlace, const MemMode mem, const ColorSpec& color, FilterStage& stage, tstring& mes) = 0;
+    // 面を一括転送できる場合は読み戻し先のpitchを指定する。
+    virtual const int *downloadPitch() const { return nullptr; }
     // 出力を同期してhost(allocOutputと同じ形式・サイズ)へ読み戻す。
     virtual RGY_ERR download(HostFrame& host) = 0;
     // 出力の面の後ろの番兵が残っているかを調べる。pitch内の余白はGPUが書いてよいので対象にしない。

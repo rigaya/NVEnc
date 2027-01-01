@@ -70,18 +70,25 @@ struct DevFrame {
             err = err_to_rgy(cudaMemsetAsync(ptr, GUARD_VALUE, size, stream));
             if (err != RGY_ERR_NONE) return err;
         }
-        return err_to_rgy(cudaStreamSynchronize(stream));
+        // 後続の転送とフィルタも同じストリームに投入するため、ここでは待たない。
+        return RGY_ERR_NONE;
     }
 };
 
-// 面ごとに有効な行幅だけを転送し、完了を待つ。
+// 読み戻し先のpitchが一致する場合は余白を含めて面ごとに一括転送する。
 static RGY_ERR transferFrame(const DevFrame& dev, const HostFrame& host, const bool upload, cudaStream_t stream) {
     for (int i = 0; i < host.layout.planes; i++) {
-        const auto err = upload
-            ? cudaMemcpy2DAsync(dev.info.ptr[i], dev.info.pitch[i], host.info.ptr[i], host.info.pitch[i],
-                host.layout.rowBytes[i], host.layout.height[i], cudaMemcpyHostToDevice, stream)
-            : cudaMemcpy2DAsync(host.info.ptr[i], host.info.pitch[i], dev.info.ptr[i], dev.info.pitch[i],
+        cudaError_t err;
+        if (!upload && dev.info.pitch[i] == host.info.pitch[i]) {
+            err = cudaMemcpyAsync(host.info.ptr[i], dev.info.ptr[i], (size_t)dev.info.pitch[i] * host.layout.height[i],
+                cudaMemcpyDeviceToHost, stream);
+        } else if (upload) {
+            err = cudaMemcpy2DAsync(dev.info.ptr[i], dev.info.pitch[i], host.info.ptr[i], host.info.pitch[i],
+                host.layout.rowBytes[i], host.layout.height[i], cudaMemcpyHostToDevice, stream);
+        } else {
+            err = cudaMemcpy2DAsync(host.info.ptr[i], host.info.pitch[i], dev.info.ptr[i], dev.info.pitch[i],
                 host.layout.rowBytes[i], host.layout.height[i], cudaMemcpyDeviceToHost, stream);
+        }
         if (err != cudaSuccess) {
             cudaStreamSynchronize(stream); // 投入済みの転送が終わる前にhost側を解放しないようにする
             return err_to_rgy(err);
@@ -209,6 +216,10 @@ public:
             return RGY_ERR_UNKNOWN;
         }
         return RGY_ERR_NONE;
+    }
+
+    virtual const int *downloadPitch() const override {
+        return m_dst->info.pitch;
     }
 
     virtual RGY_ERR download(HostFrame& host) override {
