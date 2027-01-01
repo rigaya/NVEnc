@@ -128,20 +128,21 @@ __global__ void kernel_crop_plane_from_yuv444_f32(TypeOut *__restrict__ dst, con
     }
 }
 
-// 420色差を画素中心に合わせて双線形補間し、画像端では端の値を使う。
+// 420色差を画素中心に合わせて双線形補間し、crop後の範囲の端では端の値を使う。
+// minX/maxX/minY/maxYは参照してよい色差の範囲(crop後の範囲)。
 template<typename TypeIn, bool interleaved>
 __device__ __forceinline__ float sample_chroma420(const TypeIn *src, int srcPitch,
-    int srcWidth, int srcHeight, int x, int y, int component) {
+    int minX, int maxX, int minY, int maxY, int x, int y, int component) {
     const float srcX = ((float)x + 0.5f) * 0.5f - 0.5f;
     const float srcY = ((float)y + 0.5f) * 0.5f - 0.5f;
     const int x0 = (int)floorf(srcX);
     const int y0 = (int)floorf(srcY);
     const float fx = srcX - (float)x0;
     const float fy = srcY - (float)y0;
-    const int sx0 = max(0, min(x0, srcWidth - 1));
-    const int sx1 = max(0, min(x0 + 1, srcWidth - 1));
-    const int sy0 = max(0, min(y0, srcHeight - 1));
-    const int sy1 = max(0, min(y0 + 1, srcHeight - 1));
+    const int sx0 = max(minX, min(x0, maxX));
+    const int sx1 = max(minX, min(x0 + 1, maxX));
+    const int sy0 = max(minY, min(y0, maxY));
+    const int sy1 = max(minY, min(y0 + 1, maxY));
     const auto row0 = (const TypeIn *)((const uint8_t *)src + sy0 * srcPitch);
     const auto row1 = (const TypeIn *)((const uint8_t *)src + sy1 * srcPitch);
     const int stride = interleaved ? 2 : 1;
@@ -157,12 +158,13 @@ __device__ __forceinline__ float sample_chroma420(const TypeIn *src, int srcPitc
 template<typename TypeIn, int inBitDepth, bool interleaved>
 __global__ void kernel_crop_yuv420_to_yuv444_f32(float *__restrict__ dst, const int dstPitch,
     const TypeIn *__restrict__ src, const int srcPitch, const int dstWidth, const int dstHeight,
-    const int srcWidth, const int srcHeight, const int cropX, const int cropY, const int component) {
+    const int cropX, const int cropY, const int component) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x < dstWidth && y < dstHeight) {
         auto dstRow = (float *)((uint8_t *)dst + y * dstPitch);
-        dstRow[x] = sample_chroma420<TypeIn, interleaved>(src, srcPitch, srcWidth, srcHeight, x + cropX, y + cropY, component) / (float)((1u << inBitDepth) - 1u);
+        dstRow[x] = sample_chroma420<TypeIn, interleaved>(src, srcPitch,
+            cropX >> 1, (cropX + dstWidth - 1) >> 1, cropY >> 1, (cropY + dstHeight - 1) >> 1, x + cropX, y + cropY, component) / (float)((1u << inBitDepth) - 1u);
     }
 }
 
@@ -200,25 +202,23 @@ RGY_ERR crop_yuv420_to_yuv444_f32(RGYFrameInfo *dst, const RGYFrameInfo *src,
     kernel_crop_plane_to_yuv444_f32<TypeIn, inBitDepth><<<grid, block, 0, stream>>>(
         (float *)dstY.ptr[0], dstY.pitch[0], (const TypeIn *)srcY.ptr[0], srcY.pitch[0],
         dstY.width, dstY.height, crop->e.left, crop->e.up);
-    const int srcWidth = src->width >> 1;
-    const int srcHeight = src->height >> 1;
     if (interleaved) {
         const auto srcC = getPlane(src, RGY_PLANE_C);
         auto dstU = getPlane(dst, RGY_PLANE_U);
         auto dstV = getPlane(dst, RGY_PLANE_V);
         kernel_crop_yuv420_to_yuv444_f32<TypeIn, inBitDepth, true><<<grid, block, 0, stream>>>(
             (float *)dstU.ptr[0], dstU.pitch[0], (const TypeIn *)srcC.ptr[0], srcC.pitch[0],
-            dstU.width, dstU.height, srcWidth, srcHeight, crop->e.left, crop->e.up, 0);
+            dstU.width, dstU.height, crop->e.left, crop->e.up, 0);
         kernel_crop_yuv420_to_yuv444_f32<TypeIn, inBitDepth, true><<<grid, block, 0, stream>>>(
             (float *)dstV.ptr[0], dstV.pitch[0], (const TypeIn *)srcC.ptr[0], srcC.pitch[0],
-            dstV.width, dstV.height, srcWidth, srcHeight, crop->e.left, crop->e.up, 1);
+            dstV.width, dstV.height, crop->e.left, crop->e.up, 1);
     } else {
         for (int i = 1; i < 3; i++) {
             const auto srcC = getPlane(src, (RGY_PLANE)i);
             auto dstC = getPlane(dst, (RGY_PLANE)i);
             kernel_crop_yuv420_to_yuv444_f32<TypeIn, inBitDepth, false><<<grid, block, 0, stream>>>(
                 (float *)dstC.ptr[0], dstC.pitch[0], (const TypeIn *)srcC.ptr[0], srcC.pitch[0],
-                dstC.width, dstC.height, srcWidth, srcHeight, crop->e.left, crop->e.up, 0);
+                dstC.width, dstC.height, crop->e.left, crop->e.up, 0);
         }
     }
     return err_to_rgy(cudaGetLastError());
@@ -638,264 +638,93 @@ void crop_uv_nv12_yv12(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFra
         inPlaneC.ptr[0], inPlaneC.pitch[0], pCrop->e.left, pCrop->e.up);
 }
 
-template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth>
-__global__ void kernel_crop_uv_yv12_yuv444_p(uint8_t *__restrict__ pDstU, uint8_t *__restrict__ pDstV,
-    const int dstPitch, const int dstWidth, const int dstHeight,
+// 420の色差を444へ拡張する。CPU版(convert_csp)と結果を一致させるため、次の順で計算する。
+// 1. 縦を補間して出力ビット深度へ丸める (progressiveは3:1、インタレはフィールド内で7:1か5:3)
+// 2. 奇数列は、丸めた後の左右の値を平均する (先に横を平均すると丸め結果が変わる)
+// 端の色差はcrop後の範囲の中で複製する。crop外は参照しない。
+// スレッドは色差1列×出力1行を担当する。
+template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth, bool field>
+__global__ void kernel_crop_uv_420_yuv444(uint8_t *__restrict__ pDstU, uint8_t *__restrict__ pDstV,
+    const int dstPitchU, const int dstPitchV, const int dstWidth, const int dstHeight,
     const uint8_t *__restrict__ pSrcU, const uint8_t *__restrict__ pSrcV,
-    const int srcPitch, const int srcWidth, const int srcHeight, const int offsetX, const int offsetY) {
-    int uv_x = blockIdx.x * blockDim.x + threadIdx.x;
-    int uv_y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (uv_x < (dstWidth >> 1) && uv_y < (dstHeight >> 1)) {
-        int idst = (uv_y << 1) * dstPitch + (uv_x << 1) * sizeof(TypeOut); //YUV444
-        int isrc = (uv_y + (offsetY >> 1)) * srcPitch + (uv_x + (offsetX >> 1)) * sizeof(TypeIn); //NV12
-        const TypeIn *ptr_src_u = (const TypeIn *)(pSrcU + isrc);
-        const TypeIn *ptr_src_v = (const TypeIn *)(pSrcV + isrc);
-        TypeOut *ptr_dst_u = (TypeOut *)(pDstU + idst);
-        TypeOut *ptr_dst_v = (TypeOut *)(pDstV + idst);
-        const int y0_offset = (uv_y > 0) ? -1 * srcPitch / sizeof(TypeIn) : 0;
-        const int y2_offset = ((uv_y + 1) < (srcHeight >> 1)) ? srcPitch / sizeof(TypeIn) : 0;
-        const int next_pixel = ((uv_x + 1) < (srcWidth >> 1)) ? 1 : 0;
-        const int u_y0x0 = ptr_src_u[y0_offset];
-        const int v_y0x0 = ptr_src_v[y0_offset];
-        const int u_y0x1 = (ptr_src_u[y0_offset + next_pixel] + u_y0x0 + 1) >> 1;
-        const int v_y0x1 = (ptr_src_v[y0_offset + next_pixel] + v_y0x0 + 1) >> 1;
-        const int u_y1x0 = ptr_src_u[0];
-        const int v_y1x0 = ptr_src_v[0];
-        const int u_y1x1 = (ptr_src_u[next_pixel] + u_y1x0 + 1) >> 1;
-        const int v_y1x1 = (ptr_src_v[next_pixel] + v_y1x0 + 1) >> 1;
-        const int u_y2x0 = ptr_src_u[y2_offset];
-        const int v_y2x0 = ptr_src_v[y2_offset];
-        const int u_y2x1 = (ptr_src_u[y2_offset + next_pixel] + u_y2x0 + 1) >> 1;
-        const int v_y2x1 = (ptr_src_v[y2_offset + next_pixel] + v_y2x0 + 1) >> 1;
+    const int srcPitchU, const int srcPitchV, const int srcStep, const int offsetX, const int offsetY) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x < (dstWidth >> 1) && y < dstHeight) {
+        const int lumaY = y + offsetY; //入力フレーム上の輝度の行
+        const int cyMin = offsetY >> 1;
+        const int cyMax = (offsetY + dstHeight - 1) >> 1;
+        int line, other, curWeight;
+        if (field) {
+            // 同じフィールドの色差行(2行おき)だけから補間する。4行周期の前半は前の行、後半は次の行と混ぜる。
+            // 入力フレーム上の行で求めるので、cropの上端が4の倍数でなくてもフィールドは入れ替わらない。
+            line = ((lumaY >> 2) << 1) + (lumaY & 1);
+            if (line < cyMin) line = min(line + 2, cyMax);
+            if (line > cyMax) line = max(line - 2, cyMin);
+            const int phase = lumaY & 3;
+            other = (phase < 2) ? line - 2 : line + 2;
+            curWeight = (phase == 0 || phase == 3) ? 7 : 5;
+        } else {
+            line = lumaY >> 1;
+            other = (lumaY & 1) ? line + 1 : line - 1;
+            curWeight = 3;
+        }
+        if (other < cyMin || other > cyMax) other = line;
 
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(u_y1x0, u_y0x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(v_y1x0, v_y0x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(u_y1x1, u_y0x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(v_y1x1, v_y0x1);
-        ptr_dst_u = (TypeOut *)((uint8_t *)ptr_dst_u + dstPitch);
-        ptr_dst_v = (TypeOut *)((uint8_t *)ptr_dst_v + dstPitch);
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(u_y1x0, u_y2x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(v_y1x0, v_y2x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(u_y1x1, u_y2x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(v_y1x1, v_y2x1);
+        constexpr int shift = field ? 3 : 2;
+        const auto vertical = [&](const uint8_t *pSrc, const int srcPitch, const int cx) {
+            const int pos = (cx + (offsetX >> 1)) * srcStep;
+            const int cur = ((const TypeIn *)(pSrc + line  * srcPitch))[pos];
+            const int oth = ((const TypeIn *)(pSrc + other * srcPitch))[pos];
+            return (int)conv_bit_depth_<out_bit_depth, in_bit_depth, shift>(cur * curWeight + oth * ((1 << shift) - curWeight));
+        };
+        const bool hasNext = x + 1 < (dstWidth >> 1);
+        const int u0 = vertical(pSrcU, srcPitchU, x);
+        const int v0 = vertical(pSrcV, srcPitchV, x);
+        const int u1 = hasNext ? vertical(pSrcU, srcPitchU, x + 1) : u0;
+        const int v1 = hasNext ? vertical(pSrcV, srcPitchV, x + 1) : v0;
+
+        TypeOut *ptr_dst_u = (TypeOut *)(pDstU + y * dstPitchU) + x * 2;
+        TypeOut *ptr_dst_v = (TypeOut *)(pDstV + y * dstPitchV) + x * 2;
+        ptr_dst_u[0] = (TypeOut)u0;
+        ptr_dst_v[0] = (TypeOut)v0;
+        ptr_dst_u[1] = (TypeOut)((u0 + u1 + 1) >> 1);
+        ptr_dst_v[1] = (TypeOut)((v0 + v1 + 1) >> 1);
     }
 }
 
+// srcStepは色差の隣の画素までの要素数 (NV12/P010は2、planarは1)。
 template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth>
-__global__ void kernel_crop_uv_nv12_yuv444_p(uint8_t *__restrict__ pDstU, uint8_t *__restrict__ pDstV,
-    const int dstPitch, const int dstWidth, const int dstHeight,
-    const uint8_t *__restrict__ pSrc, const int srcPitch, const int srcWidth, const int srcHeight, const int offsetX, const int offsetY) {
-    int uv_x = blockIdx.x * blockDim.x + threadIdx.x;
-    int uv_y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (uv_x < (dstWidth >> 1) && uv_y < (dstHeight >> 1)) {
-        int idst = (uv_y << 1) * dstPitch + (uv_x << 1) * sizeof(TypeOut); //YUV444
-        int isrc = (uv_y + (offsetY >> 1)) * srcPitch + ((uv_x << 1) + offsetX) * sizeof(TypeIn); //NV12
-        const TypeIn *ptr_src = (const TypeIn *)(pSrc  + isrc);
-        TypeOut *ptr_dst_u = (TypeOut *)(pDstU + idst);
-        TypeOut *ptr_dst_v = (TypeOut *)(pDstV + idst);
-        const int y0_offset  = (uv_y > 0) ? -1 * srcPitch / sizeof(TypeIn) : 0;
-        const int y2_offset  = ((uv_y+1) < (srcHeight >> 1)) ? srcPitch / sizeof(TypeIn) : 0;
-        const int next_pixel = ((uv_x+1) < (srcWidth >> 1)) ? 2 : 0;
-        const int u_y0x0 = ptr_src[y0_offset+0];
-        const int v_y0x0 = ptr_src[y0_offset+1];
-        const int u_y0x1 = (ptr_src[y0_offset+next_pixel+0] + u_y0x0 + 1) >> 1;
-        const int v_y0x1 = (ptr_src[y0_offset+next_pixel+1] + v_y0x0 + 1) >> 1;
-        const int u_y1x0 = ptr_src[0];
-        const int v_y1x0 = ptr_src[1];
-        const int u_y1x1 = (ptr_src[next_pixel+0] + u_y1x0 + 1) >> 1;
-        const int v_y1x1 = (ptr_src[next_pixel+1] + v_y1x0 + 1) >> 1;
-        const int u_y2x0 = ptr_src[y2_offset+0];
-        const int v_y2x0 = ptr_src[y2_offset+1];
-        const int u_y2x1 = (ptr_src[y2_offset+next_pixel+0] + u_y2x0 + 1) >> 1;
-        const int v_y2x1 = (ptr_src[y2_offset+next_pixel+1] + v_y2x0 + 1) >> 1;
-
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(u_y1x0, u_y0x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(v_y1x0, v_y0x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(u_y1x1, u_y0x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(v_y1x1, v_y0x1);
-        ptr_dst_u = (TypeOut *)((uint8_t *)ptr_dst_u + dstPitch);
-        ptr_dst_v = (TypeOut *)((uint8_t *)ptr_dst_v + dstPitch);
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(u_y1x0, u_y2x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(v_y1x0, v_y2x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(u_y1x1, u_y2x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_3x1_AVG(v_y1x1, v_y2x1);
-    }
-}
-
-template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth>
-__global__ void kernel_crop_uv_yv12_yuv444_i(uint8_t *__restrict__ pDstU, uint8_t *__restrict__ pDstV,
-    const int dstPitch, const int dstWidth, const int dstHeight,
-    const uint8_t *__restrict__ pSrcU, const uint8_t *__restrict__ pSrcV,
-    const int srcPitch, const int srcWidth, const int srcHeight, const int offsetX, const int offsetY) {
-    int uv_x = blockIdx.x * blockDim.x + threadIdx.x;
-    int uv_y = (blockIdx.y * blockDim.y + threadIdx.y) << 1;
-    if (uv_x < (dstWidth >> 1) && uv_y < (dstHeight >> 1)) {
-        int idst = (uv_y << 1) * dstPitch + (uv_x << 1) * sizeof(TypeOut); //YUV444
-        int isrc = (uv_y + (offsetY >> 1)) * srcPitch + (uv_x + (offsetX >> 1)) * sizeof(TypeIn); //YV12
-        const TypeIn *ptr_src_u = (const TypeIn *)(pSrcU + isrc);
-        const TypeIn *ptr_src_v = (const TypeIn *)(pSrcV + isrc);
-        TypeOut *ptr_dst_u = (TypeOut *)(pDstU + idst);
-        TypeOut *ptr_dst_v = (TypeOut *)(pDstV + idst);
-        const int y0_offset  = (uv_y - 1 > 0) ? -2 * srcPitch / sizeof(TypeIn) : 0;
-        const int y1_offset  = (uv_y > 0)     ? -1 * srcPitch / sizeof(TypeIn) : srcPitch / sizeof(TypeIn);
-        const int y3_offset  = (uv_y+1 < (srcHeight >> 1)) ? srcPitch / sizeof(TypeIn)     : y1_offset;
-        const int y4_offset  = (uv_y+2 < (srcHeight >> 1)) ? srcPitch / sizeof(TypeIn) * 2 : 0;
-        const int y5_offset  = (uv_y+3 < (srcHeight >> 1)) ? srcPitch / sizeof(TypeIn) * 3 : y3_offset;
-        const int next_pixel = (uv_x+1 < (dstWidth  >> 1)) ? 1 : 0;
-        const int u_y0x0 = ptr_src_u[y0_offset];
-        const int v_y0x0 = ptr_src_v[y0_offset];
-        const int u_y0x1 = (ptr_src_u[y0_offset+next_pixel] + u_y0x0 + 1) >> 1;
-        const int v_y0x1 = (ptr_src_v[y0_offset+next_pixel] + v_y0x0 + 1) >> 1;
-        const int u_y1x0 = ptr_src_u[y1_offset];
-        const int v_y1x0 = ptr_src_v[y1_offset];
-        const int u_y1x1 = (ptr_src_u[y1_offset+next_pixel] + u_y1x0 + 1) >> 1;
-        const int v_y1x1 = (ptr_src_v[y1_offset+next_pixel] + v_y1x0 + 1) >> 1;
-        const int u_y2x0 = ptr_src_u[0];
-        const int v_y2x0 = ptr_src_v[0];
-        const int u_y2x1 = (ptr_src_u[next_pixel] + u_y2x0 + 1) >> 1;
-        const int v_y2x1 = (ptr_src_v[next_pixel] + v_y2x0 + 1) >> 1;
-        const int u_y3x0 = ptr_src_u[y3_offset];
-        const int v_y3x0 = ptr_src_v[y3_offset];
-        const int u_y3x1 = (ptr_src_u[y3_offset+next_pixel] + u_y3x0 + 1) >> 1;
-        const int v_y3x1 = (ptr_src_v[y3_offset+next_pixel] + v_y3x0 + 1) >> 1;
-        const int u_y4x0 = ptr_src_u[y4_offset];
-        const int v_y4x0 = ptr_src_v[y4_offset];
-        const int u_y4x1 = (ptr_src_u[y4_offset+next_pixel] + u_y4x0 + 1) >> 1;
-        const int v_y4x1 = (ptr_src_v[y4_offset+next_pixel] + v_y4x0 + 1) >> 1;
-        const int u_y5x0 = ptr_src_u[y5_offset];
-        const int v_y5x0 = ptr_src_v[y5_offset];
-        const int u_y5x1 = (ptr_src_u[y5_offset+next_pixel] + u_y5x0 + 1) >> 1;
-        const int v_y5x1 = (ptr_src_v[y5_offset+next_pixel] + v_y5x0 + 1) >> 1;
-
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(1, u_y0x0, 7, u_y2x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(1, v_y0x0, 7, v_y2x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(1, u_y0x1, 7, u_y2x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(1, v_y0x1, 7, v_y2x1);
-        ptr_dst_u = (TypeOut *)((uint8_t *)ptr_dst_u + dstPitch);
-        ptr_dst_v = (TypeOut *)((uint8_t *)ptr_dst_v + dstPitch);
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(3, u_y1x0, 5, u_y3x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(3, v_y1x0, 5, v_y3x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(3, u_y1x1, 5, u_y3x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(3, v_y1x1, 5, v_y3x1);
-        ptr_dst_u = (TypeOut *)((uint8_t *)ptr_dst_u + dstPitch);
-        ptr_dst_v = (TypeOut *)((uint8_t *)ptr_dst_v + dstPitch);
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(5, u_y2x0, 3, u_y4x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(5, v_y2x0, 3, v_y4x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(5, u_y2x1, 3, u_y4x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(5, v_y2x1, 3, v_y4x1);
-        ptr_dst_u = (TypeOut *)((uint8_t *)ptr_dst_u + dstPitch);
-        ptr_dst_v = (TypeOut *)((uint8_t *)ptr_dst_v + dstPitch);
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(7, u_y3x0, 1, u_y5x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(7, v_y3x0, 1, v_y5x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(7, u_y3x1, 1, u_y5x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(7, v_y3x1, 1, v_y5x1);
-    }
-}
-
-template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth>
-__global__ void kernel_crop_uv_nv12_yuv444_i(uint8_t *__restrict__ pDstU, uint8_t *__restrict__ pDstV,
-    const int dstPitch, const int dstWidth, const int dstHeight,
-    const uint8_t *__restrict__ pSrc, const int srcPitch, const int srcWidth, const int srcHeight, const int offsetX, const int offsetY) {
-    int uv_x = blockIdx.x * blockDim.x + threadIdx.x;
-    int uv_y = (blockIdx.y * blockDim.y + threadIdx.y) << 1;
-    if (uv_x < (dstWidth >> 1) && uv_y < (dstHeight >> 1)) {
-        int idst = (uv_y << 1) * dstPitch + (uv_x << 1) * sizeof(TypeOut); //YUV444
-        int isrc = (uv_y + (offsetY >> 1)) * srcPitch + ((uv_x << 1) + offsetX) * sizeof(TypeIn); //NV12
-        const TypeIn *ptr_src = (const TypeIn *)(pSrc  + isrc);
-        TypeOut *ptr_dst_u = (TypeOut *)(pDstU + idst);
-        TypeOut *ptr_dst_v = (TypeOut *)(pDstV + idst);
-        const int y0_offset  = (uv_y - 1 > 0) ? -2 * srcPitch / sizeof(TypeIn) : 0;
-        const int y1_offset  = (uv_y > 0)     ? -1 * srcPitch / sizeof(TypeIn) : srcPitch / sizeof(TypeIn);
-        const int y3_offset  = (uv_y+1 < (srcHeight >> 1)) ? srcPitch / sizeof(TypeIn)     : y1_offset;
-        const int y4_offset  = (uv_y+2 < (srcHeight >> 1)) ? srcPitch / sizeof(TypeIn) * 2 : 0;
-        const int y5_offset  = (uv_y+3 < (srcHeight >> 1)) ? srcPitch / sizeof(TypeIn) * 3 : y3_offset;
-        const int next_pixel = (uv_x+1 < (dstWidth >> 1)) ? 2 : 0;
-        const int u_y0x0 = ptr_src[y0_offset+0];
-        const int v_y0x0 = ptr_src[y0_offset+1];
-        const int u_y0x1 = (ptr_src[y0_offset+next_pixel+0] + u_y0x0 + 1) >> 1;
-        const int v_y0x1 = (ptr_src[y0_offset+next_pixel+1] + v_y0x0 + 1) >> 1;
-        const int u_y1x0 = ptr_src[y1_offset+0];
-        const int v_y1x0 = ptr_src[y1_offset+1];
-        const int u_y1x1 = (ptr_src[y1_offset+next_pixel+0] + u_y1x0 + 1) >> 1;
-        const int v_y1x1 = (ptr_src[y1_offset+next_pixel+1] + v_y1x0 + 1) >> 1;
-        const int u_y2x0 = ptr_src[0];
-        const int v_y2x0 = ptr_src[1];
-        const int u_y2x1 = (ptr_src[next_pixel+0] + u_y2x0 + 1) >> 1;
-        const int v_y2x1 = (ptr_src[next_pixel+1] + v_y2x0 + 1) >> 1;
-        const int u_y3x0 = ptr_src[y3_offset+0];
-        const int v_y3x0 = ptr_src[y3_offset+1];
-        const int u_y3x1 = (ptr_src[y3_offset+next_pixel+0] + u_y3x0 + 1) >> 1;
-        const int v_y3x1 = (ptr_src[y3_offset+next_pixel+1] + v_y3x0 + 1) >> 1;
-        const int u_y4x0 = ptr_src[y4_offset+0];
-        const int v_y4x0 = ptr_src[y4_offset+1];
-        const int u_y4x1 = (ptr_src[y4_offset+next_pixel+0] + u_y4x0 + 1) >> 1;
-        const int v_y4x1 = (ptr_src[y4_offset+next_pixel+1] + v_y4x0 + 1) >> 1;
-        const int u_y5x0 = ptr_src[y5_offset+0];
-        const int v_y5x0 = ptr_src[y5_offset+1];
-        const int u_y5x1 = (ptr_src[y5_offset+next_pixel+0] + u_y5x0 + 1) >> 1;
-        const int v_y5x1 = (ptr_src[y5_offset+next_pixel+1] + v_y5x0 + 1) >> 1;
-
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(1, u_y0x0, 7, u_y2x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(1, v_y0x0, 7, v_y2x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(1, u_y0x1, 7, u_y2x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(1, v_y0x1, 7, v_y2x1);
-        ptr_dst_u = (TypeOut *)((uint8_t *)ptr_dst_u + dstPitch);
-        ptr_dst_v = (TypeOut *)((uint8_t *)ptr_dst_v + dstPitch);
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(3, u_y1x0, 5, u_y3x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(3, v_y1x0, 5, v_y3x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(3, u_y1x1, 5, u_y3x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(3, v_y1x1, 5, v_y3x1);
-        ptr_dst_u = (TypeOut *)((uint8_t *)ptr_dst_u + dstPitch);
-        ptr_dst_v = (TypeOut *)((uint8_t *)ptr_dst_v + dstPitch);
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(5, u_y2x0, 3, u_y4x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(5, v_y2x0, 3, v_y4x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(5, u_y2x1, 3, u_y4x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(5, v_y2x1, 3, v_y4x1);
-        ptr_dst_u = (TypeOut *)((uint8_t *)ptr_dst_u + dstPitch);
-        ptr_dst_v = (TypeOut *)((uint8_t *)ptr_dst_v + dstPitch);
-        ptr_dst_u[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(7, u_y3x0, 1, u_y5x0);
-        ptr_dst_v[0] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(7, v_y3x0, 1, v_y5x0);
-        ptr_dst_u[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(7, u_y3x1, 1, u_y5x1);
-        ptr_dst_v[1] = (TypeOut)BIT_DEPTH_CONV_ia_jb_rsh3(7, v_y3x1, 1, v_y5x1);
+void crop_uv_420_yuv444(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const sInputCrop *pCrop,
+    const uint8_t *pSrcU, const uint8_t *pSrcV, const int srcPitchU, const int srcPitchV, const int srcStep, cudaStream_t stream) {
+    const auto planeOutputU = getPlane(pOutputFrame, RGY_PLANE_U);
+    const auto planeOutputV = getPlane(pOutputFrame, RGY_PLANE_V);
+    dim3 blockSize(32, 4);
+    dim3 gridSize(divCeil(pOutputFrame->width >> 1, blockSize.x), divCeil(pOutputFrame->height, blockSize.y));
+    if (interlaced(*pInputFrame)) {
+        kernel_crop_uv_420_yuv444<TypeOut, out_bit_depth, TypeIn, in_bit_depth, true><<<gridSize, blockSize, 0, stream>>>(
+            planeOutputU.ptr[0], planeOutputV.ptr[0], planeOutputU.pitch[0], planeOutputV.pitch[0], pOutputFrame->width, pOutputFrame->height,
+            pSrcU, pSrcV, srcPitchU, srcPitchV, srcStep, pCrop->e.left, pCrop->e.up);
+    } else {
+        kernel_crop_uv_420_yuv444<TypeOut, out_bit_depth, TypeIn, in_bit_depth, false><<<gridSize, blockSize, 0, stream>>>(
+            planeOutputU.ptr[0], planeOutputV.ptr[0], planeOutputU.pitch[0], planeOutputV.pitch[0], pOutputFrame->width, pOutputFrame->height,
+            pSrcU, pSrcV, srcPitchU, srcPitchV, srcStep, pCrop->e.left, pCrop->e.up);
     }
 }
 
 template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth>
 void crop_uv_yv12_yuv444(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const sInputCrop *pCrop, cudaStream_t stream) {
-    dim3 blockSize(32, 4);
-    dim3 gridSize(divCeil(pOutputFrame->width >> 1, blockSize.x), divCeil(pOutputFrame->height >> 1, blockSize.y));
-    auto planeOutputU = getPlane(pOutputFrame, RGY_PLANE_U);
-    auto planeOutputV = getPlane(pOutputFrame, RGY_PLANE_V);
     const auto planeInputU = getPlane(pInputFrame, RGY_PLANE_U);
     const auto planeInputV = getPlane(pInputFrame, RGY_PLANE_V);
-    if (interlaced(*pInputFrame)) {
-        gridSize = dim3(divCeil(pOutputFrame->width >> 1, blockSize.x), divCeil(pOutputFrame->height >> 2, blockSize.y));
-        kernel_crop_uv_yv12_yuv444_i<TypeOut, out_bit_depth, TypeIn, in_bit_depth><<<gridSize, blockSize, 0, stream>>>(
-            planeOutputU.ptr[0], planeOutputV.ptr[0], planeOutputU.pitch[0], pOutputFrame->width, pOutputFrame->height,
-            planeInputU.ptr[0], planeInputV.ptr[0], planeInputU.pitch[0], pInputFrame->width, pInputFrame->height, pCrop->e.left, pCrop->e.up);
-    } else {
-        kernel_crop_uv_yv12_yuv444_p<TypeOut, out_bit_depth, TypeIn, in_bit_depth><<<gridSize, blockSize, 0, stream>>>(
-            planeOutputU.ptr[0], planeOutputV.ptr[0], planeOutputU.pitch[0], pOutputFrame->width, pOutputFrame->height,
-            planeInputU.ptr[0], planeInputV.ptr[0], planeInputU.pitch[0], pInputFrame->width, pInputFrame->height, pCrop->e.left, pCrop->e.up);
-    }
+    crop_uv_420_yuv444<TypeOut, out_bit_depth, TypeIn, in_bit_depth>(pOutputFrame, pInputFrame, pCrop,
+        planeInputU.ptr[0], planeInputV.ptr[0], planeInputU.pitch[0], planeInputV.pitch[0], 1, stream);
 }
 
 template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth>
 void crop_uv_nv12_yuv444(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const sInputCrop *pCrop, cudaStream_t stream) {
-    dim3 blockSize(32, 4);
-    dim3 gridSize(divCeil(pOutputFrame->width >> 1, blockSize.x), divCeil(pOutputFrame->height >> 1, blockSize.y));
-    auto planeOutputU = getPlane(pOutputFrame, RGY_PLANE_U);
-    auto planeOutputV = getPlane(pOutputFrame, RGY_PLANE_V);
     const auto planeInputC = getPlane(pInputFrame, RGY_PLANE_C);
-    if (interlaced(*pInputFrame)) {
-        kernel_crop_uv_nv12_yuv444_i<TypeOut, out_bit_depth, TypeIn, in_bit_depth><<<gridSize, blockSize, 0, stream>>>(
-            planeOutputU.ptr[0], planeOutputV.ptr[0], planeOutputU.pitch[0], pOutputFrame->width, pOutputFrame->height,
-            planeInputC.ptr[0], planeInputC.pitch[0], pInputFrame->width, pInputFrame->height, pCrop->e.left, pCrop->e.up);
-    } else {
-        kernel_crop_uv_nv12_yuv444_p<TypeOut, out_bit_depth, TypeIn, in_bit_depth><<<gridSize, blockSize, 0, stream>>>(
-            planeOutputU.ptr[0], planeOutputV.ptr[0], planeOutputU.pitch[0], pOutputFrame->width, pOutputFrame->height,
-            planeInputC.ptr[0], planeInputC.pitch[0], pInputFrame->width, pInputFrame->height, pCrop->e.left, pCrop->e.up);
-    }
+    crop_uv_420_yuv444<TypeOut, out_bit_depth, TypeIn, in_bit_depth>(pOutputFrame, pInputFrame, pCrop,
+        planeInputC.ptr[0], planeInputC.ptr[0] + sizeof(TypeIn), planeInputC.pitch[0], planeInputC.pitch[0], 2, stream);
 }
 
 template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth>
@@ -3862,8 +3691,8 @@ __global__ void p010ToRgbKernel(const uint8_t* srcY, const uint8_t* srcUV, int s
     const auto yRow = reinterpret_cast<const uint16_t*>(srcY + (size_t)y * srcPitch);
     const unsigned y10 = yRow[x] >> 6;
     const auto uv = reinterpret_cast<const uint16_t*>(srcUV);
-    const float cb = sample_chroma420<uint16_t, true>(uv, srcPitch, width / 2, height / 2, x, y, 0) * (1.0f / 64.0f);
-    const float cr = sample_chroma420<uint16_t, true>(uv, srcPitch, width / 2, height / 2, x, y, 1) * (1.0f / 64.0f);
+    const float cb = sample_chroma420<uint16_t, true>(uv, srcPitch, 0, width / 2 - 1, 0, height / 2 - 1, x, y, 0) * (1.0f / 64.0f);
+    const float cr = sample_chroma420<uint16_t, true>(uv, srcPitch, 0, width / 2 - 1, 0, height / 2 - 1, x, y, 1) * (1.0f / 64.0f);
     float r, g, b;
     yuvToRgb(y10, cb, cr, fullrange, r, g, b);
     reinterpret_cast<uint32_t*>(dstRgb + (size_t)y * dstPitch)[x] = packRgb(r, g, b);
