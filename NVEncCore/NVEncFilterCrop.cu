@@ -770,7 +770,8 @@ __global__ void kernel_crop_uv_nv16_yuv444(uint8_t *__restrict__ pDstU, uint8_t 
         struct TypeIn2 { TypeIn a, b; };
         const TypeIn2 *ptr_src = (const TypeIn2 *)(pSrc + isrc); //u,v 2要素ロード
         TypeIn2 src0 = ptr_src[0];
-        TypeIn2 src1 = (isrc_x + 1 < (dstWidth >> 1)) ? ptr_src[1] : src0; //隣のu,v 2要素ロード
+        //右端の判定は出力(crop後)の位置で行う。入力側の位置で比べると、左cropの分だけ手前で端扱いになる。
+        TypeIn2 src1 = (uv_x_nv16 + 1 < (dstWidth >> 1)) ? ptr_src[1] : src0; //隣のu,v 2要素ロード
         TypeOut *ptr_dst_u = (TypeOut *)(pDstU + uv_y * dstPitchU + idst);
         TypeOut *ptr_dst_v = (TypeOut *)(pDstV + uv_y * dstPitchV + idst);
         struct TypeOut2 { TypeOut a, b; };
