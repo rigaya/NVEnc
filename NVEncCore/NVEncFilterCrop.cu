@@ -2671,12 +2671,15 @@ RGY_ERR NVEncFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const
         auto planeOutputU = getPlane(pOutputFrame, RGY_PLANE_U);
         auto planeOutputV = getPlane(pOutputFrame, RGY_PLANE_V);
         //未対応のbit深度の組では何も書かないので、戻り値を捨てると色差が未書き込みのまま成功扱いになる
-        auto sts = convertYBitDepth(&planeOutputU, &planeInputU, stream);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
+        //420の色差は輝度の半分の解像度なので、cropも半分にする(輝度用のconvertYBitDepthは使えない)。
+        const auto cropC = getPlane(&pCropParam->crop, pInputFrame->csp, RGY_PLANE_U);
+        auto sts = convertPlaneBitDepth(&planeOutputU, &planeInputU, &cropC, stream);
+        if (sts == RGY_ERR_NONE) {
+            sts = convertPlaneBitDepth(&planeOutputV, &planeInputV, &cropC, stream);
         }
-        sts = convertYBitDepth(&planeOutputV, &planeInputV, stream);
         if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at converting bit depth of chroma planes (%s -> %s): %s.\n"),
+                RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(sts));
             return sts;
         }
         return RGY_ERR_NONE;
