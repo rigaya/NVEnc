@@ -571,17 +571,18 @@ RGY_ERR convertPlaneBitDepth(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pIn
     return err_to_rgy(cudaGetLastError());
 }
 
-RGY_ERR copyPlaneAlphaAsync(RGYFrameInfo *dst, const RGYFrameInfo *src, cudaStream_t stream) {
+// cropはsrcの切り出し位置。A面は輝度と同じ解像度なので、そのまま適用する。
+RGY_ERR copyPlaneAlphaAsync(RGYFrameInfo *dst, const RGYFrameInfo *src, cudaStream_t stream, const sInputCrop *pCrop) {
     if (rgy_csp_has_alpha(dst->csp) && rgy_csp_has_alpha(src->csp)) {
+        const sInputCrop crop = pCrop ? *pCrop : initCrop();
         const auto planeInputA = getPlane(src, RGY_PLANE_A);
         auto planeOutputA = getPlane(dst, RGY_PLANE_A);
         if (RGY_CSP_BIT_DEPTH[planeInputA.csp] == RGY_CSP_BIT_DEPTH[planeOutputA.csp]) {
-            auto sts = copyPlaneAsync(&planeOutputA, &planeInputA, stream);
+            auto sts = copyPlaneAsyncWithCrop(&planeOutputA, &planeInputA, &crop, stream);
             if (sts != RGY_ERR_NONE) {
                 return sts;
             }
         } else {
-            const sInputCrop crop = initCrop();
             auto sts = convertPlaneBitDepth(&planeOutputA, &planeInputA, &crop, stream);
             if (sts != RGY_ERR_NONE) {
                 return sts;
@@ -2336,7 +2337,8 @@ void crop_rgb_rgb(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, c
 
 template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth>
 __global__ void kernel_crop_rgb_rgb_packed(uint8_t *__restrict__ pDst, const int dstPitch, const int dstWidth, const int dstHeight,
-    const uint8_t *__restrict__ pSrcR, const uint8_t *__restrict__ pSrcG, const uint8_t *__restrict__ pSrcB, const int srcPitch, const int offsetX, const int offsetY) {
+    const uint8_t *__restrict__ pSrcR, const uint8_t *__restrict__ pSrcG, const uint8_t *__restrict__ pSrcB, const int srcPitch,
+    const uint8_t *__restrict__ pSrcA, const int srcPitchA, const int offsetX, const int offsetY) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     struct __align__(sizeof(TypeOut) * 4) TypeOut4 {
@@ -2351,7 +2353,12 @@ __global__ void kernel_crop_rgb_rgb_packed(uint8_t *__restrict__ pDst, const int
         pix.x = conv_data_type<TypeOut, out_bit_depth, TypeIn, in_bit_depth, 0>(srcR);
         pix.y = conv_data_type<TypeOut, out_bit_depth, TypeIn, in_bit_depth, 0>(srcG);
         pix.z = conv_data_type<TypeOut, out_bit_depth, TypeIn, in_bit_depth, 0>(srcB);
-        pix.w = get_non_transparent_alpha<TypeOut, out_bit_depth>();
+        if (pSrcA) {
+            pix.w = conv_data_type<TypeOut, out_bit_depth, TypeIn, in_bit_depth, 0>(*(TypeIn *)(pSrcA + (y + offsetY) * srcPitchA + (x + offsetX) * sizeof(TypeIn)));
+        } else {
+            //アルファのない入力から8bitのRGB32を作る場合は、CPU版(convert_csp)と同じく0を書く
+            pix.w = std::is_same<TypeOut, uint8_t>::value ? (TypeOut)0 : get_non_transparent_alpha<TypeOut, out_bit_depth>();
+        }
 
         TypeOut4 *ptr_dst = (TypeOut4 *)(pDst + (y * dstPitch) + x * 4 * sizeof(TypeOut));
         ptr_dst[0] = pix;
@@ -2364,15 +2371,17 @@ void crop_rgb_rgb_packed(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputF
     const auto planeInputR = getPlane(pInputFrame, RGY_PLANE_R);
     const auto planeInputG = getPlane(pInputFrame, RGY_PLANE_G);
     const auto planeInputB = getPlane(pInputFrame, RGY_PLANE_B);
+    const auto planeInputA = getPlane(pInputFrame, RGY_PLANE_A); //アルファのない入力ではptrがnullptr
     dim3 blockSize(32, 4);
     dim3 gridSize(divCeil(pOutputFrame->width, blockSize.x), divCeil(pOutputFrame->height, blockSize.y));
     kernel_crop_rgb_rgb_packed<TypeOut, out_bit_depth, TypeIn, in_bit_depth> << <gridSize, blockSize, 0, stream >> > (
         pOutputFrame->ptr[0], pOutputFrame->pitch[0], pOutputFrame->width, pOutputFrame->height,
-        planeInputR.ptr[0], planeInputG.ptr[0], planeInputB.ptr[0], planeInputR.pitch[0], pCrop->e.left, pCrop->e.up);
+        planeInputR.ptr[0], planeInputG.ptr[0], planeInputB.ptr[0], planeInputR.pitch[0],
+        planeInputA.ptr[0], planeInputA.pitch[0], pCrop->e.left, pCrop->e.up);
 }
 
 template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth>
-__global__ void kernel_crop_rgb_packed_rgb(uint8_t *__restrict__ pDstR, uint8_t *__restrict__ pDstG, uint8_t *__restrict__ pDstB, const int dstPitch, const int dstWidth, const int dstHeight,
+__global__ void kernel_crop_rgb_packed_rgb(uint8_t *__restrict__ pDstR, uint8_t *__restrict__ pDstG, uint8_t *__restrict__ pDstB, uint8_t *__restrict__ pDstA, const int dstPitch, const int dstPitchA, const int dstWidth, const int dstHeight,
     const uint8_t *__restrict__ pSrc, const int srcPitch, const int offsetX, const int offsetY) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -2388,6 +2397,9 @@ __global__ void kernel_crop_rgb_packed_rgb(uint8_t *__restrict__ pDstR, uint8_t 
         ptr_dst_r[0] = conv_data_type<TypeOut, out_bit_depth, TypeIn, in_bit_depth, 0>(src.x);
         ptr_dst_g[0] = conv_data_type<TypeOut, out_bit_depth, TypeIn, in_bit_depth, 0>(src.y);
         ptr_dst_b[0] = conv_data_type<TypeOut, out_bit_depth, TypeIn, in_bit_depth, 0>(src.z);
+        if (pDstA) { //RGBA出力では4番目の成分をA面へ書く
+            ((TypeOut *)(pDstA + y * dstPitchA))[x] = conv_data_type<TypeOut, out_bit_depth, TypeIn, in_bit_depth, 0>(src.w);
+        }
     }
 }
 
@@ -2397,10 +2409,11 @@ void crop_rgb_packed_rgb(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputF
     auto planeOutputR = getPlane(pOutputFrame, RGY_PLANE_R);
     auto planeOutputG = getPlane(pOutputFrame, RGY_PLANE_G);
     auto planeOutputB = getPlane(pOutputFrame, RGY_PLANE_B);
+    auto planeOutputA = getPlane(pOutputFrame, RGY_PLANE_A); //アルファのない出力ではptrがnullptr
     dim3 blockSize(32, 4);
     dim3 gridSize(divCeil(pOutputFrame->width, blockSize.x), divCeil(pOutputFrame->height, blockSize.y));
     kernel_crop_rgb_packed_rgb<TypeOut, out_bit_depth, TypeIn, in_bit_depth> << <gridSize, blockSize, 0, stream >> > (
-        planeOutputR.ptr[0], planeOutputG.ptr[0], planeOutputB.ptr[0], planeOutputR.pitch[0], planeOutputR.width, planeOutputR.height,
+        planeOutputR.ptr[0], planeOutputG.ptr[0], planeOutputB.ptr[0], planeOutputA.ptr[0], planeOutputR.pitch[0], planeOutputA.pitch[0], planeOutputR.width, planeOutputR.height,
         pInputFrame->ptr[0], pInputFrame->pitch[0], pCrop->e.left, pCrop->e.up);
 }
 
@@ -3573,7 +3586,8 @@ RGY_ERR NVEncFilterCspCrop::run_filter(const RGYFrameInfo *pInputFrame, RGYFrame
             for (int iplane = 0; iplane < RGY_CSP_PLANES[pInputFrame->csp]; iplane++) {
                 const auto planeInput = getPlane(pInputFrame, (RGY_PLANE)iplane);
                 auto planeOutput = getPlane(ppOutputFrames[0], (RGY_PLANE)iplane);
-                const auto planeCrop = getPlane(&pCropParam->crop, pInputFrame->csp, (RGY_PLANE)iplane);
+                //YUVA420のA面は輝度と同じ解像度なので、色差のように半分にしない。
+                const auto planeCrop = (iplane == RGY_PLANE_A) ? pCropParam->crop : getPlane(&pCropParam->crop, pInputFrame->csp, (RGY_PLANE)iplane);
                 sts = copyPlaneAsyncWithCrop(&planeOutput, &planeInput, &planeCrop, stream);
                 if (sts != RGY_ERR_NONE) {
                     return cudaMemcpyErrMes(sts, _T("cudaMemcpy2DAsync_crop"));
@@ -3616,7 +3630,7 @@ RGY_ERR NVEncFilterCspCrop::run_filter(const RGYFrameInfo *pInputFrame, RGYFrame
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
-        sts = copyPlaneAlphaAsync(ppOutputFrames[0], pInputFrame, stream);
+        sts = copyPlaneAlphaAsync(ppOutputFrames[0], pInputFrame, stream, &pCropParam->crop);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("Failed to copy alpha plane: %s.\n"), get_err_mes(sts));
             return sts;
