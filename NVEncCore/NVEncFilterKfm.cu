@@ -1951,6 +1951,64 @@ RGY_ERR run_kfm_merge_static_plane(RGYFrameInfo *pOutputFrame, const RGYFrameInf
         });
 }
 
+struct KfmWeave420 {
+    struct Plane {
+        uint8_t *dst;
+        const uint8_t *mask, *src[3];
+        int pitch, maskPitch, srcPitch[3], width4, height, offset, threshold;
+    } planes[3];
+};
+
+// 横4画素で判定値を共有し、中間画像を経由せず上下行も織り合わせる。
+__global__ void kernel_kfm_weave_remove_420(KfmWeave420 args, int start, int count, int parity, int edgeParity) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const auto& p = args.planes[blockIdx.z];
+    if (x >= p.width4 || y >= p.height) return;
+    const auto weave = [&](int row) {
+        return kfm_telecine_weave_pixel_cuda<unsigned>(p.src[0], p.srcPitch[0], p.src[1], p.srcPitch[1], p.src[2], p.srcPitch[2],
+            x, row, p.offset, start, count, row < 0 || row >= p.height ? edgeParity : parity);
+    };
+    unsigned cur = weave(y);
+    if (p.mask[(y >> 2) * p.maskPitch + 2 * x] >= p.threshold) {
+        const unsigned a = weave(y - 1), b = weave(y + 1);
+        const auto smooth = [](unsigned prev, unsigned v, unsigned next) {
+            constexpr unsigned m = 0x00ff00ffu;
+            return ((((prev & m) + 2 * (v & m) + (next & m) + 0x00020002u) >> 2) & m);
+        };
+        cur = smooth(a, cur, b) | (smooth(a >> 8, cur >> 8, b >> 8) << 8);
+    }
+    kfm_store_pixel<unsigned>(p.dst, p.pitch, x, y, cur);
+}
+
+RGY_ERR run_kfm_weave_remove_420(RGYFrameInfo *out, const RGYFrameInfo *super, const RGYFrameInfo *const *src,
+    int start, int count, int parity, int edgeParity, int thY, int thC, cudaStream_t stream) {
+    KfmWeave420 args = {};
+    for (int i = 0; i < 3; i++) {
+        auto& p = args.planes[i];
+        const auto dst = getPlane(out, (RGY_PLANE)i);
+        const auto mask = getPlane(super, (RGY_PLANE)i);
+        p.dst = dst.ptr[0];
+        p.pitch = dst.pitch[0];
+        p.width4 = dst.width / 4;
+        p.height = dst.height;
+        p.mask = mask.ptr[0];
+        p.maskPitch = mask.pitch[0];
+        p.threshold = i ? thC : thY;
+        if (!p.mask || mask.width < p.width4 * 2 || mask.height * 4 < dst.height) return RGY_ERR_INVALID_PARAM;
+        for (int j = 0; j < 3; j++) {
+            const auto plane = getPlane(src[j], (RGY_PLANE)i);
+            if (!j) p.offset = (plane.height - dst.height) / 2;
+            if (plane.width != dst.width || plane.height != dst.height + 2 * p.offset || p.offset < 2) return RGY_ERR_INVALID_PARAM;
+            p.src[j] = plane.ptr[0];
+            p.srcPitch[j] = plane.pitch[0];
+        }
+    }
+    const dim3 block(32, 8), grid(divCeil(out->width / 4, 32), divCeil(out->height, 8), 3);
+    kernel_kfm_weave_remove_420<<<grid, block, 0, stream>>>(args, start, count, parity, edgeParity);
+    return err_to_rgy(cudaGetLastError());
+}
+
 RGY_ERR run_kfm_telecine_weave_plane(
     RGYFrameInfo *pOutputFrame,
     const RGYFrameInfo *src0,

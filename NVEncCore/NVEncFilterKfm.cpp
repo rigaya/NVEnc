@@ -4260,7 +4260,7 @@ RGY_ERR NVEncFilterKfm::mergeStatic(RGYFrameInfo *pOutputFrame, const RGYFrameIn
 }
 
 RGY_ERR NVEncFilterKfm::renderTelecine24(RGYFrameInfo *pOutputFrame, int frame24Index, bool drain,
-    cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event) {
+    cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event, const RGYFrameInfo *super) {
     if (!pOutputFrame || !m_analyzer) {
         return RGY_ERR_INVALID_CALL;
     }
@@ -4301,36 +4301,48 @@ RGY_ERR NVEncFilterKfm::renderTelecine24(RGYFrameInfo *pOutputFrame, int frame24
     }
 
     RGYCudaEvent prevEvent;
-    const auto planes = RGY_CSP_PLANES[pOutputFrame->csp];
-    for (int iplane = 0; iplane < planes; iplane++) {
-        auto dst = getPlane(pOutputFrame, (RGY_PLANE)iplane);
-        auto src0 = getPlane(&src[0]->paddedFrame->frame, (RGY_PLANE)iplane);
-        auto src1 = getPlane(&src[1]->paddedFrame->frame, (RGY_PLANE)iplane);
-        auto src2 = getPlane(&src[2]->paddedFrame->frame, (RGY_PLANE)iplane);
-        const int srcYOffset = (src0.height - dst.height) >> 1;
-        if (src0.width != dst.width || src1.width != dst.width || src2.width != dst.width
-            || src0.height != src1.height || src0.height != src2.height
-            || src0.height != dst.height + srcYOffset * 2 || srcYOffset < 0) {
-            AddMessage(RGY_LOG_ERROR, _T("invalid KFM 24p padded source plane size (plane %d, dst %dx%d, src %dx%d/%dx%d/%dx%d, offset %d).\n"),
-                iplane, dst.width, dst.height, src0.width, src0.height, src1.width, src1.height, src2.width, src2.height, srcYOffset);
-            return RGY_ERR_INVALID_PARAM;
-        }
-        const auto waitHere = (iplane == 0)
-            ? sourceWaitEvents
-            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
-        auto sts = kfmWaitEvents(stream, waitHere);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
-        sts = run_kfm_telecine_weave_plane(&dst, &src0, &src1, &src2, srcYOffset,
-            firstField, info.numFields, kfmFrameParity(&paritySource->frame->frame), stream);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_telecine_weave (plane %d): %s.\n"), iplane, get_err_mes(sts));
-            return sts;
-        }
+    if (super) {
+        const RGYFrameInfo *frames[] = { &src[0]->paddedFrame->frame, &src[1]->paddedFrame->frame, &src[2]->paddedFrame->frame };
+        auto sts = kfmWaitEvents(stream, sourceWaitEvents);
+        if (sts != RGY_ERR_NONE) return sts;
+        sts = run_kfm_weave_remove_420(pOutputFrame, super, frames, firstField, info.numFields,
+            kfmFrameParity(&paritySource->frame->frame), kfmFrameParity(&src[0]->frame->frame),
+            KFM_REMOVE_COMBE_THRESH_Y, KFM_REMOVE_COMBE_THRESH_C, stream);
+        if (sts != RGY_ERR_NONE) return sts;
         sts = kfmRecordEvent(stream, &prevEvent);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
+        if (sts != RGY_ERR_NONE) return sts;
+    } else {
+        const auto planes = RGY_CSP_PLANES[pOutputFrame->csp];
+        for (int iplane = 0; iplane < planes; iplane++) {
+            auto dst = getPlane(pOutputFrame, (RGY_PLANE)iplane);
+            auto src0 = getPlane(&src[0]->paddedFrame->frame, (RGY_PLANE)iplane);
+            auto src1 = getPlane(&src[1]->paddedFrame->frame, (RGY_PLANE)iplane);
+            auto src2 = getPlane(&src[2]->paddedFrame->frame, (RGY_PLANE)iplane);
+            const int srcYOffset = (src0.height - dst.height) >> 1;
+            if (src0.width != dst.width || src1.width != dst.width || src2.width != dst.width
+                || src0.height != src1.height || src0.height != src2.height
+                || src0.height != dst.height + srcYOffset * 2 || srcYOffset < 0) {
+                AddMessage(RGY_LOG_ERROR, _T("invalid KFM 24p padded source plane size (plane %d, dst %dx%d, src %dx%d/%dx%d/%dx%d, offset %d).\n"),
+                    iplane, dst.width, dst.height, src0.width, src0.height, src1.width, src1.height, src2.width, src2.height, srcYOffset);
+                return RGY_ERR_INVALID_PARAM;
+            }
+            const auto waitHere = (iplane == 0)
+                ? sourceWaitEvents
+                : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            auto sts = kfmWaitEvents(stream, waitHere);
+            if (sts != RGY_ERR_NONE) {
+                return sts;
+            }
+            sts = run_kfm_telecine_weave_plane(&dst, &src0, &src1, &src2, srcYOffset,
+                firstField, info.numFields, kfmFrameParity(&paritySource->frame->frame), stream);
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_telecine_weave (plane %d): %s.\n"), iplane, get_err_mes(sts));
+                return sts;
+            }
+            sts = kfmRecordEvent(stream, &prevEvent);
+            if (sts != RGY_ERR_NONE) {
+                return sts;
+            }
         }
     }
     if (event && prevEvent.valid()) {
@@ -8072,7 +8084,11 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                 const auto savedTelecine24Frame = m_nextTelecine24Frame;
                 const auto savedTelecine24Pts = m_nextTelecine24Pts;
                 RGYCudaEvent deintEvent;
-                sts = renderTelecine24(deint24, outputTiming.frame24Index, drain, stream, {}, &deintEvent);
+                const bool fuse24 = prm->kfm.debugStage == VppKfmDebugStage::None && m_stageDumpDir.empty() && !m_fpFrameInfo
+                    && out->csp == RGY_CSP_YV12 && super24->csp == RGY_CSP_YV12 && !(out->width & 7) && !(out->height & 7);
+                sts = fuse24
+                    ? renderTelecine24(out, outputTiming.frame24Index, drain, stream, removeWaitEvents, &deintEvent, super24)
+                    : renderTelecine24(deint24, outputTiming.frame24Index, drain, stream, {}, &deintEvent);
                 m_nextTelecine24Frame = savedTelecine24Frame;
                 m_nextTelecine24Pts = savedTelecine24Pts;
                 if (sts == RGY_ERR_MORE_DATA) {
@@ -8104,7 +8120,11 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                         m_kfmProfile.fullCombeMaskAvoided++;
                     }
                 } else {
-                    sts = removeCombe24(out, deint24, super24, outputTiming.frame24Index, stream, removeWaitEvents, &outputEvent);
+                    if (fuse24) {
+                        outputEvent = deintEvent;
+                    } else {
+                        sts = removeCombe24(out, deint24, super24, outputTiming.frame24Index, stream, removeWaitEvents, &outputEvent);
+                    }
                     if (sts != RGY_ERR_NONE) {
                         resolveContainsCombeCount(containsCombeReadback, nullptr);
                         return sts;

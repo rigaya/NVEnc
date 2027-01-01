@@ -103,6 +103,8 @@ RGY_ERR run_kfm_extend_coefs_plane(RGYFrameInfo *pOutputFrame, const RGYFrameInf
 RGY_ERR run_kfm_and_coefs_plane(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pDiffFrame, float invcombe, float invdiff, cudaStream_t stream);
 RGY_ERR run_kfm_apply_uv_coefs_420_plane(RGYFrameInfo *flagU, RGYFrameInfo *flagV, const RGYFrameInfo *flagY, cudaStream_t stream);
 RGY_ERR run_kfm_merge_static_plane(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pDeint60Frame, const RGYFrameInfo *pSourceFrame, const RGYFrameInfo *pFlagFrame, cudaStream_t stream);
+RGY_ERR run_kfm_weave_remove_420(RGYFrameInfo *out, const RGYFrameInfo *super, const RGYFrameInfo *const *src,
+    int start, int count, int parity, int edgeParity, int thY, int thC, cudaStream_t stream);
 RGY_ERR run_kfm_telecine_weave_plane(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *src0, const RGYFrameInfo *src1, const RGYFrameInfo *src2,
     int srcYOffset, int fieldStart, int fieldCount, int parity, cudaStream_t stream);
 RGY_ERR run_kfm_analyze_plane(uint8_t *dst, int dstPitch,
@@ -513,7 +515,7 @@ protected:
     RGY_ERR drainNrFilter(RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
         cudaStream_t stream, RGYCudaEvent *event);
     RGY_ERR renderTelecine24(RGYFrameInfo *pOutputFrame, int frame24Index, bool drain,
-        cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event);
+        cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event, const RGYFrameInfo *super = nullptr);
     RGY_ERR renderDoubleWeaveFrame(RGYFrameInfo *pOutputFrame, int firstField, int fieldCount, bool drain,
         cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event);
     RGY_ERR renderCleanSuperFields(RGYFrameInfo *pOutputFrame, int firstSuperField, int lastSuperField, int propSourceIndex, int outputFrameId, bool drain,
