@@ -3739,43 +3739,18 @@ RGY_ERR NVEncFilterCspCrop::run_filter(const RGYFrameInfo *pInputFrame, RGYFrame
             };
             CUDA_DEBUG_SYNC_ERR;
         } else {
-            if (pCropParam->frameOut.csp == RGY_CSP_NV12) {
-                const auto planeInputY = getPlane(pInputFrame, RGY_PLANE_Y);
-                const auto planeInputC = getPlane(pInputFrame, RGY_PLANE_C);
-                auto planeOutputY = getPlane(ppOutputFrames[0], RGY_PLANE_Y);
-                auto planeOutputC = getPlane(ppOutputFrames[0], RGY_PLANE_C);
-                cudaError_t cudaerr;
-                //Y
-                cudaerr = cudaMemcpy2DAsync((uint8_t *)planeOutputY.ptr[0], planeOutputY.pitch[0],
-                    (uint8_t *)planeInputY.ptr[0] + pCropParam->crop.e.left + pCropParam->crop.e.up * planeInputY.pitch[0],
-                    planeInputY.pitch[0],
-                    planeInputY.width * bytesPerPix(planeInputY.csp), pCropParam->frameOut.height, memcpyKind, stream);
-                if (cudaerr != cudaSuccess) {
-                    return cudaMemcpyErrMes(err_to_rgy(cudaerr), _T("cudaMemcpy2DAsync_Y"));
-                };
-                CUDA_DEBUG_SYNC_ERR;
-                //UV
-                cudaerr = cudaMemcpy2DAsync((uint8_t *)planeOutputC.ptr[0], planeOutputC.pitch[0],
-                    (uint8_t *)planeInputC.ptr[0]
-                    + pCropParam->crop.e.left + (pCropParam->crop.e.up >> 1) * planeInputC.pitch[0],
-                    pInputFrame->pitch[0],
-                    planeInputC.width * bytesPerPix(planeInputC.csp), pCropParam->frameOut.height >> 1, memcpyKind, stream);
-                if (cudaerr != cudaSuccess) {
-                    return cudaMemcpyErrMes(err_to_rgy(cudaerr), _T("cudaMemcpy2DAsync_UV"));
-                };
-                CUDA_DEBUG_SYNC_ERR;
-            } else {
-                for (int iplane = 0; iplane < RGY_CSP_PLANES[pInputFrame->csp]; iplane++) {
-                    const auto planeInput = getPlane(pInputFrame, (RGY_PLANE)iplane);
-                    auto planeOutput = getPlane(ppOutputFrames[0], (RGY_PLANE)iplane);
-                    const auto planeCrop = getPlane(&pCropParam->crop, pInputFrame->csp, (RGY_PLANE)iplane);
-                    sts = copyPlaneAsyncWithCrop(&planeOutput, &planeInput, &planeCrop, stream);
-                    if (sts != RGY_ERR_NONE) {
-                        return cudaMemcpyErrMes(sts, _T("cudaMemcpy2DAsync_crop"));
-                    }
+            //NV12/P010のUV面も、面ごとのcrop(上下は半分、左右はインタリーブなのでそのまま)で同じようにコピーできる。
+            //以前のNV12専用の経路はコピー幅が入力幅で、色差の入力pitchにY面の値を使っていた。
+            for (int iplane = 0; iplane < RGY_CSP_PLANES[pInputFrame->csp]; iplane++) {
+                const auto planeInput = getPlane(pInputFrame, (RGY_PLANE)iplane);
+                auto planeOutput = getPlane(ppOutputFrames[0], (RGY_PLANE)iplane);
+                const auto planeCrop = getPlane(&pCropParam->crop, pInputFrame->csp, (RGY_PLANE)iplane);
+                sts = copyPlaneAsyncWithCrop(&planeOutput, &planeInput, &planeCrop, stream);
+                if (sts != RGY_ERR_NONE) {
+                    return cudaMemcpyErrMes(sts, _T("cudaMemcpy2DAsync_crop"));
                 }
-                CUDA_DEBUG_SYNC_ERR;
             }
+            CUDA_DEBUG_SYNC_ERR;
         }
 #else
         if (pCropParam->frameOut.csp == RGY_CSP_NV12) {
