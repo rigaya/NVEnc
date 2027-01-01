@@ -54,22 +54,16 @@ RGY_ERR launchNVEncDegrainDownsampleLuma2x(
 RGY_ERR launchNVEncDegrainBuildSubpelPlanes(
     const uint8_t *src, int pitch, CUMemBuf &dst, int planeStride,
     int width, int height, int subpelInterp, cudaStream_t stream);
-RGY_ERR launchNVEncDegrainMotionSearchSeedAnchorVectors(
-    CUMemBuf &vectors, const CUMemBuf &frameAverageMV, int planeBase, int planeStride,
-    int planeCount, int pel, cudaStream_t stream);
-RGY_ERR launchNVEncDegrainMotionSearchSeedGlobalFromCoarse(
-    CUMemBuf &dstVectors, const CUMemBuf &srcVectorsFinal,
-    int dstPlaneBase, int srcFinalBase, int srcBlockCount, cudaStream_t stream);
 RGY_ERR launchNVEncDegrainMotionSearchSeedZeroVectors(
-    CUMemBuf &vectors, CUMemBuf &vectorsPrev, CUMemBuf &sads, int planeBase,
-    int sadBase, int blockCount, cudaStream_t stream);
+    CUMemBuf &vectors, CUMemBuf &vectorsPrev, int planeBase,
+    int blockCount, cudaStream_t stream);
 RGY_ERR launchNVEncDegrainMotionSearchExpandCoarseVectors(
-    const CUMemBuf &srcVectorsFinal, CUMemBuf &dstVectors, CUMemBuf &dstVectorsPrev, CUMemBuf &dstSads,
-    int srcFinalBase, int dstPlaneBase, int dstSadBase, int srcBlockCount,
+    const CUMemBuf &srcVectorsFinal, CUMemBuf &dstVectors, CUMemBuf &dstVectorsPrev, bool seedGlobal,
+    int srcFinalBase, int dstPlaneBase, int srcBlockCount,
     int dstBlockCount, int srcBlocksX, int srcBlocksY, int dstBlocksX, cudaStream_t stream);
 RGY_ERR launchNVEncDegrainMotionSearchExportSad(
-    CUMemBuf &vectorsFinal, CUMemBuf &sadsInternal, CUMemBuf *outputMotion, CUMemBuf *outputSad,
-    int finalBase, int sadBase, int blockCount, int outOffset,
+    CUMemBuf &vectorsFinal, CUMemBuf *outputMotion, CUMemBuf *outputSad,
+    int finalBase, int blockCount, int outOffset,
     int referenceDirection, int refs, cudaStream_t stream);
 RGY_ERR launchNVEncDegrainAddChromaSad(
     const RGYFrameInfo &curU, const RGYFrameInfo &curV,
@@ -2789,9 +2783,9 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
         return RGY_ERR_UNSUPPORTED;
     }
     auto &ws = m_analysis.motionSearchWorkspace;
-    if (!ws.level0.vectors || !ws.level0.vectorsPrev || !ws.level0.vectorsFinal || !ws.level0.sads
-        || !ws.level1.vectors || !ws.level1.vectorsPrev || !ws.level1.vectorsFinal || !ws.level1.sads
-        || !ws.frameAverageMV || !m_analysis.mv || !m_analysis.sad) {
+    if (!ws.level0.vectors || !ws.level0.vectorsPrev || !ws.level0.vectorsFinal
+        || !ws.level1.vectors || !ws.level1.vectorsPrev || !ws.level1.vectorsFinal
+        || !m_analysis.mv || !m_analysis.sad) {
         AddMessage(RGY_LOG_ERROR, _T("degrain motion search workspace is not ready.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
@@ -2832,10 +2826,8 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
     const bool profileEnabled = degrainMotionSearchProfileEnabled();
     const auto profileTotalStart = profileEnabled ? ProfileClock::now() : ProfileClock::time_point();
     double profileDownsampleMs = 0.0;
-    double profileInitConstVecMs = 0.0;
     double profileLevel1SeedMs = 0.0;
     double profileLevel1SearchMs = 0.0;
-    double profileLevel1ExportSadMs = 0.0;
     double profileInterpolateMs = 0.0;
     double profileLevel0SearchMs = 0.0;
     double profileLevel0ExportSadMs = 0.0;
@@ -2883,19 +2875,6 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to wait degrain motion search input dependency: %s.\n"), get_err_mes(err));
         return err;
-    }
-
-    RGYCudaEvent frameAverageMVEvent;
-    {
-        err = err_to_rgy(cudaMemsetAsync(ws.frameAverageMV->ptr, 0, ws.frameAverageMVBytes, stream));
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to clear degrain motion search frameAverageMV buffer: %s.\n"), get_err_mes(err));
-            return err;
-        }
-        err = degrainRecordEvent(stream, &frameAverageMVEvent);
-        if (err != RGY_ERR_NONE) {
-            return err;
-        }
     }
 
     std::array<RGYFrameInfo, RGY_DEGRAIN_MAX_LEVEL1_LUMA_FRAMES> level0Planes = {};
@@ -3039,57 +3018,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
         ws.subpelLevel1Bytes = 0;
     }
 
-    RGYCudaEvent initLevel1Event;
     auto profileStepStart = profileNow();
-    err = degrainWaitEvents(stream, { frameAverageMVEvent });
-    if (err == RGY_ERR_NONE) {
-        err = launchNVEncDegrainMotionSearchSeedAnchorVectors(
-            *ws.level1.vectors,
-            *ws.frameAverageMV,
-            0,
-            planeStride1,
-            refs,
-            prm->degrain.pel,
-            stream);
-    }
-    if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to initialize degrain motion search level1 const vectors: %s.\n"), get_err_mes(err));
-        return err;
-    }
-    err = degrainRecordEvent(stream, &initLevel1Event);
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-    err = profileFinishStep(_T("init const vec level1"), profileInitConstVecMs, profileStepStart, -1);
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-    RGYCudaEvent initLevel0Event;
-    profileStepStart = profileNow();
-    err = degrainWaitEvents(stream, { frameAverageMVEvent });
-    if (err == RGY_ERR_NONE) {
-        err = launchNVEncDegrainMotionSearchSeedAnchorVectors(
-            *ws.level0.vectors,
-            *ws.frameAverageMV,
-            0,
-            planeStride0,
-            refs,
-            prm->degrain.pel,
-            stream);
-    }
-    if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to initialize degrain motion search level0 const vectors: %s.\n"), get_err_mes(err));
-        return err;
-    }
-    err = degrainRecordEvent(stream, &initLevel0Event);
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-    err = profileFinishStep(_T("init const vec level0"), profileInitConstVecMs, profileStepStart, -1);
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-
     RGYCudaEvent previousEvent;
     for (int dir = 0; dir < refs; dir++) {
         const int planeBase1 = levelPlaneBase(dir, planeStride1);
@@ -3124,7 +3053,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
             }
         }
 
-        std::vector<RGYCudaEvent> seedLevel1Wait = { initLevel1Event };
+        std::vector<RGYCudaEvent> seedLevel1Wait;
         if (previousEvent.valid()) {
             seedLevel1Wait.push_back(previousEvent);
         }
@@ -3135,9 +3064,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
             err = launchNVEncDegrainMotionSearchSeedZeroVectors(
                 *ws.level1.vectors,
                 *ws.level1.vectorsPrev,
-                *ws.level1.sads,
                 planeBase1,
-                blockBase1,
                 blockCount1,
                 stream);
         }
@@ -3258,64 +3185,19 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
             return err;
         }
 
-        RGYCudaEvent exportLevel1Event;
-        profileStepStart = profileNow();
-        err = degrainWaitEvents(stream, { level1VectorReadyEvent });
-        if (err == RGY_ERR_NONE) {
-            err = launchNVEncDegrainMotionSearchExportSad(
-                *ws.level1.vectorsFinal,
-                *ws.level1.sads,
-                nullptr,
-                nullptr,
-                blockBase1,
-                blockBase1,
-                blockCount1,
-                0,
-                dir,
-                refs,
-                stream);
-        }
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to export degrain motion search level1 SAD: %s.\n"), get_err_mes(err));
-            return err;
-        }
-        err = degrainRecordEvent(stream, &exportLevel1Event);
-        if (err != RGY_ERR_NONE) {
-            return err;
-        }
-        err = profileFinishStep(_T("level1 export_sad"), profileLevel1ExportSadMs, profileStepStart, dir);
-        if (err != RGY_ERR_NONE) {
-            return err;
-        }
-
         const int planeBase0 = levelPlaneBase(dir, planeStride0);
         const int blockBase0 = blockPlaneBase(dir, blockCount0);
-        if (prm->degrain.globalMotion) {
-            // level1の平均ベクトルをlevel0のGLOBALアンカーに反映する
-            err = launchNVEncDegrainMotionSearchSeedGlobalFromCoarse(
-                *ws.level0.vectors,
-                *ws.level1.vectorsFinal,
-                planeBase0,
-                blockBase1,
-                blockCount1,
-                stream);
-            if (err != RGY_ERR_NONE) {
-                AddMessage(RGY_LOG_ERROR, _T("failed to seed degrain motion search global vector from coarse level: %s.\n"), get_err_mes(err));
-                return err;
-            }
-        }
         RGYCudaEvent interpolateEvent;
         profileStepStart = profileNow();
-        err = degrainWaitEvents(stream, { exportLevel1Event, initLevel0Event });
+        err = degrainWaitEvents(stream, { level1VectorReadyEvent });
         if (err == RGY_ERR_NONE) {
             err = launchNVEncDegrainMotionSearchExpandCoarseVectors(
                 *ws.level1.vectorsFinal,
                 *ws.level0.vectors,
                 *ws.level0.vectorsPrev,
-                *ws.level0.sads,
+                prm->degrain.globalMotion,
                 blockBase1,
                 planeBase0,
-                blockBase0,
                 blockCount1,
                 blockCount0,
                 m_analysis.layoutLevel1.blocksX,
@@ -3446,10 +3328,8 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
         if (err == RGY_ERR_NONE) {
             err = launchNVEncDegrainMotionSearchExportSad(
                 *ws.level0.vectorsFinal,
-                *ws.level0.sads,
                 m_analysis.mv.get(),
                 m_analysis.sad.get(),
-                blockBase0,
                 blockBase0,
                 blockCount0,
                 0,
@@ -3480,12 +3360,10 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, c
     if (profileEnabled) {
         const auto profileTotalMs = profileElapsedMs(profileTotalStart, ProfileClock::now());
         AddMessage(RGY_LOG_INFO,
-            _T("degrain motion search profile summary: downsample=%.3f ms, seed_anchor_vectors=%.3f ms, level1_seed=%.3f ms, level1_search=%.3f ms, level1_export_sad=%.3f ms, expand_coarse_vectors=%.3f ms, level0_search=%.3f ms, level0_export_sad=%.3f ms, total=%.3f ms.\n"),
+            _T("degrain motion search profile summary: downsample=%.3f ms, level1_seed=%.3f ms, level1_search=%.3f ms, expand_coarse_vectors=%.3f ms, level0_search=%.3f ms, level0_export_sad=%.3f ms, total=%.3f ms.\n"),
             profileDownsampleMs,
-            profileInitConstVecMs,
             profileLevel1SeedMs,
             profileLevel1SearchMs,
-            profileLevel1ExportSadMs,
             profileInterpolateMs,
             profileLevel0SearchMs,
             profileLevel0ExportSadMs,
@@ -4024,7 +3902,6 @@ RGY_ERR NVEncFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<NVEncFilt
         const size_t blockCount = layout.blockCount();
         const size_t vectorCount = (2 + blockCount) * planeCount;
         const size_t finalVectorCount = blockCount * planeCount;
-        const size_t sadCount = blockCount * planeCount;
         auto levelErr = allocBuffer(levelWorkspace.vectors, levelWorkspace.vectorsBytes,
             vectorCount * RGYDegrainMotionSearchWorkspace::VECTOR_BYTES, strsprintf(_T("motion search %s vectors workspace"), levelName).c_str());
         if (levelErr != RGY_ERR_NONE) return levelErr;
@@ -4034,8 +3911,7 @@ RGY_ERR NVEncFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<NVEncFilt
         levelErr = allocBuffer(levelWorkspace.vectorsFinal, levelWorkspace.vectorsFinalBytes,
             finalVectorCount * RGYDegrainMotionSearchWorkspace::VECTOR_BYTES, strsprintf(_T("motion search %s final vectors workspace"), levelName).c_str());
         if (levelErr != RGY_ERR_NONE) return levelErr;
-        return allocBuffer(levelWorkspace.sads, levelWorkspace.sadsBytes,
-            sadCount * RGYDegrainMotionSearchWorkspace::SAD_BYTES, strsprintf(_T("motion search %s sads workspace"), levelName).c_str());
+        return RGY_ERR_NONE;
     };
     err = allocLevelWorkspace(motionSearchWorkspace.level0, m_analysis.layout, _T("level0"));
     if (err != RGY_ERR_NONE) {
@@ -4049,13 +3925,6 @@ RGY_ERR NVEncFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<NVEncFilt
     } else {
         motionSearchWorkspace.level1.reset();
     }
-    const size_t motionSearchFrameAverageVectorCount = (size_t)m_analysis.layout.temporalDirections;
-    err = allocBuffer(motionSearchWorkspace.frameAverageMV, motionSearchWorkspace.frameAverageMVBytes,
-        motionSearchFrameAverageVectorCount * RGYDegrainMotionSearchWorkspace::FRAME_AVERAGE_MV_BYTES, _T("motion search frameAverageMV workspace"));
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-
     const int bitdepth = RGY_CSP_BIT_DEPTH[prm->frameOut.csp];
     const int pixelBytes = (bitdepth > 8) ? 2 : 1;
     if (degrainRequiresAnalysisLumaCache(prm->degrain)) {

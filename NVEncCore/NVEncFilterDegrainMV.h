@@ -457,66 +457,53 @@ struct RGYDegrainMotionSearchConfig {
 
 struct RGYDegrainMotionSearchLevelWorkspace {
     static constexpr size_t VECTOR_BYTES = sizeof(int16_t) * 2 + sizeof(uint32_t) * 2;
-    static constexpr size_t SAD_BYTES = sizeof(uint32_t);
 
     std::unique_ptr<CUMemBuf> vectors;
     std::unique_ptr<CUMemBuf> vectorsPrev;
     std::unique_ptr<CUMemBuf> vectorsFinal;
-    std::unique_ptr<CUMemBuf> sads;
     size_t vectorsBytes;
     size_t vectorsPrevBytes;
     size_t vectorsFinalBytes;
-    size_t sadsBytes;
 
     RGYDegrainMotionSearchLevelWorkspace() :
         vectors(),
         vectorsPrev(),
         vectorsFinal(),
-        sads(),
         vectorsBytes(0),
         vectorsPrevBytes(0),
-        vectorsFinalBytes(0),
-        sadsBytes(0) {
+        vectorsFinalBytes(0) {
     }
 
     void reset() {
         vectors.reset();
         vectorsPrev.reset();
         vectorsFinal.reset();
-        sads.reset();
         vectorsBytes = 0;
         vectorsPrevBytes = 0;
         vectorsFinalBytes = 0;
-        sadsBytes = 0;
     }
 };
 
 struct RGYDegrainMotionSearchWorkspace {
     static constexpr size_t VECTOR_BYTES = RGYDegrainMotionSearchLevelWorkspace::VECTOR_BYTES;
-    static constexpr size_t SAD_BYTES = RGYDegrainMotionSearchLevelWorkspace::SAD_BYTES;
-    static constexpr size_t FRAME_AVERAGE_MV_BYTES = sizeof(int32_t) * 2;
 
     RGYDegrainMotionSearchLevelWorkspace level0;
     RGYDegrainMotionSearchLevelWorkspace level1;
-    std::unique_ptr<CUMemBuf> frameAverageMV;
     // pel=2用: 4位相サブペルプレーン (整数/H/V/HV) を方向ごとに再利用するバッファ
     std::unique_ptr<CUMemBuf> subpelLevel0;
     std::unique_ptr<CUMemBuf> subpelLevel1;
     std::string buildOptionsLevel0;
     std::string buildOptionsLevel1;
-    size_t frameAverageMVBytes;
     size_t subpelLevel0Bytes;
     size_t subpelLevel1Bytes;
 
     RGYDegrainMotionSearchWorkspace() :
         level0(),
         level1(),
-        frameAverageMV(),
         subpelLevel0(),
         subpelLevel1(),
         buildOptionsLevel0(),
         buildOptionsLevel1(),
-        frameAverageMVBytes(0),
         subpelLevel0Bytes(0),
         subpelLevel1Bytes(0) {
     }
@@ -524,12 +511,10 @@ struct RGYDegrainMotionSearchWorkspace {
     void reset() {
         level0.reset();
         level1.reset();
-        frameAverageMV.reset();
         subpelLevel0.reset();
         subpelLevel1.reset();
         buildOptionsLevel0.clear();
         buildOptionsLevel1.clear();
-        frameAverageMVBytes = 0;
         subpelLevel0Bytes = 0;
         subpelLevel1Bytes = 0;
     }

@@ -73,39 +73,26 @@ RGY_ERR launchNVEncDegrainBuildSubpelPlanes(
     return launchNVEncDegrainBuildSubpelPlanesImpl(src, pitch, dst, planeStride, width, height, subpelInterp, stream);
 }
 
-RGY_ERR launchNVEncDegrainMotionSearchSeedAnchorVectors(
-    CUMemBuf& vectors, const CUMemBuf& frameAverageMV, const int frameAverageIndex, const int planeStride,
-    const int refs, const int pel, cudaStream_t stream) {
-    return launchNVEncDegrainMotionSearchSeedAnchorVectorsImpl(vectors, frameAverageMV, frameAverageIndex, planeStride, refs, pel, stream);
-}
-
-RGY_ERR launchNVEncDegrainMotionSearchSeedGlobalFromCoarse(
-    CUMemBuf& dstVectors, const CUMemBuf& srcVectorsFinal,
-    const int dstPlaneBase, const int srcFinalBase, const int srcBlockCount, cudaStream_t stream) {
-    return launchNVEncDegrainMotionSearchSeedGlobalFromCoarseImpl(
-        dstVectors, srcVectorsFinal, dstPlaneBase, srcFinalBase, srcBlockCount, stream);
-}
-
 RGY_ERR launchNVEncDegrainMotionSearchSeedZeroVectors(
-    CUMemBuf& vectors, CUMemBuf& vectorsPrev, CUMemBuf& sads,
-    const int planeBase, const int sadBase, const int blockCount, cudaStream_t stream) {
-    return launchNVEncDegrainMotionSearchSeedZeroVectorsImpl(vectors, vectorsPrev, sads, planeBase, sadBase, blockCount, stream);
+    CUMemBuf& vectors, CUMemBuf& vectorsPrev,
+    const int planeBase, const int blockCount, cudaStream_t stream) {
+    return launchNVEncDegrainMotionSearchSeedZeroVectorsImpl(vectors, vectorsPrev, planeBase, blockCount, stream);
 }
 
 RGY_ERR launchNVEncDegrainMotionSearchExpandCoarseVectors(
-    const CUMemBuf& srcVectorsFinal, CUMemBuf& dstVectors, CUMemBuf& dstVectorsPrev, CUMemBuf& dstSads,
-    const int srcFinalBase, const int dstPlaneBase, const int dstSadBase, const int srcBlockCount,
+    const CUMemBuf& srcVectorsFinal, CUMemBuf& dstVectors, CUMemBuf& dstVectorsPrev, bool seedGlobal,
+    const int srcFinalBase, const int dstPlaneBase, const int srcBlockCount,
     const int dstBlockCount, const int srcBlocksX, const int srcBlocksY, const int dstBlocksX, cudaStream_t stream) {
-    return launchNVEncDegrainMotionSearchExpandCoarseVectorsImpl(srcVectorsFinal, dstVectors, dstVectorsPrev, dstSads,
-        srcFinalBase, dstPlaneBase, dstSadBase, srcBlockCount, dstBlockCount, srcBlocksX, srcBlocksY, dstBlocksX, stream);
+    return launchNVEncDegrainMotionSearchExpandCoarseVectorsImpl(srcVectorsFinal, dstVectors, dstVectorsPrev, seedGlobal,
+        srcFinalBase, dstPlaneBase, srcBlockCount, dstBlockCount, srcBlocksX, srcBlocksY, dstBlocksX, stream);
 }
 
 RGY_ERR launchNVEncDegrainMotionSearchExportSad(
-    CUMemBuf& vectorsFinal, CUMemBuf& sadsInternal, CUMemBuf *outputMotion, CUMemBuf *outputSad,
-    const int finalBase, const int sadBase, const int blockCount, const int outOffset,
+    CUMemBuf& vectorsFinal, CUMemBuf *outputMotion, CUMemBuf *outputSad,
+    const int finalBase, const int blockCount, const int outOffset,
     const int referenceDirection, const int refs, cudaStream_t stream) {
-    return launchNVEncDegrainMotionSearchExportSadImpl(vectorsFinal, sadsInternal, outputMotion, outputSad,
-        finalBase, sadBase, blockCount, outOffset, referenceDirection, refs, stream);
+    return launchNVEncDegrainMotionSearchExportSadImpl(vectorsFinal, outputMotion, outputSad,
+        finalBase, blockCount, outOffset, referenceDirection, refs, stream);
 }
 
 RGY_ERR launchNVEncDegrainAddChromaSad(

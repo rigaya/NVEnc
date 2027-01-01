@@ -5200,32 +5200,11 @@ static RGY_ERR launchNVEncDegrainDebugImpl(
     return err_to_rgy(cudaGetLastError());
 }
 
-static __global__ void kernel_degrain_mv_seed_anchor_vectors_cuda(
-    RGYDegrainMotionSearchVector *vectors,
-    const int2 *frameAverageMV,
-    const int planeBase,
-    const int planeStride,
-    const int planeCount,
-    const int pel) {
-    const int plane = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (plane >= planeCount) {
-        return;
-    }
-    const int base = planeBase + plane * planeStride;
-    vectors[degrainMotionSearchVecZeroIndex(base)] = degrainMotionSearchMakeVector(0, 0, 0u, 0u);
-    const int2 frameAverageVec = frameAverageMV ? frameAverageMV[plane] : make_int2(0, 0);
-    vectors[degrainMotionSearchVecGlobalIndex(base)] = degrainMotionSearchMakeVector(
-        frameAverageVec.x * pel,
-        frameAverageVec.y * pel,
-        0u,
-        0u);
-}
-
 static constexpr int DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE = 256;
 
 // level1(coarse)の最終ベクトルの平均をlevel0のGLOBALアンカーに書き込む。
 // 平均はcoarse→fineのスケール(x2)を適用してlevel0の内部単位に揃える。
-static __global__ void kernel_degrain_mv_seed_global_from_coarse_cuda(
+static __device__ void degrain_seed_global_from_coarse(
     RGYDegrainMotionSearchVector *dstVectors,
     const RGYDegrainMotionSearchVector *srcVectorsFinal,
     const int dstPlaneBase,
@@ -5270,34 +5249,43 @@ static __global__ void kernel_degrain_mv_seed_global_from_coarse_cuda(
 static __global__ void kernel_degrain_mv_seed_zero_vectors_cuda(
     RGYDegrainMotionSearchVector *vectors,
     RGYDegrainMotionSearchVector *vectorsPrev,
-    uint32_t *sads,
     const int planeBase,
-    const int sadBase,
     const int blockCount) {
     const int block = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (block >= blockCount) {
         return;
     }
-    const auto zero = vectors[degrainMotionSearchVecZeroIndex(planeBase)];
+    const auto zero = degrainMotionSearchMakeVector(0, 0, 0u, 0u);
+    if (block == 0) {
+        vectors[degrainMotionSearchVecZeroIndex(planeBase)] = zero;
+        vectors[degrainMotionSearchVecGlobalIndex(planeBase)] = zero;
+    }
     vectors[degrainMotionSearchVecCurrentIndex(planeBase, blockCount, block)] = zero;
     vectorsPrev[degrainMotionSearchVecPrevIndex(planeBase, blockCount, block)] = zero;
-    sads[sadBase + block] = zero.sad_metric;
 }
 
 static __global__ void kernel_degrain_mv_expand_coarse_vectors_cuda(
     const RGYDegrainMotionSearchVector *srcVectorsFinal,
     RGYDegrainMotionSearchVector *dstVectors,
     RGYDegrainMotionSearchVector *dstVectorsPrev,
-    uint32_t *dstSads,
+    bool seedGlobal,
     const int srcFinalBase,
     const int dstPlaneBase,
-    const int dstSadBase,
     const int srcBlockCount,
     const int dstBlockCount,
     const int srcBlocksX,
     const int srcBlocksY,
     const int dstBlocksX) {
     const int block = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    // 最初のブロックでアンカーも初期化する。集計時は全スレッドが同期に参加する。
+    if (blockIdx.x == 0) {
+        if (threadIdx.x == 0) {
+            const auto zero = degrainMotionSearchMakeVector(0, 0, 0u, 0u);
+            dstVectors[degrainMotionSearchVecZeroIndex(dstPlaneBase)] = zero;
+            if (!seedGlobal) dstVectors[degrainMotionSearchVecGlobalIndex(dstPlaneBase)] = zero;
+        }
+        if (seedGlobal) degrain_seed_global_from_coarse(dstVectors, srcVectorsFinal, dstPlaneBase, srcFinalBase, srcBlockCount);
+    }
     if (block >= dstBlockCount) {
         return;
     }
@@ -5307,20 +5295,18 @@ static __global__ void kernel_degrain_mv_expand_coarse_vectors_cuda(
     const int srcY = min(dstY >> 1, srcBlocksY - 1);
     const int srcBlock = srcY * srcBlocksX + srcX;
     auto vec = srcVectorsFinal[degrainMotionSearchVecFinalIndex(srcFinalBase, srcBlockCount, srcBlock)];
+    vec.score_primary = vec.sad_metric;
     vec.pos_x <<= 1;
     vec.pos_y <<= 1;
     dstVectors[degrainMotionSearchVecCurrentIndex(dstPlaneBase, dstBlockCount, block)] = vec;
     dstVectorsPrev[degrainMotionSearchVecPrevIndex(dstPlaneBase, dstBlockCount, block)] = vec;
-    dstSads[dstSadBase + block] = vec.sad_metric;
 }
 
 static __global__ void kernel_degrain_mv_export_sad_cuda(
     RGYDegrainMotionSearchVector *vectorsFinal,
-    uint32_t *sadsInternal,
     RGYDegrainMV *outputMotion,
     RGYDegrainSAD *outputSad,
     const int finalBase,
-    const int sadBase,
     const int blockCount,
     const int outOffset,
     const int referenceDirection,
@@ -5332,11 +5318,6 @@ static __global__ void kernel_degrain_mv_export_sad_cuda(
 
     auto finalVector = vectorsFinal[degrainMotionSearchVecFinalIndex(finalBase, blockCount, block)];
     const uint32_t finalSad = finalVector.sad_metric;
-    finalVector.sad_metric = finalSad;
-    finalVector.score_primary = finalSad;
-    vectorsFinal[degrainMotionSearchVecFinalIndex(finalBase, blockCount, block)] = finalVector;
-    sadsInternal[sadBase + block] = finalSad;
-
     const int outputIndex = outOffset + degrainRefIndex(block, referenceDirection, refs);
     if (outputMotion) {
         RGYDegrainMV exportedMotion;
@@ -5428,68 +5409,44 @@ static RGY_ERR launchNVEncDegrainAddChromaSadImpl(
     return err_to_rgy(cudaGetLastError());
 }
 
-static RGY_ERR launchNVEncDegrainMotionSearchSeedAnchorVectorsImpl(
-    CUMemBuf &vectors, const CUMemBuf &frameAverageMV, const int planeBase, const int planeStride,
-    const int planeCount, const int pel, cudaStream_t stream) {
-    const int block = 64;
-    const int grid = divCeil(planeCount, block);
-    kernel_degrain_mv_seed_anchor_vectors_cuda<<<grid, block, 0, stream>>>(
-        reinterpret_cast<RGYDegrainMotionSearchVector *>(vectors.ptr),
-        reinterpret_cast<const int2 *>(frameAverageMV.ptr),
-        planeBase, planeStride, planeCount, pel);
-    return err_to_rgy(cudaGetLastError());
-}
-
-static RGY_ERR launchNVEncDegrainMotionSearchSeedGlobalFromCoarseImpl(
-    CUMemBuf &dstVectors, const CUMemBuf &srcVectorsFinal,
-    const int dstPlaneBase, const int srcFinalBase, const int srcBlockCount, cudaStream_t stream) {
-    kernel_degrain_mv_seed_global_from_coarse_cuda<<<1, DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE, 0, stream>>>(
-        reinterpret_cast<RGYDegrainMotionSearchVector *>(dstVectors.ptr),
-        reinterpret_cast<const RGYDegrainMotionSearchVector *>(srcVectorsFinal.ptr),
-        dstPlaneBase, srcFinalBase, srcBlockCount);
-    return err_to_rgy(cudaGetLastError());
-}
-
 static RGY_ERR launchNVEncDegrainMotionSearchSeedZeroVectorsImpl(
-    CUMemBuf &vectors, CUMemBuf &vectorsPrev, CUMemBuf &sads, const int planeBase,
-    const int sadBase, const int blockCount, cudaStream_t stream) {
+    CUMemBuf &vectors, CUMemBuf &vectorsPrev, const int planeBase,
+    const int blockCount, cudaStream_t stream) {
     const int block = 256;
     const int grid = divCeil(blockCount, block);
     kernel_degrain_mv_seed_zero_vectors_cuda<<<grid, block, 0, stream>>>(
         reinterpret_cast<RGYDegrainMotionSearchVector *>(vectors.ptr),
         reinterpret_cast<RGYDegrainMotionSearchVector *>(vectorsPrev.ptr),
-        reinterpret_cast<uint32_t *>(sads.ptr),
-        planeBase, sadBase, blockCount);
+        planeBase, blockCount);
     return err_to_rgy(cudaGetLastError());
 }
 
 static RGY_ERR launchNVEncDegrainMotionSearchExpandCoarseVectorsImpl(
-    const CUMemBuf &srcVectorsFinal, CUMemBuf &dstVectors, CUMemBuf &dstVectorsPrev, CUMemBuf &dstSads,
-    const int srcFinalBase, const int dstPlaneBase, const int dstSadBase, const int srcBlockCount,
+    const CUMemBuf &srcVectorsFinal, CUMemBuf &dstVectors, CUMemBuf &dstVectorsPrev, bool seedGlobal,
+    const int srcFinalBase, const int dstPlaneBase, const int srcBlockCount,
     const int dstBlockCount, const int srcBlocksX, const int srcBlocksY, const int dstBlocksX, cudaStream_t stream) {
-    const int block = 256;
+    const int block = DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE;
     const int grid = divCeil(dstBlockCount, block);
     kernel_degrain_mv_expand_coarse_vectors_cuda<<<grid, block, 0, stream>>>(
         reinterpret_cast<const RGYDegrainMotionSearchVector *>(srcVectorsFinal.ptr),
         reinterpret_cast<RGYDegrainMotionSearchVector *>(dstVectors.ptr),
         reinterpret_cast<RGYDegrainMotionSearchVector *>(dstVectorsPrev.ptr),
-        reinterpret_cast<uint32_t *>(dstSads.ptr),
-        srcFinalBase, dstPlaneBase, dstSadBase, srcBlockCount, dstBlockCount, srcBlocksX, srcBlocksY, dstBlocksX);
+        seedGlobal,
+        srcFinalBase, dstPlaneBase, srcBlockCount, dstBlockCount, srcBlocksX, srcBlocksY, dstBlocksX);
     return err_to_rgy(cudaGetLastError());
 }
 
 static RGY_ERR launchNVEncDegrainMotionSearchExportSadImpl(
-    CUMemBuf &vectorsFinal, CUMemBuf &sadsInternal, CUMemBuf *outputMotion, CUMemBuf *outputSad,
-    const int finalBase, const int sadBase, const int blockCount, const int outOffset,
+    CUMemBuf &vectorsFinal, CUMemBuf *outputMotion, CUMemBuf *outputSad,
+    const int finalBase, const int blockCount, const int outOffset,
     const int referenceDirection, const int refs, cudaStream_t stream) {
     const int block = 256;
     const int grid = divCeil(blockCount, block);
     kernel_degrain_mv_export_sad_cuda<<<grid, block, 0, stream>>>(
         reinterpret_cast<RGYDegrainMotionSearchVector *>(vectorsFinal.ptr),
-        reinterpret_cast<uint32_t *>(sadsInternal.ptr),
         outputMotion ? reinterpret_cast<RGYDegrainMV *>(outputMotion->ptr) : nullptr,
         outputSad ? reinterpret_cast<RGYDegrainSAD *>(outputSad->ptr) : nullptr,
-        finalBase, sadBase, blockCount, outOffset, referenceDirection, refs);
+        finalBase, blockCount, outOffset, referenceDirection, refs);
     return err_to_rgy(cudaGetLastError());
 }
 
