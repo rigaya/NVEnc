@@ -27,10 +27,12 @@
 // ------------------------------------------------------------------------------------------
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <thread>
 #include <tuple>
 #include "rgy_filter_crop_selftest_common.h"
 #include "rgy_simd.h"
@@ -310,6 +312,183 @@ static Result compareFrames(const HostFrame& expect, const HostFrame& actual, co
     return result;
 }
 
+// ---- 420⇔RGBの検査専用のCPU参照 ----
+// この組はconvert_cspに変換がないので、GPUの結果を確かめるためだけの参照をここに持つ。本番の変換には使わない。
+// 色差の補間/間引きはconvert_cspの420→444・444→420と同じ(crop後の範囲で端を複製、インタレはフィールド単位)。
+// ただしprogressiveのRGB→420は、GPUの実装に合わせて2x2の平均とする(444→420は左の列の縦2点平均)。
+// 行列変換はOpenCL版カーネル(rgy_filter.cl)の定数と演算順をfloatのまま写す。
+// 検査ではフィルタの既定値を使うので、BT.601のlimited rangeだけを持つ。
+
+static bool isRefYUV420(const RGY_CSP csp) {
+    return csp == RGY_CSP_NV12 || csp == RGY_CSP_P010 || csp == RGY_CSP_YV12
+        || (csp >= RGY_CSP_YV12_09 && csp <= RGY_CSP_YV12_16);
+}
+
+static const std::vector<std::pair<RGY_CSP, RGY_CSP>>& referencePairs() {
+    static const auto pairs = []() {
+        const RGY_CSP yuv[] = { RGY_CSP_NV12, RGY_CSP_P010,
+            RGY_CSP_YV12, RGY_CSP_YV12_09, RGY_CSP_YV12_10, RGY_CSP_YV12_12, RGY_CSP_YV12_14, RGY_CSP_YV12_16 };
+        // fp32は、GPUとCPUでfloatの丸めまで一致する保証がなく整数の差として分類できないので対象外。
+        const RGY_CSP rgbOut[] = { RGY_CSP_RGB, RGY_CSP_GBR, RGY_CSP_RGB_16, RGY_CSP_BGR_16, RGY_CSP_GBR_16, RGY_CSP_RGB32 };
+        const RGY_CSP rgbIn[] = { RGY_CSP_RGB, RGY_CSP_GBR, RGY_CSP_RGB_16, RGY_CSP_BGR_16, RGY_CSP_GBR_16,
+            RGY_CSP_RGB24, RGY_CSP_RGB32, RGY_CSP_BGR32 };
+        std::vector<std::pair<RGY_CSP, RGY_CSP>> list;
+        for (const auto from : yuv) {
+            for (const auto to : rgbOut) list.push_back({ from, to });
+        }
+        for (const auto from : rgbIn) {
+            for (const auto to : yuv) list.push_back({ from, to });
+        }
+        return list;
+    }();
+    return pairs;
+}
+
+static bool isReferencePair(const RGY_CSP from, const RGY_CSP to) {
+    const auto& pairs = referencePairs();
+    return std::find(pairs.begin(), pairs.end(), std::make_pair(from, to)) != pairs.end();
+}
+
+// 参照の値は書いたとおりの演算順で丸める必要がある。MSVCの/fp:fastは演算の並べ替えや積和への融合をするので止める。
+#if defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#pragma fp_contract(off)
+#endif
+
+// 大きい画像の参照は時間がかかるので、行を分けて並列に計算する。funcは互いに独立な行を処理すること。
+template<typename Func>
+static void parallelRows(const int rows, const int width, const Func& func) {
+    const int threads = (rows * width < 256 * 256) ? 1 : std::max(1, (int)std::min(8u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> workers;
+    for (int t = 1; t < threads; t++) {
+        workers.emplace_back([&func, rows, threads, t]() {
+            for (int y = t; y < rows; y += threads) func(y);
+        });
+    }
+    for (int y = 0; y < rows; y += threads) func(y);
+    for (auto& worker : workers) worker.join();
+}
+
+static float clampf(const float v, const float low, const float high) {
+    return std::min(std::max(v, low), high);
+}
+
+// RGBの成分番号(R,G,Bの順)に対応するLayout::compsの添字。planarは論理面の順なのでそのまま。
+static int rgbCompIndex(const RGY_CSP csp, const int channel) {
+    return csp == RGY_CSP_BGR32 ? 2 - channel : channel;
+}
+
+static void convertReference420ToRGB(const HostFrame& input, HostFrame& output, const sInputCrop& crop, const bool interlaced) {
+    const int width = output.info.width, height = output.info.height;
+    const int inDepth = RGY_CSP_BIT_DEPTH[input.info.csp];
+    const int outDepth = RGY_CSP_BIT_DEPTH[output.info.csp];
+    const auto& in = input.layout.comps;  // Y,U,V
+    const auto& out = output.layout.comps; // planarはR,G,B、packedはバイト順
+    const float yInv = 1.0f / (float)(219 << (inDepth - 8));
+    const float yOffsetInv = -(float)(16 << (inDepth - 8)) * yInv;
+    const float cInv = 1.0f / (float)(224 << (inDepth - 8));
+    const float cOffsetInv = -(float)(1 << (inDepth - 1)) * cInv;
+    const float rgbRange = (float)((1ll << outDepth) - 1);
+    const float rgbMax = (float)(1ll << outDepth) - 0.5f;
+    parallelRows(height, width, [&](const int y) {
+        // crop後の色差の行番号で考える。
+        int line = interlaced ? (y / 4) * 2 + (y & 1) : y / 2;
+        if (line >= height / 2) line = std::max(0, line - 2);
+        const int neighbor = interlaced ? line + ((y & 2) ? 2 : -2) : line + ((y & 1) ? 1 : -1);
+        const int other = neighbor >= 0 && neighbor < height / 2 ? neighbor : line;
+        const int weight = interlaced && ((y & 3) == 1 || (y & 3) == 2) ? 3 : 1; // otherの重み
+        const int shift = interlaced ? 3 : 2;
+        const auto vertical = [&](const Component& c, const int cx) {
+            const int cur = (int)input.read(c, (crop.e.left >> 1) + cx, (crop.e.up >> 1) + line);
+            const int oth = (int)input.read(c, (crop.e.left >> 1) + cx, (crop.e.up >> 1) + other);
+            return (cur * ((1 << shift) - weight) + oth * weight + (1 << (shift - 1))) >> shift;
+        };
+        for (int x = 0; x < width; x++) {
+            const int cx = x >> 1;
+            int chroma[2];
+            for (int i = 0; i < 2; i++) {
+                chroma[i] = vertical(in[1 + i], cx);
+                if (x & 1) { // 奇数列は右隣との丸め平均。右端は複製する。
+                    chroma[i] = (chroma[i] + vertical(in[1 + i], std::min(cx + 1, width / 2 - 1)) + 1) >> 1;
+                }
+            }
+            const float yf = clampf((float)input.read(in[0], crop.e.left + x, crop.e.up + y) * yInv + yOffsetInv, 0.0f, 1.0f);
+            const float uf = clampf((float)chroma[0] * cInv + cOffsetInv, -0.5f, 0.5f);
+            const float vf = clampf((float)chroma[1] * cInv + cOffsetInv, -0.5f, 0.5f);
+            const float rgb[3] = {
+                1.0f * yf + 0.0f * uf + 1.402f * vf,
+                1.0f * yf + -0.344136286f * uf + -0.714136286f * vf,
+                1.0f * yf + 1.772f * uf + 0.0f * vf
+            };
+            for (int i = 0; i < 3; i++) {
+                output.write(out[rgbCompIndex(output.info.csp, i)], x, y, (uint32_t)clampf(rgb[i] * rgbRange + 0.5f, 0.0f, rgbMax));
+            }
+            if (output.info.csp == RGY_CSP_RGB32) {
+                output.write(out[3], x, y, 255); // 入力にアルファがないので比較には使われない。
+            }
+        }
+    });
+}
+
+static void convertReferenceRGBTo420(const HostFrame& input, HostFrame& output, const sInputCrop& crop, const bool interlaced) {
+    const int width = output.info.width, height = output.info.height;
+    const int inDepth = RGY_CSP_BIT_DEPTH[input.info.csp];
+    const int outDepth = RGY_CSP_BIT_DEPTH[output.info.csp];
+    const auto& in = input.layout.comps;
+    const auto& out = output.layout.comps; // Y,U,V
+    const float rgbInv = 1.0f / (float)((1ll << inDepth) - 1);
+    const float outMax = (float)(1ll << outDepth) - 0.5f;
+    const float yRange = (float)(219 << (outDepth - 8));
+    const float yOffset = (float)(16 << (outDepth - 8));
+    const float cRange = (float)(224 << (outDepth - 8));
+    const float cOffset = (float)(1 << (outDepth - 1));
+    const auto toYUV = [&](const int x, const int y) {
+        float rgb[3];
+        for (int i = 0; i < 3; i++) {
+            const uint32_t v = input.read(in[rgbCompIndex(input.info.csp, i)], crop.e.left + x, crop.e.up + y);
+            rgb[i] = clampf((float)v * rgbInv, 0.0f, 1.0f);
+        }
+        return std::array<float, 3>{
+            0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2],
+            -0.168735892f * rgb[0] + -0.331264108f * rgb[1] + 0.5f * rgb[2],
+            0.5f * rgb[0] + -0.418687589f * rgb[1] + -0.081312411f * rgb[2]
+        };
+    };
+    parallelRows(height, width, [&](const int y) {
+        for (int x = 0; x < width; x++) {
+            const float v = toYUV(x, y)[0] * yRange + yOffset + 0.5f;
+            output.write(out[0], x, y, (uint32_t)clampf(v, 0.0f, outMax));
+        }
+    });
+    parallelRows(height / 2, width, [&](const int cy) {
+        for (int cx = 0; cx < width / 2; cx++) {
+            float chroma[2];
+            if (interlaced) {
+                // 同じフィールドの2行(左の列)を、上フィールドは3:1、下フィールドは1:3で混ぜる。
+                const int first = (cy >> 1) * 4 + (cy & 1);
+                const int second = first + 2 < height ? first + 2 : first;
+                const float weight = (cy & 1) ? 1.0f : 3.0f;
+                const auto a = toYUV(cx * 2, first);
+                const auto b = toYUV(cx * 2, second);
+                for (int i = 0; i < 2; i++) chroma[i] = (a[1 + i] * weight + b[1 + i] * (4.0f - weight)) * 0.25f;
+            } else {
+                const auto p00 = toYUV(cx * 2 + 0, cy * 2 + 0);
+                const auto p01 = toYUV(cx * 2 + 1, cy * 2 + 0);
+                const auto p10 = toYUV(cx * 2 + 0, cy * 2 + 1);
+                const auto p11 = toYUV(cx * 2 + 1, cy * 2 + 1);
+                for (int i = 0; i < 2; i++) chroma[i] = (p00[1 + i] + p01[1 + i] + p10[1 + i] + p11[1 + i]) * 0.25f;
+            }
+            for (int i = 0; i < 2; i++) {
+                output.write(out[1 + i], cx, cy, (uint32_t)clampf(chroma[i] * cRange + cOffset + 0.5f, 0.0f, outMax));
+            }
+        }
+    });
+}
+
+#if defined(_MSC_VER)
+#pragma float_control(pop)
+#endif
+
 static const TCHAR *MEM_NAMES[] = { _T("buf>buf"), _T("img>buf"), _T("buf>img"), _T("img>img") };
 
 struct ConvCase {
@@ -504,8 +683,10 @@ private:
     }
 
     Result compareRun(const ConvCase& c, tstring& mes, tstring& overrunCpu, tstring& overrunGpu) {
-        const auto conv = get_convert_csp_func(c.from, c.to, false, m_prm.simd);
-        if (!conv || !conv->func[c.interlace]) return Result::UNSUP_CPU;
+        // 420⇔RGBはconvert_cspにないので、検査専用の参照を使う。
+        const bool useRef = isReferencePair(c.from, c.to);
+        const auto conv = useRef ? nullptr : get_convert_csp_func(c.from, c.to, false, m_prm.simd);
+        if (!useRef && (!conv || !conv->func[c.interlace])) return Result::UNSUP_CPU;
 
         // imageはpacked形式に対応していない。
         if ((imageInput(c.mem) && !m_backend.imageSupported(c.from)) || (imageOutput(c.mem) && !m_backend.imageSupported(c.to))) {
@@ -529,24 +710,32 @@ private:
             return Result::ERR;
         }
 
-        // CPU側はスレッド分割せずに直接呼ぶ(分割の正しさは--check-cspで検査する)。
-        void *dst[RGY_MAX_PLANES] = {};
-        void *src[RGY_MAX_PLANES] = {};
-        planePointers(input, src, isGBR(c.from));
-        planePointers(cpuOut, dst, isGBR(c.to));
-        int crop[4] = { c.crop.e.left, c.crop.e.up, c.crop.e.right, c.crop.e.bottom };
-        conv->func[c.interlace](dst, (const void **)src, c.size.width,
-            input.info.pitch[0], getPlane(&input.info, RGY_PLANE_C).pitch[0],
-            cpuOut.info.pitch[0], getPlane(&cpuOut.info, RGY_PLANE_C).pitch[0],
-            c.size.height, outHeight, 0, 1, crop);
-        // パイプラインのRGYConvertCSP::runと同じ条件・面のオフセットでアルファを写す。
-        if (const auto alpha = get_copy_alpha_func(c.from, c.to); alpha) {
-            const int dstPlaneOffset = RGY_CSP_PLANES[c.to] - 1;
-            const int srcPlaneOffset = RGY_CSP_PLANES[c.from] - 1;
-            alpha(dst + dstPlaneOffset, (const void **)src + srcPlaneOffset, c.size.width,
+        if (useRef) {
+            if (isRefYUV420(c.from)) {
+                convertReference420ToRGB(input, cpuOut, c.crop, c.interlace != 0);
+            } else {
+                convertReferenceRGBTo420(input, cpuOut, c.crop, c.interlace != 0);
+            }
+        } else {
+            // CPU側はスレッド分割せずに直接呼ぶ(分割の正しさは--check-cspで検査する)。
+            void *dst[RGY_MAX_PLANES] = {};
+            void *src[RGY_MAX_PLANES] = {};
+            planePointers(input, src, isGBR(c.from));
+            planePointers(cpuOut, dst, isGBR(c.to));
+            int crop[4] = { c.crop.e.left, c.crop.e.up, c.crop.e.right, c.crop.e.bottom };
+            conv->func[c.interlace](dst, (const void **)src, c.size.width,
                 input.info.pitch[0], getPlane(&input.info, RGY_PLANE_C).pitch[0],
                 cpuOut.info.pitch[0], getPlane(&cpuOut.info, RGY_PLANE_C).pitch[0],
                 c.size.height, outHeight, 0, 1, crop);
+            // パイプラインのRGYConvertCSP::runと同じ条件・面のオフセットでアルファを写す。
+            if (const auto alpha = get_copy_alpha_func(c.from, c.to); alpha) {
+                const int dstPlaneOffset = RGY_CSP_PLANES[c.to] - 1;
+                const int srcPlaneOffset = RGY_CSP_PLANES[c.from] - 1;
+                alpha(dst + dstPlaneOffset, (const void **)src + srcPlaneOffset, c.size.width,
+                    input.info.pitch[0], getPlane(&input.info, RGY_PLANE_C).pitch[0],
+                    cpuOut.info.pitch[0], getPlane(&cpuOut.info, RGY_PLANE_C).pitch[0],
+                    c.size.height, outHeight, 0, 1, crop);
+            }
         }
         cpuOut.checkGuard(overrunCpu);
 
@@ -572,7 +761,7 @@ private:
             || (RGY_CSP_CHROMA_FORMAT[c.from] == RGY_CHROMAFMT_RGB_PACKED && !isPackedRGB24(c.from));
         const auto result = compareFrames(cpuOut, gpuOut, srcHasAlpha, mes);
         if (result != Result::OK || m_prm.verbose) {
-            mes = strsprintf(_T(" (CPU=%s)"), get_simd_str(conv->simd)) + mes;
+            mes = strsprintf(_T(" (CPU=%s)"), useRef ? _T("REF") : get_simd_str(conv->simd)) + mes;
         }
         return result;
     }
@@ -750,6 +939,9 @@ int run(const tstring& options, CropCspBackend& backend) {
         if (!list[i].uv_only && std::find(pairs.begin(), pairs.end(), pair) == pairs.end()) {
             pairs.push_back(pair);
         }
+    }
+    for (const auto& pair : referencePairs()) {
+        if (std::find(pairs.begin(), pairs.end(), pair) == pairs.end()) pairs.push_back(pair);
     }
     // size/cropを指定した場合は、指定しない側を一覧すべてと組み合わせる。mem/interlaceの指定は組を絞る。
     std::vector<Pass> passes;
