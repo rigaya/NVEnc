@@ -834,6 +834,16 @@ protected:
     std::array<std::unique_ptr<CUMemBuf>, 4> m_switchFlagWork;
     RGYCudaEvent m_switchFlagWorkEvent;
     std::unique_ptr<CUMemBuf> m_containsCombeCount;
+    struct KfmMaskPrefetch {
+        KfmCleanSuperMode mode = KFM_CLEAN_SUPER_24;
+        int index = -1;
+        int start60 = -1;
+        std::shared_ptr<CUFrameBuf> flag, contains;
+        RGYCudaEvent ready;
+        KfmContainsCombeReadback readback;
+    };
+    std::deque<KfmMaskPrefetch> m_maskPrefetch;
+    void clearMaskPrefetch();
     std::vector<std::shared_ptr<uint32_t>> m_containsCombeReadbackPool;
     FILE *m_fpResult;
     FILE *m_fpFMCount;

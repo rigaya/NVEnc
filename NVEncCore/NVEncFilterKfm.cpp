@@ -1361,6 +1361,7 @@ RGY_ERR NVEncFilterKfm::initAnalyzer(const NVEncFilterParamKfm& prm) {
     m_nextTelecine24Pts = 0;
     m_telecine24OutputDurations.clear();
     m_telecineSuperBufferIndex = 0;
+    clearMaskPrefetch();
     m_cleanSuperCache.clear();
     m_cleanSuperCacheGeneration = 0;
     m_maskBranchBufferIndex = 0;
@@ -5145,6 +5146,14 @@ RGY_ERR NVEncFilterKfm::ensureMaskBranchFrames(RGYFrameInfo **ppSwitchFlagFrame,
     return RGY_ERR_NONE;
 }
 
+void NVEncFilterKfm::clearMaskPrefetch() {
+    // リセットでホスト側の読み戻し先が再利用される前に転送を完了させる。
+    for (auto& entry : m_maskPrefetch) {
+        resolveContainsCombeCount(entry.readback, nullptr);
+    }
+    m_maskPrefetch.clear();
+}
+
 RGY_ERR NVEncFilterKfm::resolveContainsCombeCount(KfmContainsCombeReadback& readback, uint32_t *containsCombeCount) {
     KfmProfileScope profile(m_kfmProfile, m_kfmProfile.containsCombeWait);
     if (!readback.submitted) {
@@ -5175,7 +5184,7 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
     const RGYFrameInfo *pTelecineSuperPrevFrame, const RGYFrameInfo *pTelecineSuperFrame, const RGYFrameInfo *pTelecineSuperNextFrame,
     const char *switchFlagStage, const char *containsCombeStage, const char *combeMaskStage, bool generateCombeMask,
     cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event, KfmContainsCombeReadback *containsCombeReadback) {
-    if (!pSwitchFlagFrame || !pContainsCombeFrame || !pCombeMaskFrame
+    if (!pSwitchFlagFrame || !pContainsCombeFrame || (generateCombeMask && !pCombeMaskFrame)
         || !pTelecineSuperPrevFrame || !pTelecineSuperFrame || !pTelecineSuperNextFrame) {
         return RGY_ERR_INVALID_CALL;
     }
@@ -7848,6 +7857,78 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
         const int rawAvailableN60 = drain
             ? m_cachedSourceFrames * 2
             : std::min(m_cachedSourceFrames * 2, static_cast<int>(m_analyzerOutputResults.size()) * 10);
+        const auto findPrefetch = [&](KfmCleanSuperMode mode, int index) {
+            return std::find_if(m_maskPrefetch.begin(), m_maskPrefetch.end(), [=](const KfmMaskPrefetch& entry) {
+                return entry.mode == mode && entry.index == index;
+            });
+        };
+        const auto prefetchMasks = [&]() -> RGY_ERR {
+            if (!kfmUseLazyCombeMask() || !kfmUseCleanSuperCache() || branchNrEnabled(*prm)
+                || prm->kfm.debugStage != VppKfmDebugStage::None || m_fpFrameInfo || !m_stageDumpDir.empty()
+                || (!switchSingleFrameDurationEnabled() && !(kfmDeint60BranchEnabled() && m_deint60Rtgmc))) {
+                return RGY_ERR_NONE;
+            }
+            while (!m_maskPrefetch.empty() && m_maskPrefetch.front().start60 < m_nextSwitchN60) {
+                auto err = resolveContainsCombeCount(m_maskPrefetch.front().readback, nullptr);
+                if (err != RGY_ERR_NONE) return err;
+                m_maskPrefetch.pop_front();
+            }
+            // 1件あたり前後を含む3枚を参照する。通常のキャッシュを追い出さない範囲で先行投入する。
+            int scan = m_nextSwitchN60;
+            const int analyzed = (int)m_analyzerOutputResults.size() * 4;
+            for (int step = 0; step < 32 && m_maskPrefetch.size() < KFM_CLEAN_SUPER_CACHE_SIZE / 3; step++) {
+                if (prm->kfm.rff && !(scan & 1) && isRffProgressiveSource(scan / 2, drain)) {
+                    scan += 2;
+                    continue;
+                }
+                KfmSwitchTiming timing;
+                if (!deriveSwitchTimingAt(timing, scan, rawAvailableN60)) break;
+                scan = timing.start60 + std::max(1, timing.duration60);
+                const bool film = timing.baseType == KFM_FRAME_24;
+                if (!film && timing.baseType != KFM_FRAME_30) continue;
+                const auto mode = film ? KFM_CLEAN_SUPER_24 : KFM_CLEAN_SUPER_30;
+                const int index = film ? timing.frame24Index : timing.sourceIndex;
+                if (index < 0 || (film && index + 1 >= analyzed)) break;
+                if (findPrefetch(mode, index) != m_maskPrefetch.end()) continue;
+                auto info = prm->frameOut;
+                info.width >>= 1;
+                info.height >>= 2;
+                RGYFrameInfo *super[3] = {};
+                std::vector<RGYCudaEvent> waits;
+                for (int i = 0; i < 3; i++) {
+                    RGYCudaEvent ready;
+                    auto err = getCachedCleanSuper(mode, std::max(0, index + i - 1), &info, &super[i],
+                        i == 0 || drain, stream, {}, &ready);
+                    if (err == RGY_ERR_MORE_DATA) return RGY_ERR_NONE;
+                    if (err != RGY_ERR_NONE) return err;
+                    if (ready.valid()) waits.push_back(ready);
+                }
+                KfmMaskPrefetch entry;
+                entry.start60 = timing.start60;
+                entry.index = index;
+                entry.mode = mode;
+                info.width = (info.width >> 2) + 8;
+                info.height = (info.height >> 1) + 4;
+                info.csp = RGY_CSP_Y8;
+                info.bitdepth = 8;
+                entry.flag = acquireKfmFrame(info, _T("切替フラグ先読み"));
+                info.width = 4;
+                info.height = 1;
+                entry.contains = acquireKfmFrame(info, _T("コーム判定先読み"));
+                if (!entry.flag || !entry.contains) return RGY_ERR_MEMORY_ALLOC;
+                auto err = renderMaskBranch(&entry.flag->frame, &entry.contains->frame, nullptr,
+                    super[0], super[1], super[2], "switch-flag-min", "contains-combe", "combe-mask-min",
+                    false, stream, waits, &entry.ready, &entry.readback);
+                if (err != RGY_ERR_NONE) {
+                    resolveContainsCombeCount(entry.readback, nullptr);
+                    return err;
+                }
+                m_maskPrefetch.push_back(std::move(entry));
+            }
+            return RGY_ERR_NONE;
+        };
+        sts = prefetchMasks();
+        if (sts != RGY_ERR_NONE) return sts;
         const int vfrTailHold60 = switchSingleFrameDurationEnabled() ? 8 : 4;
         const int availableN60 = drain ? rawAvailableN60 : std::max(0, rawAvailableN60 - vfrTailHold60);
         const int vfrOutputDelay = switchSingleFrameDurationEnabled() ? 1 : 0;
@@ -8075,11 +8156,22 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     || prm->kfm.debugStage == VppKfmDebugStage::CombeMask
                     || m_fpFrameInfo != nullptr
                     || stageDumpRequested(maskDumpFrameIndex);
-                sts = renderMaskBranch(switchFlag, containsCombe, combeMask, superPrev24, super24, superNext24,
-                    "switch-flag-min", "contains-combe", "combe-mask-min", fullCombeMaskGenerated, stream, maskWaitEvents, &maskEvent,
-                    needsContainsCombeCount ? &containsCombeReadback : nullptr);
-                if (sts != RGY_ERR_NONE) {
-                    return sts;
+                KfmMaskPrefetch prefetched;
+                auto pendingMask = findPrefetch(KFM_CLEAN_SUPER_24, outputTiming.frame24Index);
+                if (!fullCombeMaskGenerated && needsContainsCombeCount && pendingMask != m_maskPrefetch.end()) {
+                    prefetched = std::move(*pendingMask);
+                    m_maskPrefetch.erase(pendingMask);
+                    switchFlag = &prefetched.flag->frame;
+                    containsCombe = &prefetched.contains->frame;
+                    maskEvent = prefetched.ready;
+                    containsCombeReadback = std::move(prefetched.readback);
+                } else {
+                    sts = renderMaskBranch(switchFlag, containsCombe, combeMask, superPrev24, super24, superNext24,
+                        "switch-flag-min", "contains-combe", "combe-mask-min", fullCombeMaskGenerated, stream, maskWaitEvents, &maskEvent,
+                        needsContainsCombeCount ? &containsCombeReadback : nullptr);
+                    if (sts != RGY_ERR_NONE) {
+                        return sts;
+                    }
                 }
                 if (fullCombeMaskGenerated && maskEvent.valid()) {
                     removeWaitEvents.push_back(maskEvent);
@@ -8466,11 +8558,22 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     bool fullCombeMaskGenerated = !kfmUseLazyCombeMask()
                         || m_fpFrameInfo != nullptr
                         || stageDumpRequested(maskDumpFrameIndex);
-                    sts = renderMaskBranch(switchFlag, containsCombe, combeMask, superPrev30, super30, superNext30,
-                        "switch-flag30-min", "contains-combe30", "combe-mask30-min", fullCombeMaskGenerated, stream, maskWaitEvents, &maskEvent,
-                        needsContainsCombeCount ? &containsCombeReadback : nullptr);
-                    if (sts != RGY_ERR_NONE) {
-                        return sts;
+                    KfmMaskPrefetch prefetched;
+                    auto pendingMask = findPrefetch(KFM_CLEAN_SUPER_30, outputTiming.sourceIndex);
+                    if (!fullCombeMaskGenerated && needsContainsCombeCount && pendingMask != m_maskPrefetch.end()) {
+                        prefetched = std::move(*pendingMask);
+                        m_maskPrefetch.erase(pendingMask);
+                        switchFlag = &prefetched.flag->frame;
+                        containsCombe = &prefetched.contains->frame;
+                        maskEvent = prefetched.ready;
+                        containsCombeReadback = std::move(prefetched.readback);
+                    } else {
+                        sts = renderMaskBranch(switchFlag, containsCombe, combeMask, superPrev30, super30, superNext30,
+                            "switch-flag30-min", "contains-combe30", "combe-mask30-min", fullCombeMaskGenerated, stream, maskWaitEvents, &maskEvent,
+                            needsContainsCombeCount ? &containsCombeReadback : nullptr);
+                        if (sts != RGY_ERR_NONE) {
+                            return sts;
+                        }
                     }
                     if (fullCombeMaskGenerated && maskEvent.valid()) {
                         copyWaitEvents.push_back(maskEvent);
@@ -9470,6 +9573,7 @@ void NVEncFilterKfm::close() {
     m_before60Lane.init(this, nullptr, "before60", _T("before60"), false);
     m_after60Lane.init(this, nullptr, "after60", _T("after60"), false);
     m_ucfNoiseCache.clear();
+    clearMaskPrefetch();
     m_cleanSuperCache.clear();
     m_cleanSuperCacheGeneration = 0;
     if (m_kfmFramePool) {
