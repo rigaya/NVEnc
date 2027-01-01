@@ -55,12 +55,7 @@ static constexpr float BM3D_DCT_NORM_2D = 0.125f;
 static constexpr float BM3D_DCT_SQRT2 = 1.4142135623730950488016887242097f;
 static constexpr float BM3D_HAAR_INV_SQRT2 = 0.70710678118654752440084436210485f;
 
-__device__ __constant__ float c_bm3dKaiser[4][4] = {
-    { 0.1924f, 0.2989f, 0.3846f, 0.4325f },
-    { 0.2989f, 0.4642f, 0.5974f, 0.6717f },
-    { 0.3846f, 0.5974f, 0.7688f, 0.8644f },
-    { 0.4325f, 0.6717f, 0.8644f, 0.9718f }
-};
+__device__ __constant__ float c_bm3dKaiser[4] = { 0.43863424f, 0.68132224f, 0.87681241f, 0.98579917f };
 
 template<typename Type>
 __device__ __forceinline__ float bm3dReadPixel(const uint8_t *src, int pitch, int x, int y, int width, int height) {
@@ -488,7 +483,7 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
     // Kaiser窓は上下左右と転置で対称。列ごとの重みは4個で足りる。
     float window[4];
 #pragma unroll
-    for (int i = 0; i < 4; i++) window[i] = wx * c_bm3dKaiser[min(line, 7 - line)][i];
+    for (int i = 0; i < 4; i++) window[i] = wx * (c_bm3dKaiser[min(line, 7 - line)] * c_bm3dKaiser[i]);
 
     for (int offset = 0; offset < count; offset += 8) {
         float *tile = stack + (offset % 16) * 64;
@@ -543,16 +538,21 @@ __device__ __forceinline__ float bm3dWeight(const float *map, int pitch, int wid
     }
     __syncthreads();
     const int x = threadIdx.x, y = threadIdx.y;
-    // 左上座標に7を足して保存したため、画素に寄与する8×8個の重みは(x,y)から始まる。
+    // 散布時と同じ1次元の窓を使い、左右対称な係数を共有して横・縦の順に畳み込む。
+    __shared__ float horizontal[15][32];
+    for (int j = y; j < 15; j += 8) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            sum += c_bm3dKaiser[i] * (tile[j][x + i] + tile[j][x + 7 - i]);
+        }
+        horizontal[j][x] = sum;
+    }
+    __syncthreads();
     float weight = 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-        const float *a = tile[y + i] + x;
-        const float *b = tile[y + 7 - i] + x;
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            weight += c_bm3dKaiser[i][j] * ((a[j] + b[j]) + (a[7 - j] + b[7 - j]));
-        }
+        weight += c_bm3dKaiser[i] * (horizontal[y + i][x] + horizontal[y + 7 - i][x]);
     }
     return weight;
 }
