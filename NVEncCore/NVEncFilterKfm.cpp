@@ -5267,75 +5267,93 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    sts = run_kfm_switch_flag_combe_min((uint8_t *)m_switchFlagWork[0]->ptr, combeYPitch,
-        (uint8_t *)m_switchFlagWork[1]->ptr, combeCPitch,
-        &superPrevY, &superY, &superNextY,
-        superPrevUV.ptr[0] ? &superPrevUV : nullptr,
-        superUV.ptr[0] ? &superUV : nullptr,
-        superNextUV.ptr[0] ? &superNextUV : nullptr,
-        superPrevV.ptr[0] ? &superPrevV : nullptr,
-        superV.ptr[0] ? &superV : nullptr,
-        superNextV.ptr[0] ? &superNextV : nullptr,
-        combeWidth, combeHeight,
-        combeCWidth, combeCHeight,
-        superUV.ptr[0] ? 1 : 0,
-        superInterleavedUV ? 1 : 0, stream);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_combe_min: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    sts = run_kfm_switch_flag_from_combe_min((uint8_t *)m_switchFlagWork[2]->ptr, flagPitch,
-        (uint8_t *)m_switchFlagWork[3]->ptr, flagPitch,
-        (const uint8_t *)m_switchFlagWork[0]->ptr, combeYPitch,
-        (const uint8_t *)m_switchFlagWork[1]->ptr, combeCPitch,
-        switchY.width, switchY.height,
-        innerWidth, innerHeight,
-        combeWidth, combeHeight,
-        combeCWidth, combeCHeight, stream);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_from_combe_min: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    // 中間処理とダンプ用のコピーは同じストリームで順に実行する。
-    const auto dumpPair = [&](int idx, const char *nameY, const char *nameC) {
-        auto err = dumpSwitchWorkFrame(nameY, m_switchFlagWork[idx], switchY.width, switchY.height, flagPitch);
-        if (err != RGY_ERR_NONE) return err;
-        return dumpSwitchWorkFrame(nameC, m_switchFlagWork[idx + 1], switchY.width, switchY.height, flagPitch);
-    };
-    sts = dumpPair(2, "switch-from-combe-y", "switch-from-combe-c");
-    if (sts != RGY_ERR_NONE) return sts;
-    for (int pass = 0; pass < 2; pass++) {
-        const int dst = pass * 2, src = 2 - dst;
-        sts = run_kfm_switch_flag_box3x3_min(
-            (uint8_t *)m_switchFlagWork[dst]->ptr, (uint8_t *)m_switchFlagWork[dst + 1]->ptr,
-            (const uint8_t *)m_switchFlagWork[src]->ptr, (const uint8_t *)m_switchFlagWork[src + 1]->ptr,
-            flagPitch, switchY.width, switchY.height, innerWidth, innerHeight, stream);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("KFM切替フラグの平滑化に失敗しました(段%d): %s。\n"), pass + 1, get_err_mes(sts));
-            return sts;
-        }
-        sts = pass == 0 ? dumpPair(dst, "switch-box1-y", "switch-box1-c") : dumpPair(dst, "switch-box2-y", "switch-box2-c");
-        if (sts != RGY_ERR_NONE) return sts;
-    }
     RGYCudaEvent switchEvent;
-    if (kfmUseFusedSwitchFlagBinaryExtend()) {
-        sts = run_kfm_switch_flag_binary_extend_hv_min(&switchY,
-            (const uint8_t *)m_switchFlagWork[2]->ptr, flagPitch,
-            (const uint8_t *)m_switchFlagWork[3]->ptr, flagPitch,
-            innerWidth, innerHeight,
-            KFM_SWITCH_FLAG_THRESH_Y, KFM_SWITCH_FLAG_THRESH_C, stream);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_binary_extend_hv_min: %s.\n"), get_err_mes(sts));
-            return sts;
-        }
+    if (!stageDumpRequested(maskDumpFrameIndex) && kfmUseFusedSwitchFlagBinaryExtend()) {
+        sts = run_kfm_switch_flag_from_super((uint8_t *)m_switchFlagWork[2]->ptr, flagPitch,
+            (uint8_t *)m_switchFlagWork[3]->ptr, flagPitch,
+            &superPrevY, &superY, &superNextY,
+            superPrevUV.ptr[0] ? &superPrevUV : nullptr,
+            superUV.ptr[0] ? &superUV : nullptr,
+            superNextUV.ptr[0] ? &superNextUV : nullptr,
+            superPrevV.ptr[0] ? &superPrevV : nullptr,
+            superV.ptr[0] ? &superV : nullptr,
+            superNextV.ptr[0] ? &superNextV : nullptr,
+            combeWidth, combeHeight,
+            combeCWidth, combeCHeight,
+            superUV.ptr[0] ? 1 : 0,
+            superInterleavedUV ? 1 : 0, &switchY, KFM_SWITCH_FLAG_THRESH_Y, KFM_SWITCH_FLAG_THRESH_C, stream);
+        if (sts != RGY_ERR_NONE) return sts;
         sts = kfmRecordEvent(stream, &switchEvent);
     } else {
-        sts = run_kfm_switch_flag_binary_min(&switchY,
-            (const uint8_t *)m_switchFlagWork[2]->ptr, flagPitch,
-            (const uint8_t *)m_switchFlagWork[3]->ptr, flagPitch,
-            innerWidth, innerHeight,
-            KFM_SWITCH_FLAG_THRESH_Y, KFM_SWITCH_FLAG_THRESH_C, stream);
+        sts = run_kfm_switch_flag_combe_min((uint8_t *)m_switchFlagWork[0]->ptr, combeYPitch,
+            (uint8_t *)m_switchFlagWork[1]->ptr, combeCPitch,
+            &superPrevY, &superY, &superNextY,
+            superPrevUV.ptr[0] ? &superPrevUV : nullptr,
+            superUV.ptr[0] ? &superUV : nullptr,
+            superNextUV.ptr[0] ? &superNextUV : nullptr,
+            superPrevV.ptr[0] ? &superPrevV : nullptr,
+            superV.ptr[0] ? &superV : nullptr,
+            superNextV.ptr[0] ? &superNextV : nullptr,
+            combeWidth, combeHeight,
+            combeCWidth, combeCHeight,
+            superUV.ptr[0] ? 1 : 0,
+            superInterleavedUV ? 1 : 0, stream);
         if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_combe_min: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
+        sts = run_kfm_switch_flag_from_combe_min((uint8_t *)m_switchFlagWork[2]->ptr, flagPitch,
+            (uint8_t *)m_switchFlagWork[3]->ptr, flagPitch,
+            (const uint8_t *)m_switchFlagWork[0]->ptr, combeYPitch,
+            (const uint8_t *)m_switchFlagWork[1]->ptr, combeCPitch,
+            switchY.width, switchY.height,
+            innerWidth, innerHeight,
+            combeWidth, combeHeight,
+            combeCWidth, combeCHeight, stream);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_from_combe_min: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
+        // 中間処理とダンプ用のコピーは同じストリームで順に実行する。
+        const auto dumpPair = [&](int idx, const char *nameY, const char *nameC) {
+            auto err = dumpSwitchWorkFrame(nameY, m_switchFlagWork[idx], switchY.width, switchY.height, flagPitch);
+            if (err != RGY_ERR_NONE) return err;
+            return dumpSwitchWorkFrame(nameC, m_switchFlagWork[idx + 1], switchY.width, switchY.height, flagPitch);
+        };
+        sts = dumpPair(2, "switch-from-combe-y", "switch-from-combe-c");
+        if (sts != RGY_ERR_NONE) return sts;
+        for (int pass = 0; pass < 2; pass++) {
+            const int dst = pass * 2, src = 2 - dst;
+            sts = run_kfm_switch_flag_box3x3_min(
+                (uint8_t *)m_switchFlagWork[dst]->ptr, (uint8_t *)m_switchFlagWork[dst + 1]->ptr,
+                (const uint8_t *)m_switchFlagWork[src]->ptr, (const uint8_t *)m_switchFlagWork[src + 1]->ptr,
+                flagPitch, switchY.width, switchY.height, innerWidth, innerHeight, stream);
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("KFM切替フラグの平滑化に失敗しました(段%d): %s。\n"), pass + 1, get_err_mes(sts));
+                return sts;
+            }
+            sts = pass == 0 ? dumpPair(dst, "switch-box1-y", "switch-box1-c") : dumpPair(dst, "switch-box2-y", "switch-box2-c");
+            if (sts != RGY_ERR_NONE) return sts;
+        }
+        if (kfmUseFusedSwitchFlagBinaryExtend()) {
+            sts = run_kfm_switch_flag_binary_extend_hv_min(&switchY,
+                (const uint8_t *)m_switchFlagWork[2]->ptr, flagPitch,
+                (const uint8_t *)m_switchFlagWork[3]->ptr, flagPitch,
+                innerWidth, innerHeight,
+                KFM_SWITCH_FLAG_THRESH_Y, KFM_SWITCH_FLAG_THRESH_C, stream);
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_binary_extend_hv_min: %s.\n"), get_err_mes(sts));
+                return sts;
+            }
+            sts = kfmRecordEvent(stream, &switchEvent);
+        } else {
+            sts = run_kfm_switch_flag_binary_min(&switchY,
+                (const uint8_t *)m_switchFlagWork[2]->ptr, flagPitch,
+                (const uint8_t *)m_switchFlagWork[3]->ptr, flagPitch,
+                innerWidth, innerHeight,
+                KFM_SWITCH_FLAG_THRESH_Y, KFM_SWITCH_FLAG_THRESH_C, stream);
+            }
+    if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_binary_min: %s.\n"), get_err_mes(sts));
             return sts;
         }

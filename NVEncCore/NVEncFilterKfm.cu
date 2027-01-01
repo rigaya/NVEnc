@@ -1267,6 +1267,119 @@ __global__ void kernel_kfm_patch_combe(
     kfm_store_pixel<Type>(dst, dstPitch, x, y, v);
 }
 
+__global__ void kernel_kfm_switch_flag_from_super(
+    uint8_t *dstY,
+    const int dstYPitch,
+    uint8_t *dstC,
+    const int dstCPitch,
+    const uint8_t *superPrevY,
+    const uint8_t *superY,
+    const uint8_t *superNextY,
+    const int superYPitch,
+    const uint8_t *superPrevUV,
+    const uint8_t *superUV,
+    const uint8_t *superNextUV,
+    const int superUVPitch,
+    const uint8_t *superPrevV,
+    const uint8_t *superV,
+    const uint8_t *superNextV,
+    const int superVPitch,
+    const int combeWidth,
+    const int combeHeight,
+    const int combeCWidth,
+    const int combeCHeight,
+    const int width, const int height,
+    const int hasUV,
+    const int interleavedUV) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+    const int ix = x - 4, iy = y - 2;
+    int sum = 0, cmax = 0;
+    if (ix > 0 && iy > 0 && ix < width - 8 && iy < height - 4) {
+        // 隣り合う4個の最大値を3×3の時間平均から直接求め、中間画像を省く。
+        int v[3][3];
+        #pragma unroll
+        for (int j = 0; j < 3; j++) {
+            const int row = min(2 * iy - 1 + j, combeHeight - 1) * superYPitch;
+            #pragma unroll
+            for (int i = 0; i < 3; i++) {
+                const int p = row + 2 * min(2 * ix - 1 + i, combeWidth - 1);
+                v[j][i] = kfm_temporal_avg3_cuda(superPrevY[p], superY[p], superNextY[p]);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 2; j++) {
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                sum += max(max(v[j][i], v[j][i+1]), max(v[j+1][i], v[j+1][i+1]));
+            }
+        }
+        if (hasUV && ix < combeCWidth && iy < combeCHeight) {
+            const int ux = interleavedUV ? ix * 4 : ix * 2;
+            const int pu = iy * superUVPitch + ux;
+            const int pv = iy * superVPitch + ux + interleavedUV;
+            cmax = max(kfm_temporal_avg3_cuda(superPrevUV[pu], superUV[pu], superNextUV[pu]),
+                kfm_temporal_avg3_cuda(superPrevV[pv], superV[pv], superNextV[pv]));
+        }
+    }
+    dstY[y * dstYPitch + x] = (sum + 2) >> 2;
+    dstC[y * dstCPitch + x] = cmax;
+}
+
+// 出力32×8に平滑化2段と右下方向の拡張に必要な周辺画素を加える。
+__global__ void kernel_kfm_switch_flag_box2(uint8_t *dst, int pitch, const uint8_t *srcY, const uint8_t *srcC,
+    int width, int height, int thY, int thC) {
+    constexpr int stride = 37, rows = 13;
+    __shared__ uint2 tile[2][stride * rows];
+    const int bx = blockIdx.x * 32, by = blockIdx.y * 8;
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    for (int p = tid; p < stride * rows; p += 256) {
+        const int x = bx + p % stride - 2, y = by + p / stride - 2;
+        const int idx = y * width + x;
+        tile[0][p] = x >= 0 && x < width && y >= 0 && y < height ? make_uint2(srcY[idx], srcC[idx]) : make_uint2(0, 0);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int pass = 0; pass < 2; pass++) {
+        const int w = 35 - pass * 2, h = 11 - pass * 2;
+        for (int i = tid; i < w * h; i += 256) {
+            const int u = i % w + 1 + pass, v = i / w + 1 + pass;
+            const int x = bx + u - 2, y = by + v - 2;
+            const int p = v * stride + u;
+            uint2 sum = make_uint2(0, 0);
+            #pragma unroll
+            for (int j = -1; j <= 1; j++) {
+                #pragma unroll
+                for (int k = -1; k <= 1; k++) {
+                    const auto val = tile[pass][p + j * stride + k];
+                    sum.x += val.x;
+                    sum.y += val.y;
+                }
+            }
+            tile[1-pass][p] = x >= 4 && x < width-4 && y >= 2 && y < height-2
+                ? make_uint2(min(sum.x >> 2, 255u), min(sum.y >> 2, 255u)) : make_uint2(0, 0);
+        }
+        __syncthreads();
+    }
+    const int x = bx + threadIdx.x, y = by + threadIdx.y;
+    if (x >= width || y >= height) return;
+    bool hit = false;
+    if (x >= 4 && x < width-4 && y >= 2 && y < height-2) {
+        const int p = (threadIdx.y + 2) * stride + threadIdx.x + 2;
+        #pragma unroll
+        for (int j = 0; j <= 1; j++) {
+            #pragma unroll
+            for (int i = 0; i <= 1; i++) {
+                const auto val = tile[0][p + (y == 2 && height > 5 ? 1 : y < height-3 ? j : 0) * stride
+                    + (x == 4 && width > 9 ? 1 : x < width-5 ? i : 0)];
+                hit |= (int)val.x >= thY || (int)val.y >= thC;
+            }
+        }
+    }
+    dst[y * pitch + x] = hit ? 128 : 0;
+}
+
 __global__ void kernel_kfm_switch_flag_combe_min(
     uint8_t *dstY,
     const int dstYPitch,
@@ -2003,6 +2116,34 @@ RGY_ERR run_kfm_patch_combe_plane(RGYFrameInfo *pOutputFrame,
                 pOutputFrame->width, pOutputFrame->height);
             return err_to_rgy(cudaGetLastError());
         });
+}
+
+RGY_ERR run_kfm_switch_flag_from_super(uint8_t *dstY, int dstYPitch, uint8_t *dstC, int dstCPitch,
+    const RGYFrameInfo *superPrevY, const RGYFrameInfo *superY, const RGYFrameInfo *superNextY,
+    const RGYFrameInfo *superPrevUV, const RGYFrameInfo *superUV, const RGYFrameInfo *superNextUV,
+    const RGYFrameInfo *superPrevV, const RGYFrameInfo *superV, const RGYFrameInfo *superNextV,
+    int combeWidth, int combeHeight, int combeCWidth, int combeCHeight,
+    int hasUV, int interleavedUV, RGYFrameInfo *dst, int thY, int thC, cudaStream_t stream) {
+    if (!dstY || !dstC || !superPrevY || !superY || !superNextY || !superPrevY->ptr[0] || !superY->ptr[0] || !superNextY->ptr[0]) {
+        return RGY_ERR_INVALID_CALL;
+    }
+    const dim3 block(32, 8);
+    const dim3 grid(divCeil(dst->width, (int)block.x), divCeil(dst->height, (int)block.y));
+    kernel_kfm_switch_flag_from_super<<<grid, block, 0, stream>>>(dstY, dstYPitch, dstC, dstCPitch,
+        (const uint8_t *)superPrevY->ptr[0], (const uint8_t *)superY->ptr[0], (const uint8_t *)superNextY->ptr[0], superY->pitch[0],
+        (const uint8_t *)(superPrevUV && superPrevUV->ptr[0] ? superPrevUV->ptr[0] : superPrevY->ptr[0]),
+        (const uint8_t *)(superUV && superUV->ptr[0] ? superUV->ptr[0] : superY->ptr[0]),
+        (const uint8_t *)(superNextUV && superNextUV->ptr[0] ? superNextUV->ptr[0] : superNextY->ptr[0]),
+        superUV && superUV->ptr[0] ? superUV->pitch[0] : superY->pitch[0],
+        (const uint8_t *)(superPrevV && superPrevV->ptr[0] ? superPrevV->ptr[0] : superPrevY->ptr[0]),
+        (const uint8_t *)(superV && superV->ptr[0] ? superV->ptr[0] : superY->ptr[0]),
+        (const uint8_t *)(superNextV && superNextV->ptr[0] ? superNextV->ptr[0] : superNextY->ptr[0]),
+        superV && superV->ptr[0] ? superV->pitch[0] : (superUV && superUV->ptr[0] ? superUV->pitch[0] : superY->pitch[0]),
+        combeWidth, combeHeight, combeCWidth, combeCHeight, dst->width, dst->height, hasUV, interleavedUV);
+    const auto err = cudaGetLastError();
+    if (err != cudaSuccess) return err_to_rgy(err);
+    kernel_kfm_switch_flag_box2<<<grid, block, 0, stream>>>(dst->ptr[0], dst->pitch[0], dstY, dstC, dst->width, dst->height, thY, thC);
+    return err_to_rgy(cudaGetLastError());
 }
 
 RGY_ERR run_kfm_switch_flag_combe_min(uint8_t *dstY, int dstYPitch, uint8_t *dstC, int dstCPitch,

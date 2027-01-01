@@ -125,6 +125,12 @@ RGY_ERR run_kfm_remove_combe_binomial_plane(RGYFrameInfo *pOutputFrame,
 RGY_ERR run_kfm_patch_combe_plane(RGYFrameInfo *pOutputFrame,
     const RGYFrameInfo *pBaseFrame, const RGYFrameInfo *pPatchFrame, const RGYFrameInfo *pMaskFrame,
     int threshold, cudaStream_t stream);
+RGY_ERR run_kfm_switch_flag_from_super(uint8_t *dstY, int dstYPitch, uint8_t *dstC, int dstCPitch,
+    const RGYFrameInfo *superPrevY, const RGYFrameInfo *superY, const RGYFrameInfo *superNextY,
+    const RGYFrameInfo *superPrevUV, const RGYFrameInfo *superUV, const RGYFrameInfo *superNextUV,
+    const RGYFrameInfo *superPrevV, const RGYFrameInfo *superV, const RGYFrameInfo *superNextV,
+    int combeWidth, int combeHeight, int combeCWidth, int combeCHeight,
+    int hasUV, int interleavedUV, RGYFrameInfo *dst, int thY, int thC, cudaStream_t stream);
 RGY_ERR run_kfm_switch_flag_combe_min(uint8_t *dstY, int dstYPitch, uint8_t *dstC, int dstCPitch,
     const RGYFrameInfo *superPrevY, const RGYFrameInfo *superY, const RGYFrameInfo *superNextY,
     const RGYFrameInfo *superPrevUV, const RGYFrameInfo *superUV, const RGYFrameInfo *superNextUV,
