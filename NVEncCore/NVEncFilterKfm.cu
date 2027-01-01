@@ -3118,15 +3118,9 @@ RGY_ERR run_kfm_ucf_source_crop_noise_limit_plane(RGYFrameInfo *dst, const RGYFr
 // 等倍の単一チャンネルでは左右4列を含む128列を協調処理する。
 // 等倍＋微小なクロップ補正の9タップ窓は1列につき最大1列進むので、120列の出力に必要な入力は最大128列。
 // 8行で水平係数を共有し、内側は4行の垂直積和を12画素から元の順で計算して整数に丸める。
-__global__ void kernel_kfm_ucf_preprocess_planar(
-    uint8_t *dstA, const int dstPitchA, const uint8_t *srcA, const int srcPitchA,
-    const int width, const int height, const int srcXOffset, const int srcYOffset, const int srcYStep,
-    const int *offsetV, const float *coeffV, const int *offsetH, const float *coeffH,
-    const int nmin, const int range, uint8_t *dstB, const int dstPitchB, const uint8_t *srcB, const int srcPitchB) {
-    auto *dst = blockIdx.z == 0 ? dstA : dstB;
-    const auto *src = blockIdx.z == 0 ? srcA : srcB;
-    const int dstPitch = blockIdx.z == 0 ? dstPitchA : dstPitchB;
-    const int srcPitch = blockIdx.z == 0 ? srcPitchA : srcPitchB;
+__device__ __forceinline__ void kfm_ucf_planar(uint8_t *dst, int dstPitch, const uint8_t *src, int srcPitch,
+    int width, int height, int srcXOffset, int srcYOffset, int srcYStep,
+    const int *offsetV, const float *coeffV, const int *offsetH, const float *coeffH, int nmin, int range) {
     const int lane = threadIdx.x;
     const int ty = threadIdx.y;
     const int baseX = blockIdx.x * 120;
@@ -3223,6 +3217,37 @@ __global__ void kernel_kfm_ucf_preprocess_planar(
             dst[(y + r) * dstPitch + x] = (uint8_t)kfm_ucf_limiter(value, 128, 255, nmin, range);
         }
     }
+}
+
+__global__ void kernel_kfm_ucf_preprocess_planar(
+    uint8_t *dstA, const int dstPitchA, const uint8_t *srcA, const int srcPitchA,
+    const int width, const int height, const int srcXOffset, const int srcYOffset, const int srcYStep,
+    const int *offsetV, const float *coeffV, const int *offsetH, const float *coeffH,
+    const int nmin, const int range, uint8_t *dstB, const int dstPitchB, const uint8_t *srcB, const int srcPitchB) {
+    auto *dst = blockIdx.z == 0 ? dstA : dstB;
+    const auto *src = blockIdx.z == 0 ? srcA : srcB;
+    const int dstPitch = blockIdx.z == 0 ? dstPitchA : dstPitchB;
+    const int srcPitch = blockIdx.z == 0 ? srcPitchA : srcPitchB;
+    kfm_ucf_planar(dst, dstPitch, src, srcPitch, width, height, srcXOffset, srcYOffset, srcYStep,
+        offsetV, coeffV, offsetH, coeffH, nmin, range);
+}
+
+// 同じ係数表を2フィールドで共有し、各ブロックは1プレーンの片方のフィールドを担当する。
+__global__ void kernel_kfm_ucf_fields(KfmUcfFields fields, int nmin, int range) {
+    const int field = blockIdx.z & 1;
+    const auto& p = fields.plane[blockIdx.z >> 1];
+    if (blockIdx.x * 120 >= p.width || blockIdx.y * 8 >= p.height) return;
+    kfm_ucf_planar(p.dst[field], p.pitch[field], p.src, p.srcPitch, p.width, p.height, p.x, p.y + field, 2,
+        p.offsetV, p.coeffV, p.offsetH, p.coeffH, nmin, range);
+}
+
+RGY_ERR run_kfm_ucf_fields(const KfmUcfFields& fields, int nmin, int range, cudaStream_t stream) {
+    for (const auto& p : fields.plane) {
+        if (!p.src || !p.dst[0] || !p.dst[1]) return RGY_ERR_INVALID_PARAM;
+    }
+    const dim3 grid(divCeil(fields.plane[0].width, 120), divCeil(fields.plane[0].height, 8), 6);
+    kernel_kfm_ucf_fields<<<grid, dim3(128, 2), 0, stream>>>(fields, nmin, range);
+    return err_to_rgy(cudaGetLastError());
 }
 
 // V段の整数丸めをタイル内で済ませ、H段とnoise limitまで中間画像を作らず実行する。
@@ -3365,7 +3390,6 @@ __global__ void kernel_kfm_ucf_analyze_partial(
     const int baseX = blockIdx.x * 128 + threadIdx.x;
     const int y = (blockIdx.y * blockDim.y + threadIdx.y);
     const int localLinear = threadIdx.x + 32 * threadIdx.y;
-    const int groupLinear = blockIdx.x + gridDim.x * blockIdx.y;
     // 16bitでも1項目の最大値は256 * 4 * 6 * 65535でuintに収まる。
     __shared__ unsigned int partial[6][8];
     unsigned int sums[6] = { 0, 0, 0, 0, 0, 0 };
@@ -3445,56 +3469,17 @@ __global__ void kernel_kfm_ucf_analyze_partial(
         if (lane == 0) partial[warp][0] = sum;
     }
     __syncthreads();
+    // 6項目を最終出力へ直接加算し、プレーン別の部分和バッファと縮約カーネルを省く。
     if (localLinear == 0) {
-        RGYKFM::NoiseResult result;
-        result.noise0 = partial[0][0];
-        result.noise1 = partial[1][0];
-        result.noiseR0 = partial[2][0];
-        result.noiseR1 = partial[3][0];
-        result.diff0 = partial[4][0];
-        result.diff1 = partial[5][0];
-        dst[dstOffset + groupLinear] = result;
+        auto& result = dst[dstOffset];
+        atomicAdd(reinterpret_cast<unsigned long long *>(&result.noise0), (unsigned long long)partial[0][0]);
+        atomicAdd(reinterpret_cast<unsigned long long *>(&result.noise1), (unsigned long long)partial[1][0]);
+        atomicAdd(reinterpret_cast<unsigned long long *>(&result.noiseR0), (unsigned long long)partial[2][0]);
+        atomicAdd(reinterpret_cast<unsigned long long *>(&result.noiseR1), (unsigned long long)partial[3][0]);
+        atomicAdd(reinterpret_cast<unsigned long long *>(&result.diff0), (unsigned long long)partial[4][0]);
+        atomicAdd(reinterpret_cast<unsigned long long *>(&result.diff1), (unsigned long long)partial[5][0]);
     }
 }
-
-__global__ void kernel_kfm_ucf_analyze_reduce(
-    RGYKFM::NoiseResult *dst, const RGYKFM::NoiseResult *src,
-    const int lumaCount, const int chromaCount) {
-    const int plane = blockIdx.x;
-    const int lid = threadIdx.x;
-    const int begin = plane == 0 ? 0 : lumaCount;
-    const int count = plane == 0 ? lumaCount : chromaCount;
-    __shared__ uint64_t partial[6][256];
-    uint64_t sums[6] = { 0, 0, 0, 0, 0, 0 };
-    for (int i = lid; i < count; i += 256) {
-        const RGYKFM::NoiseResult v = src[begin + i];
-        sums[0] += v.noise0;
-        sums[1] += v.noise1;
-        sums[2] += v.noiseR0;
-        sums[3] += v.noiseR1;
-        sums[4] += v.diff0;
-        sums[5] += v.diff1;
-    }
-    for (int i = 0; i < 6; i++) partial[i][lid] = sums[i];
-    __syncthreads();
-    for (int step = 128; step > 0; step >>= 1) {
-        if (lid < step) {
-            for (int i = 0; i < 6; i++) partial[i][lid] += partial[i][lid + step];
-        }
-        __syncthreads();
-    }
-    if (lid == 0) {
-        RGYKFM::NoiseResult result;
-        result.noise0 = partial[0][0];
-        result.noise1 = partial[1][0];
-        result.noiseR0 = partial[2][0];
-        result.noiseR1 = partial[3][0];
-        result.diff0 = partial[4][0];
-        result.diff1 = partial[5][0];
-        dst[plane] = result;
-    }
-}
-
 
 RGY_ERR run_kfm_ucf_preprocess(RGYFrameInfo *dst, const RGYFrameInfo *src, int srcXOffset, int srcYOffset, int srcYStep, int channels,
     const int *offsetV, const float *coeffV, const int *offsetH, const float *coeffH, int nmin, int range, cudaStream_t stream, const RGYFrameInfo *dstPair, const RGYFrameInfo *srcPair) {
@@ -3537,9 +3522,5 @@ RGY_ERR run_kfm_ucf_analyze_fused(RGYKFM::NoiseResult *dst, int offset, const RG
     } else {
         kernel_kfm_ucf_analyze_partial<uint16_t><<<grid, block, 0, stream>>>(dst, offset, (const uint8_t *)n0->ptr[0], (const uint8_t *)n1->ptr[0], (const uint8_t *)n2->ptr[0], n0->pitch[0], nw4, n0->height, (const uint8_t *)d0->ptr[0], (const uint8_t *)d1->ptr[0], d0->pitch[0], dw4, dh, vpad, bitDepth);
     }
-    return err_to_rgy(cudaGetLastError());
-}
-RGY_ERR run_kfm_ucf_reduce(RGYKFM::NoiseResult *dst, const RGYKFM::NoiseResult *src, int lumaCount, int chromaCount, cudaStream_t stream) {
-    kernel_kfm_ucf_analyze_reduce<<<2, 256, 0, stream>>>(dst, src, lumaCount, chromaCount);
     return err_to_rgy(cudaGetLastError());
 }

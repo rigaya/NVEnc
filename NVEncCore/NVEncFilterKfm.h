@@ -45,11 +45,21 @@
 class NVEncFilterDegrain;
 
 
+struct KfmUcfFields {
+    struct Plane {
+        uint8_t *dst[2];
+        int pitch[2];
+        const uint8_t *src;
+        int srcPitch, width, height, x, y;
+        const int *offsetV, *offsetH;
+        const float *coeffV, *coeffH;
+    } plane[3];
+};
+RGY_ERR run_kfm_ucf_fields(const KfmUcfFields& fields, int nmin, int range, cudaStream_t stream);
 RGY_ERR run_kfm_ucf_preprocess(RGYFrameInfo *dst, const RGYFrameInfo *src, int srcXOffset, int srcYOffset, int srcYStep, int channels,
     const int *offsetV, const float *coeffV, const int *offsetH, const float *coeffH, int nmin, int range, cudaStream_t stream, const RGYFrameInfo *dstPair = nullptr, const RGYFrameInfo *srcPair = nullptr);
 RGY_ERR run_kfm_ucf_analyze_fused(RGYKFM::NoiseResult *dst, int offset, const RGYFrameInfo *n0, const RGYFrameInfo *n1, const RGYFrameInfo *n2,
     const RGYFrameInfo *d0, const RGYFrameInfo *d1, int nw4, int dw4, int dh, int vpad, cudaStream_t stream);
-RGY_ERR run_kfm_ucf_reduce(RGYKFM::NoiseResult *dst, const RGYKFM::NoiseResult *src, int lumaCount, int chromaCount, cudaStream_t stream);
 
 class NVEncFilterParamKfm : public NVEncFilterParam {
 public:
@@ -446,7 +456,7 @@ protected:
     RGY_ERR prepareUcfNoiseFieldCropFrame(RGYFrameInfo **ppFieldFrame, int sourceIndex, int parity, const RGYFrameInfo *pInputFrame,
         cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event);
     RGY_ERR runUcfNoisePreprocessFromSource(int sourceIndex, int parity, const RGYFrameInfo *pInputFrame,
-        cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events);
+        cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, bool bothFields);
     RGY_ERR prepareUcfNoiseGaussFrame(RGYFrameInfo **ppGaussFrame, int parity, const RGYFrameInfo *pInputFrame,
         cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event);
     RGY_ERR runUcfNoiseLimitStage(const NVEncFilterParamKfm& prm, const RGYFrameInfo *pSrcFrame, const RGYFrameInfo *pNoiseFrame,
@@ -798,8 +808,7 @@ protected:
     std::deque<KfmMainIntermediateGroup> m_deint60IntermediateQueue;
     std::deque<KfmCachedUcfNoise> m_ucfNoiseCache;
     std::deque<KfmPendingUcfNoiseResult> m_pendingUcfNoiseResults;
-    std::unique_ptr<CUMemBuf> m_ucfPartials;
-    RGYCudaEvent m_ucfPartialsReady;
+    RGYCudaEvent m_ucfAnalysisReady;
     std::deque<std::unique_ptr<CUMemBufPair>> m_fmCountBufPool;
     std::deque<std::unique_ptr<CUMemBufPair>> m_ucfNoiseResultBufPool;
     std::deque<KfmUcfNoiseDumpRecord> m_ucfNoiseResultCache;

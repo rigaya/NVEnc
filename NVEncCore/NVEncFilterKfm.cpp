@@ -1372,8 +1372,7 @@ RGY_ERR NVEncFilterKfm::initAnalyzer(const NVEncFilterParamKfm& prm) {
     m_after60Lane.reset();
     m_ucfNoiseCache.clear();
     m_pendingUcfNoiseResults.clear();
-    m_ucfPartials.reset();
-    m_ucfPartialsReady.reset();
+    m_ucfAnalysisReady.reset();
     m_ucfNoiseResultBufPool.clear();
     m_ucfNoiseResultCache.clear();
     m_pendingUcfNoiseDump = KfmUcfNoiseDumpRecord();
@@ -2101,7 +2100,10 @@ RGY_ERR NVEncFilterKfm::runUcfNoiseAnalysisFromSource(const RGYFrameInfo *frame,
         RGYCudaEvent gaussEvent;
         RGYFrameInfo *fieldFrame = nullptr;
         if (useFusedUcfPreprocess && !kfmUcfNoGaussForTest()) {
-            sts = runUcfNoisePreprocessFromSource(sourceIndex, parity, frame, stream, wait_events);
+            const bool both = parity == 0 && frame->csp == RGY_CSP_YV12 && frame->width >= 26 && frame->height >= 52
+                && m_stageDumpDir.empty() && !m_fpFrameInfo;
+            sts = runUcfNoisePreprocessFromSource(sourceIndex, parity, frame, stream, wait_events, both);
+            if (both) return sts;
             if (sts != RGY_ERR_NONE) {
                 return sts;
             }
@@ -2698,7 +2700,7 @@ RGY_ERR NVEncFilterKfm::prepareUcfNoiseGaussFrame(RGYFrameInfo **ppGaussFrame, i
 }
 
 RGY_ERR NVEncFilterKfm::runUcfNoisePreprocessFromSource(int sourceIndex, int parity, const RGYFrameInfo *pInputFrame,
-    cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events) {
+    cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, bool bothFields) {
     if (!pInputFrame || !pInputFrame->ptr[0]) {
         return RGY_ERR_INVALID_CALL;
     }
@@ -2734,6 +2736,15 @@ RGY_ERR NVEncFilterKfm::runUcfNoisePreprocessFromSource(int sourceIndex, int par
         return RGY_ERR_MEMORY_ALLOC;
     }
     auto sts = RGY_ERR_NONE;
+    KfmUcfFields fields = {};
+    KfmCachedUcfNoise second;
+    if (bothFields) {
+        second.fieldIndex = entry.fieldIndex + 1;
+        second.inputFrameId = entry.inputFrameId;
+        second.timestamp = entry.timestamp;
+        second.frame = acquireKfmFrame(gaussInfo, _T("UCF第2フィールド"));
+        if (!second.frame) return RGY_ERR_MEMORY_ALLOC;
+    }
     auto *pGaussFrame = &entry.frame->frame;
     const int planes = RGY_CSP_PLANES[pInputFrame->csp];
     const bool interleavedUV = kfmCspHasInterleavedUV(pInputFrame->csp);
@@ -2780,6 +2791,14 @@ RGY_ERR NVEncFilterKfm::runUcfNoisePreprocessFromSource(int sourceIndex, int par
             }
         }
         if (progV.filterSize != 9 || progH.filterSize != 9) return RGY_ERR_UNSUPPORTED;
+        if (bothFields) {
+            const auto dst2 = getPlane(&second.frame->frame, planeType);
+            fields.plane[iplane] = { { dst.ptr[0], dst2.ptr[0] }, { dst.pitch[0], dst2.pitch[0] },
+                src.ptr[0], src.pitch[0], dst.width, dst.height, srcXOffset, srcYOffset,
+                (const int *)progV.offset->ptr, (const int *)progH.offset->ptr,
+                (const float *)progV.coeff->ptr, (const float *)progH.coeff->ptr };
+            continue;
+        }
         RGYFrameInfo dstPair, srcPair;
         bool pairChroma = false;
         if (iplane == 1 && planes == 3 && !interleavedUV
@@ -2799,6 +2818,10 @@ RGY_ERR NVEncFilterKfm::runUcfNoisePreprocessFromSource(int sourceIndex, int par
         }
         if (pairChroma) iplane++;
     }
+    if (bothFields) {
+        sts = run_kfm_ucf_fields(fields, KFM_UCF_NOISE_LIMIT_NMIN, KFM_UCF_NOISE_LIMIT_RANGE, stream);
+        if (sts != RGY_ERR_NONE) return sts;
+    }
     sts = kfmRecordEvent(stream, &entry.event);
     if (sts != RGY_ERR_NONE) return sts;
 
@@ -2812,6 +2835,16 @@ RGY_ERR NVEncFilterKfm::runUcfNoisePreprocessFromSource(int sourceIndex, int par
         return sts;
     }
     writeFrameInfoDump("ucf-noise-clip", pGaussFrame);
+    if (bothFields) {
+        second.event = entry.event;
+        copyFramePropWithoutRes(&second.frame->frame, pGaussFrame);
+        second.frame->frame.dataList = pGaussFrame->dataList;
+        m_ucfNoiseCache.push_back(std::move(entry));
+        while (m_ucfNoiseCache.size() > sourceCacheLimit()) m_ucfNoiseCache.pop_front();
+        sts = analyzeUcfNoiseDebug(stream);
+        if (sts != RGY_ERR_NONE) return sts;
+        entry = std::move(second);
+    }
     m_ucfNoiseCache.push_back(std::move(entry));
     while (m_ucfNoiseCache.size() > sourceCacheLimit()) {
         m_ucfNoiseCache.pop_front();
@@ -6716,27 +6749,8 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
             info.csp = noiseInfo.csp;
             return constantNoise ? info : getPlane(&noise.frame->frame, plane);
         };
-        int capacity = 0;
-        for (int i = 0; i < planes; i++) {
-            const auto n = noisePlane(noise0, (RGY_PLANE)i);
-            const auto d = getPlane(&source0.paddedFrame->frame, (RGY_PLANE)i);
-            const int vpad = KFM_SOURCE_VPAD >> ((i != 0 && RGY_CSP_CHROMA_FORMAT[d.csp] == RGY_CHROMAFMT_YUV420) ? 1 : 0);
-            const int height = d.height - 2 * vpad;
-            const int nw4 = (n.width & 3) ? 0 : n.width >> 2;
-            const int dw4 = (d.width & 3) ? 0 : d.width >> 2;
-            if (std::max(nw4, dw4) > 0 && std::max(n.height, height) > 0) {
-                capacity += divCeil(std::max(nw4, dw4), 128) * divCeil(std::max(n.height, height), 8);
-            }
-        }
-        // 部分和は縮約後に不要になるので、同じストリーム内では直ちに使い回す。
-        auto sts = kfmWaitEvents(stream, { noise0.event, noise1.event, noise2.event, source0.paddedEvent, source1.paddedEvent, m_ucfPartialsReady });
+        auto sts = kfmWaitEvents(stream, { noise0.event, noise1.event, noise2.event, source0.paddedEvent, source1.paddedEvent, m_ucfAnalysisReady });
         if (sts != RGY_ERR_NONE) return sts;
-        const auto bytes = sizeof(RGYKFM::NoiseResult) * capacity;
-        if (!m_ucfPartials || m_ucfPartials->nSize < bytes) {
-            m_ucfPartials = std::make_unique<CUMemBuf>(bytes);
-            sts = m_ucfPartials->alloc();
-            if (sts != RGY_ERR_NONE) return sts;
-        }
         using Batch = KfmPendingUcfNoiseResult::Batch;
         if (!m_pendingUcfNoiseResults.empty()) pending.batch = m_pendingUcfNoiseResults.back().batch;
         if (!pending.batch || pending.batch->resolved || pending.batch->count == Batch::capacity) {
@@ -6745,7 +6759,10 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
             if (!pending.batch->buf) return RGY_ERR_MEMORY_ALLOC;
         }
         auto& batch = *pending.batch;
-        int offset = 0, lumaCount = 0;
+        const int base = 2 * batch.count;
+        auto *result = (RGYKFM::NoiseResult *)batch.buf->ptrDevice + base;
+        sts = err_to_rgy(cudaMemsetAsync(result, 0, 2 * sizeof(*result), stream));
+        if (sts != RGY_ERR_NONE) return sts;
         for (int i = 0; i < planes; i++) {
             const auto plane = (RGY_PLANE)i;
             const auto n0 = noisePlane(noise0, plane);
@@ -6758,15 +6775,10 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
             const int nw4 = (n0.width & 3) ? 0 : n0.width >> 2;
             const int dw4 = (d0.width & 3) ? 0 : d0.width >> 2;
             if (std::max(nw4, dw4) <= 0 || std::max(n0.height, height) <= 0) continue;
-            sts = run_kfm_ucf_analyze_fused((RGYKFM::NoiseResult *)m_ucfPartials->ptr, offset, &n0, &n1, &n2, &d0, &d1, nw4, dw4, height, vpad, stream);
+            sts = run_kfm_ucf_analyze_fused(result, i == 0 ? 0 : 1, &n0, &n1, &n2, &d0, &d1, nw4, dw4, height, vpad, stream);
             if (sts != RGY_ERR_NONE) return sts;
-            offset += divCeil(std::max(nw4, dw4), 128) * divCeil(std::max(n0.height, height), 8);
-            if (i == 0) lumaCount = offset;
         }
-        const int base = 2 * batch.count;
-        sts = run_kfm_ucf_reduce((RGYKFM::NoiseResult *)batch.buf->ptrDevice + base, (const RGYKFM::NoiseResult *)m_ucfPartials->ptr, lumaCount, offset - lumaCount, stream);
-        if (sts != RGY_ERR_NONE) return sts;
-        m_ucfPartialsReady.recordStream(stream);
+        m_ucfAnalysisReady.recordStream(stream);
         pending.segments.push_back({base, 1, 0});
         pending.segments.push_back({base + 1, 1, 1});
         // 満杯なら先行転送し、端数は最初に結果が必要になった時点でまとめて転送する。
@@ -9580,8 +9592,7 @@ void NVEncFilterKfm::close() {
         m_kfmFramePool->clear();
     }
     m_pendingUcfNoiseResults.clear();
-    m_ucfPartials.reset();
-    m_ucfPartialsReady.reset();
+    m_ucfAnalysisReady.reset();
     m_ucfNoiseResultBufPool.clear();
     m_ucfNoiseResultCache.clear();
     m_pendingVfrOutputs.clear();
