@@ -307,7 +307,7 @@ struct RGYOutputRawPEExtHeader {
 
 static_assert(std::is_trivially_copyable<RGYOutputRawPEExtHeader>::value);
 
-static const size_t RGY_PE_EXT_HEADER_DATA_NORMAL_BUF_SIZE = 32 * 1024;
+static const size_t RGY_PE_EXT_HEADER_DATA_NORMAL_BUF_SIZE = 8 * 1024;
 
 // RGYOutput に渡す、エンコーダの挙動に由来する補正パラメータ。
 // 映像ストリーム自身を記述する VideoInfo とは性質が異なるので分けて扱う。
