@@ -8302,22 +8302,25 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                 if (source->event.valid()) {
                     deintWaitEvents.push_back(source->event);
                 }
-                auto deint30 = nextWorkFrame();
-                out = nextWorkFrame();
-                if (!deint30 || !out) {
-                    return RGY_ERR_INVALID_CALL;
-                }
-
+                const bool canZeroCopy30 = !m_nrFilter && !m_frameBuf.empty();
+                RGYFrameInfo shared30;
+                RGYFrameInfo *deint30 = nullptr;
+                out = nullptr;
                 RGYCudaEvent deintEvent;
-                // super/countは元のsourceから計算する。画像コピーだけをcount投入後へ遅らせる。
-                // super不足のfallbackも同じ処理を呼び、重複投入しない。
-                auto queueDeint30Copy = [&]() -> RGY_ERR {
-                    if (deintEvent.valid()) { return RGY_ERR_NONE; }
-                    auto copySts = copyFrameWithEvent(deint30, &source->frame->frame, deintWaitEvents, &deintEvent, _T("deint30 source"));
-                    if (copySts != RGY_ERR_NONE) {
-                        return copySts;
+                auto prepareDeint30 = [&]() -> RGY_ERR {
+                    if (deint30) { return RGY_ERR_NONE; }
+                    if (canZeroCopy30) {
+                        // メタデータだけを複製し、画像と完了イベントは入力から引き継ぐ。
+                        shared30 = source->frame->frame;
+                        deint30 = &shared30;
+                        deintEvent = source->event;
+                    } else {
+                        deint30 = nextWorkFrame();
+                        if (!deint30) { return RGY_ERR_INVALID_CALL; }
+                        auto copySts = copyFrameWithEvent(deint30, &source->frame->frame, deintWaitEvents, &deintEvent, _T("deint30 source"));
+                        if (copySts != RGY_ERR_NONE) { return copySts; }
+                        copyFramePropWithoutRes(deint30, &source->frame->frame);
                     }
-                    copyFramePropWithoutRes(deint30, &source->frame->frame);
                     deint30->picstruct = RGY_PICSTRUCT_FRAME;
                     deint30->flags = RGY_FRAME_FLAG_NONE;
                     attachSwitchFrameData(deint30, outputTiming, switchResult);
@@ -8418,7 +8421,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     if (fullCombeMaskGenerated && maskEvent.valid()) {
                         copyWaitEvents.push_back(maskEvent);
                     }
-                    sts = queueDeint30Copy();
+                    sts = prepareDeint30();
                     if (sts != RGY_ERR_NONE) {
                         resolveContainsCombeCount(containsCombeReadback, nullptr);
                         return sts;
@@ -8463,6 +8466,8 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                                 patchWaitEvents.push_back(fullMaskEvent);
                             }
                         }
+                        out = nextWorkFrame();
+                        if (!out) { return RGY_ERR_INVALID_CALL; }
                         sts = patchCombe(out, deint30, deint60, combeMask, outputTiming.sourceIndex, "patch-combe30", stream, patchWaitEvents, &outputEvent);
                         if (sts != RGY_ERR_NONE) {
                             return sts;
@@ -8475,12 +8480,13 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     }
                 }
                 if (!patched30) {
-                    if (!deintEvent.valid()) {
-                        sts = queueDeint30Copy();
+                    if (!deint30) {
+                        sts = prepareDeint30();
                         if (sts != RGY_ERR_NONE) { return sts; }
                         if (deintEvent.valid()) { copyWaitEvents.push_back(deintEvent); }
                     }
                     const RGYFrameInfo *ucf30 = deint30;
+                    auto owner30 = source->frame;
                     if (prm->kfm.ucf) {
                         sts = resolveUcfNoiseResults(outputTiming.sourceIndex, stream);
                         if (sts != RGY_ERR_NONE) {
@@ -8496,13 +8502,34 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                                 return sts;
                             }
                         }
-                        ucf30 = selectUcfDecomb30Frame(outputTiming.sourceIndex, deint30, &copyWaitEvents);
+                        if (canZeroCopy30) {
+                            const auto lane = ucf30Plan.lane == KFM_UCF_LANE_BEFORE ? &m_before60Lane
+                                : ucf30Plan.lane == KFM_UCF_LANE_AFTER ? &m_after60Lane : nullptr;
+                            if (ucf30Plan.type == KFM_UCF24_SELECT_FRAME && lane && ucf30Plan.n60 >= 0) {
+                                const auto *entry = findCachedDeint60Frame(*lane, ucf30Plan.n60, nullptr);
+                                if (entry && entry->frame && entry->frame->frame.ptr[0]) {
+                                    owner30 = entry->frame;
+                                    deintEvent = entry->event;
+                                }
+                            }
+                        } else {
+                            ucf30 = selectUcfDecomb30Frame(outputTiming.sourceIndex, deint30, &copyWaitEvents);
+                        }
                     }
-                    if (ucf30 == deint30) {
+                    if (canZeroCopy30) {
+                        if (m_sharedOutputs.empty()) m_sharedOutputs.resize(m_frameBuf.size());
+                        auto& slot = m_sharedOutputs[m_outputBufferIndex];
+                        slot.owner = owner30;
+                        slot.info = owner30->frame;
+                        out = &slot.info;
+                        outputEvent = deintEvent;
+                    } else if (ucf30 == deint30) {
                         // 完成済みの同じwork画像はコピーせず、既存のpending/output枠へ移管する。
                         out = deint30;
                         outputEvent = deintEvent;
                     } else {
+                        out = nextWorkFrame();
+                        if (!out) { return RGY_ERR_INVALID_CALL; }
                         sts = copyFrameWithEvent(out, ucf30, copyWaitEvents, &outputEvent, _T("deint30 output"));
                         if (sts != RGY_ERR_NONE) {
                             return sts;
