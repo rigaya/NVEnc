@@ -1890,12 +1890,37 @@ void crop_rgb_yv12_full(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFr
     crop_rgb_yv12_range<TypeOut, out_bit_depth, TypeIn, in_bit_depth, true>(pOutputFrame, pInputFrame, pCrop, matrix, stream);
 }
 
+// 420の色差をRGBへの変換で使う値を読む。lumaYは入力フレーム上の輝度の行。
+// progressiveは縦補間せず、その行が属する色差の行をそのまま使う。
+// インタレはQSVEnc版と同じく、同じフィールドの色差行(2行おき)だけを7:1か5:3で補間する。
+// 2行ずつをまとめて1つの色差行にすると、別のフィールドの色が混ざる。
+// cyMin/cyMaxはcrop後の色差の範囲で、その外は端の行を複製する。
+// 入力フレーム上の行で求めるので、cropの上端が4の倍数でなくてもフィールドは入れ替わらない。
+template<typename TypeIn>
+__device__ __forceinline__ TypeIn load_chroma420_row(const uint8_t *pSrc, const int srcPitch, const int xByte,
+    const int lumaY, const int cyMin, const int cyMax, const bool interlaced) {
+    if (!interlaced) {
+        return *(const TypeIn *)(pSrc + (lumaY >> 1) * srcPitch + xByte);
+    }
+    int line = ((lumaY >> 2) << 1) + (lumaY & 1);
+    if (line < cyMin) line = min(line + 2, cyMax);
+    if (line > cyMax) line = max(line - 2, cyMin);
+    const int phase = lumaY & 3;
+    // 4行周期の前半は前の色差行、後半は次の色差行と混ぜる。
+    int other = (phase < 2) ? line - 2 : line + 2;
+    if (other < cyMin || other > cyMax) other = line;
+    const int curWeight = (phase == 0 || phase == 3) ? 7 : 5;
+    const int cur = *(const TypeIn *)(pSrc + line  * srcPitch + xByte);
+    const int oth = *(const TypeIn *)(pSrc + other * srcPitch + xByte);
+    return (TypeIn)((cur * curWeight + oth * (8 - curWeight) + 4) >> 3);
+}
+
 template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth, bool aligned, CspMatrix matrix, bool fullRange = false>
 __global__ void kernel_crop_yv12_rgb(
     uint8_t *__restrict__ pDstR, uint8_t *__restrict__ pDstG, uint8_t *__restrict__ pDstB,
     const int dstPitchR, const int dstPitchG, const int dstPitchB, const int dstWidth, const int dstHeight,
     const uint8_t *__restrict__ pSrcY, const uint8_t *__restrict__ pSrcU, const uint8_t *__restrict__ pSrcV,
-    const int srcPitchY, const int srcPitchU, const int srcPitchV, const int offsetX, const int offsetY) {
+    const int srcPitchY, const int srcPitchU, const int srcPitchV, const int offsetX, const int offsetY, const bool interlaced) {
     int x = (blockIdx.x * blockDim.x + threadIdx.x) * 2; //2pixel分ロードする
     int y = (blockIdx.y * blockDim.y + threadIdx.y) * 2; //2pixel分ロードする
     struct __align__(sizeof(TypeIn) * 2) TypeIn2 {
@@ -1909,25 +1934,34 @@ __global__ void kernel_crop_yv12_rgb(
         const int srcY = y + offsetY;
         TypeIn2 srcY0 = kernel_crop_load2<TypeIn, TypeIn2, aligned>(pSrcY + (srcY+0) * srcPitchY + srcX * sizeof(TypeIn));
         TypeIn2 srcY1 = kernel_crop_load2<TypeIn, TypeIn2, aligned>(pSrcY + (srcY+1) * srcPitchY + srcX * sizeof(TypeIn));
-        TypeIn srcU0  = *(TypeIn *)(pSrcU + (srcY>>1) * srcPitchU + (srcX>>1) * sizeof(TypeIn));
-        TypeIn srcV0  = *(TypeIn *)(pSrcV + (srcY>>1) * srcPitchV + (srcX>>1) * sizeof(TypeIn));
 
         TypeIn srcY00 = srcY0.x;
         TypeIn srcY01 = srcY0.y;
         TypeIn srcY10 = srcY1.x;
         TypeIn srcY11 = srcY1.y;
 
-        TypeIn srcU00 = srcU0;
-        TypeIn srcV00 = srcV0;
-        TypeIn srcU01 = (x + 2 < dstWidth) ? *(TypeIn *)(pSrcU + (srcY >> 1) * srcPitchU + ((srcX >> 1) + 1) * sizeof(TypeIn)) : srcU00;
-        TypeIn srcV01 = (x + 2 < dstWidth) ? *(TypeIn *)(pSrcV + (srcY >> 1) * srcPitchV + ((srcX >> 1) + 1) * sizeof(TypeIn)) : srcV00;
-        TypeIn srcU001 = (out_bit_depth == 32) ? srcU00 : (TypeIn)((srcU00 + srcU01 + 1) >> 1);
-        TypeIn srcV001 = (out_bit_depth == 32) ? srcV00 : (TypeIn)((srcV00 + srcV01 + 1) >> 1);
+        const int cyMin = offsetY >> 1;
+        const int cyMax = (offsetY + dstHeight - 1) >> 1;
+        const int chromaX = (srcX >> 1) * (sizeof(TypeIn));
+        const bool hasNext = x + 2 < dstWidth;
+        TypeIn srcU00[2], srcV00[2], srcU001[2], srcV001[2]; //添字は輝度の行
+        for (int i = 0; i < 2; i++) {
+            if (i > 0 && !interlaced) { //progressiveは2行で同じ色差を使う
+                srcU00[1] = srcU00[0]; srcV00[1] = srcV00[0]; srcU001[1] = srcU001[0]; srcV001[1] = srcV001[0];
+                break;
+            }
+            srcU00[i] = load_chroma420_row<TypeIn>(pSrcU, srcPitchU, chromaX, srcY + i, cyMin, cyMax, interlaced);
+            srcV00[i] = load_chroma420_row<TypeIn>(pSrcV, srcPitchV, chromaX, srcY + i, cyMin, cyMax, interlaced);
+            const TypeIn srcU01 = hasNext ? load_chroma420_row<TypeIn>(pSrcU, srcPitchU, chromaX + (sizeof(TypeIn)), srcY + i, cyMin, cyMax, interlaced) : srcU00[i];
+            const TypeIn srcV01 = hasNext ? load_chroma420_row<TypeIn>(pSrcV, srcPitchV, chromaX + (sizeof(TypeIn)), srcY + i, cyMin, cyMax, interlaced) : srcV00[i];
+            srcU001[i] = (out_bit_depth == 32) ? srcU00[i] : (TypeIn)((srcU00[i] + srcU01 + 1) >> 1);
+            srcV001[i] = (out_bit_depth == 32) ? srcV00[i] : (TypeIn)((srcV00[i] + srcV01 + 1) >> 1);
+        }
 
-        float3 pix00 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY00, srcU00,  srcV00));
-        float3 pix01 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY01, srcU001, srcV001));
-        float3 pix10 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY10, srcU00,  srcV00));
-        float3 pix11 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY11, srcU001, srcV001));
+        float3 pix00 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY00, srcU00[0],  srcV00[0]));
+        float3 pix01 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY01, srcU001[0], srcV001[0]));
+        float3 pix10 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY10, srcU00[1],  srcV00[1]));
+        float3 pix11 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY11, srcU001[1], srcV001[1]));
 
         TypeOut2 dstR0, dstR1, dstG0, dstG1, dstB0, dstB1;
         dstR0.x = scaleRGBFloatToPix<TypeOut, out_bit_depth>(pix00.x); dstG0.x = scaleRGBFloatToPix<TypeOut, out_bit_depth>(pix00.y); dstB0.x = scaleRGBFloatToPix<TypeOut, out_bit_depth>(pix00.z);
@@ -1967,7 +2001,7 @@ void crop_yv12_rgb(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, 
     kernel_crop_yv12_rgb<TypeOut, out_bit_depth, TypeIn, in_bit_depth, aligned, matrix, fullRange> << <gridSize, blockSize, 0, stream >> > (
         planeOutputR.ptr[0], planeOutputG.ptr[0], planeOutputB.ptr[0], planeOutputR.pitch[0], planeOutputG.pitch[0], planeOutputB.pitch[0], planeOutputR.width, planeOutputR.height,
         planeInputY.ptr[0], planeInputU.ptr[0], planeInputV.ptr[0], planeInputY.pitch[0], planeInputU.pitch[0], planeInputV.pitch[0],
-        pCrop->e.left, pCrop->e.up);
+        pCrop->e.left, pCrop->e.up, interlaced(*pInputFrame));
 }
 
 template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth, CspMatrix matrix, bool fullRange = false>
@@ -2003,7 +2037,7 @@ template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth,
 __global__ void kernel_crop_yuv420_rgb_packed(
     uint8_t *__restrict__ pDst, const int dstPitch, const int dstWidth, const int dstHeight,
     const uint8_t *__restrict__ pSrcY, const uint8_t *__restrict__ pSrcU, const uint8_t *__restrict__ pSrcV,
-    const int srcPitchY, const int srcPitchU, const int srcPitchV, const int offsetX, const int offsetY) {
+    const int srcPitchY, const int srcPitchU, const int srcPitchV, const int offsetX, const int offsetY, const bool interlaced) {
     int x = (blockIdx.x * blockDim.x + threadIdx.x) * 2; //2pixel分ロードする
     int y = (blockIdx.y * blockDim.y + threadIdx.y) * 2; //2pixel分ロードする
     struct __align__(sizeof(TypeIn) * 2) TypeIn2 {
@@ -2018,28 +2052,34 @@ __global__ void kernel_crop_yuv420_rgb_packed(
         TypeIn2 srcY0 = kernel_crop_load2<TypeIn, TypeIn2, aligned>(pSrcY + (srcY + 0) * srcPitchY + srcX * sizeof(TypeIn));
         TypeIn2 srcY1 = kernel_crop_load2<TypeIn, TypeIn2, aligned>(pSrcY + (srcY + 1) * srcPitchY + srcX * sizeof(TypeIn));
         constexpr int chromaStepBytes = (semiplanar ? 2 : 1) * sizeof(TypeIn);
-        const int chromaX = (srcX >> 1) * chromaStepBytes;
-        const int chromaOffsetU = (srcY >> 1) * srcPitchU + chromaX;
-        const int chromaOffsetV = (srcY >> 1) * srcPitchV + chromaX;
-        const TypeIn srcU0 = *(const TypeIn *)(pSrcU + chromaOffsetU);
-        const TypeIn srcV0 = *(const TypeIn *)(pSrcV + chromaOffsetV);
 
         TypeIn srcY00 = srcY0.x;
         TypeIn srcY01 = srcY0.y;
         TypeIn srcY10 = srcY1.x;
         TypeIn srcY11 = srcY1.y;
 
-        TypeIn srcU00 = srcU0;
-        TypeIn srcV00 = srcV0;
-        TypeIn srcU01 = (x + 2 < dstWidth) ? *(const TypeIn *)(pSrcU + chromaOffsetU + chromaStepBytes) : srcU00;
-        TypeIn srcV01 = (x + 2 < dstWidth) ? *(const TypeIn *)(pSrcV + chromaOffsetV + chromaStepBytes) : srcV00;
-        TypeIn srcU001 = (out_bit_depth == 32) ? srcU00 : (TypeIn)((srcU00 + srcU01 + 1) >> 1);
-        TypeIn srcV001 = (out_bit_depth == 32) ? srcV00 : (TypeIn)((srcV00 + srcV01 + 1) >> 1);
+        const int cyMin = offsetY >> 1;
+        const int cyMax = (offsetY + dstHeight - 1) >> 1;
+        const int chromaX = (srcX >> 1) * (chromaStepBytes);
+        const bool hasNext = x + 2 < dstWidth;
+        TypeIn srcU00[2], srcV00[2], srcU001[2], srcV001[2]; //添字は輝度の行
+        for (int i = 0; i < 2; i++) {
+            if (i > 0 && !interlaced) { //progressiveは2行で同じ色差を使う
+                srcU00[1] = srcU00[0]; srcV00[1] = srcV00[0]; srcU001[1] = srcU001[0]; srcV001[1] = srcV001[0];
+                break;
+            }
+            srcU00[i] = load_chroma420_row<TypeIn>(pSrcU, srcPitchU, chromaX, srcY + i, cyMin, cyMax, interlaced);
+            srcV00[i] = load_chroma420_row<TypeIn>(pSrcV, srcPitchV, chromaX, srcY + i, cyMin, cyMax, interlaced);
+            const TypeIn srcU01 = hasNext ? load_chroma420_row<TypeIn>(pSrcU, srcPitchU, chromaX + (chromaStepBytes), srcY + i, cyMin, cyMax, interlaced) : srcU00[i];
+            const TypeIn srcV01 = hasNext ? load_chroma420_row<TypeIn>(pSrcV, srcPitchV, chromaX + (chromaStepBytes), srcY + i, cyMin, cyMax, interlaced) : srcV00[i];
+            srcU001[i] = (out_bit_depth == 32) ? srcU00[i] : (TypeIn)((srcU00[i] + srcU01 + 1) >> 1);
+            srcV001[i] = (out_bit_depth == 32) ? srcV00[i] : (TypeIn)((srcV00[i] + srcV01 + 1) >> 1);
+        }
 
-        float3 pix00 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY00, srcU00, srcV00));
-        float3 pix01 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY01, srcU001, srcV001));
-        float3 pix10 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY10, srcU00, srcV00));
-        float3 pix11 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY11, srcU001, srcV001));
+        float3 pix00 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY00, srcU00[0], srcV00[0]));
+        float3 pix01 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY01, srcU001[0], srcV001[0]));
+        float3 pix10 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY10, srcU00[1], srcV00[1]));
+        float3 pix11 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY11, srcU001[1], srcV001[1]));
 
         TypeOut8 dstRGB0, dstRGB1;
         dstRGB0.s0 = scaleRGBFloatToPix<TypeOut, out_bit_depth>(pix00.x); dstRGB0.s1 = scaleRGBFloatToPix<TypeOut, out_bit_depth>(pix00.y); dstRGB0.s2 = scaleRGBFloatToPix<TypeOut, out_bit_depth>(pix00.z); dstRGB0.s3 = 255; // alpha 255 = 不透明
@@ -2067,7 +2107,7 @@ void crop_yuv420_rgb_packed(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInp
     kernel_crop_yuv420_rgb_packed<TypeOut, out_bit_depth, TypeIn, in_bit_depth, aligned, matrix, semiplanar, fullRange> << <gridSize, blockSize, 0, stream >> > (
         pOutputFrame->ptr[0], pOutputFrame->pitch[0], pOutputFrame->width, pOutputFrame->height,
         planeInputY.ptr[0], planeInputU.ptr[0], inputV, planeInputY.pitch[0], planeInputU.pitch[0], pitchV,
-        pCrop->e.left, pCrop->e.up);
+        pCrop->e.left, pCrop->e.up, interlaced(*pInputFrame));
 }
 
 template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth, CspMatrix matrix, bool semiplanar, bool fullRange>
@@ -2095,7 +2135,7 @@ __global__ void kernel_crop_nv12_rgb(
     uint8_t *__restrict__ pDstR, uint8_t *__restrict__ pDstG, uint8_t *__restrict__ pDstB,
     const int dstPitchR, const int dstPitchG, const int dstPitchB, const int dstWidth, const int dstHeight,
     const uint8_t *__restrict__ pSrcY, const uint8_t *__restrict__ pSrcC,
-    const int srcPitchY, const int srcPitchC, const int offsetX, const int offsetY) {
+    const int srcPitchY, const int srcPitchC, const int offsetX, const int offsetY, const bool interlaced) {
     int x = (blockIdx.x * blockDim.x + threadIdx.x) * 2; //2pixel分ロードする
     int y = (blockIdx.y * blockDim.y + threadIdx.y) * 2; //2pixel分ロードする
     struct __align__(sizeof(TypeIn) * 2) TypeIn2 {
@@ -2109,25 +2149,34 @@ __global__ void kernel_crop_nv12_rgb(
         const int srcY = y + offsetY;
         TypeIn2 srcY0 = kernel_crop_load2<TypeIn, TypeIn2, aligned>(pSrcY + (srcY+0) * srcPitchY + srcX * sizeof(TypeIn));
         TypeIn2 srcY1 = kernel_crop_load2<TypeIn, TypeIn2, aligned>(pSrcY + (srcY+1) * srcPitchY + srcX * sizeof(TypeIn));
-        TypeIn2 srcC0 = kernel_crop_load2<TypeIn, TypeIn2, aligned>(pSrcC + (srcY>>1) * srcPitchC + srcX * sizeof(TypeIn));
 
         TypeIn srcY00 = srcY0.x;
         TypeIn srcY01 = srcY0.y;
         TypeIn srcY10 = srcY1.x;
         TypeIn srcY11 = srcY1.y;
 
-        TypeIn2 srcC1 = (x + 2 < dstWidth) ? kernel_crop_load2<TypeIn, TypeIn2, aligned>(pSrcC + (srcY>>1) * srcPitchC + (srcX + 2) * sizeof(TypeIn)) : srcC0;
-        TypeIn srcU00 = srcC0.x;
-        TypeIn srcV00 = srcC0.y;
-        TypeIn srcU01 = srcC1.x;
-        TypeIn srcV01 = srcC1.y;
-        TypeIn srcU001 = (out_bit_depth == 32) ? srcU00 : (TypeIn)((srcU00 + srcU01 + 1) >> 1);
-        TypeIn srcV001 = (out_bit_depth == 32) ? srcV00 : (TypeIn)((srcV00 + srcV01 + 1) >> 1);
+        const int cyMin = offsetY >> 1;
+        const int cyMax = (offsetY + dstHeight - 1) >> 1;
+        const int chromaX = (srcX >> 1) * (sizeof(TypeIn) * 2);
+        const bool hasNext = x + 2 < dstWidth;
+        TypeIn srcU00[2], srcV00[2], srcU001[2], srcV001[2]; //添字は輝度の行
+        for (int i = 0; i < 2; i++) {
+            if (i > 0 && !interlaced) { //progressiveは2行で同じ色差を使う
+                srcU00[1] = srcU00[0]; srcV00[1] = srcV00[0]; srcU001[1] = srcU001[0]; srcV001[1] = srcV001[0];
+                break;
+            }
+            srcU00[i] = load_chroma420_row<TypeIn>(pSrcC, srcPitchC, chromaX, srcY + i, cyMin, cyMax, interlaced);
+            srcV00[i] = load_chroma420_row<TypeIn>(pSrcC + sizeof(TypeIn), srcPitchC, chromaX, srcY + i, cyMin, cyMax, interlaced);
+            const TypeIn srcU01 = hasNext ? load_chroma420_row<TypeIn>(pSrcC, srcPitchC, chromaX + (sizeof(TypeIn) * 2), srcY + i, cyMin, cyMax, interlaced) : srcU00[i];
+            const TypeIn srcV01 = hasNext ? load_chroma420_row<TypeIn>(pSrcC + sizeof(TypeIn), srcPitchC, chromaX + (sizeof(TypeIn) * 2), srcY + i, cyMin, cyMax, interlaced) : srcV00[i];
+            srcU001[i] = (out_bit_depth == 32) ? srcU00[i] : (TypeIn)((srcU00[i] + srcU01 + 1) >> 1);
+            srcV001[i] = (out_bit_depth == 32) ? srcV00[i] : (TypeIn)((srcV00[i] + srcV01 + 1) >> 1);
+        }
 
-        float3 pix00 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY00, srcU00,  srcV00));
-        float3 pix01 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY01, srcU001, srcV001));
-        float3 pix10 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY10, srcU00,  srcV00));
-        float3 pix11 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY11, srcU001, srcV001));
+        float3 pix00 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY00, srcU00[0],  srcV00[0]));
+        float3 pix01 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY01, srcU001[0], srcV001[0]));
+        float3 pix10 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY10, srcU00[1],  srcV00[1]));
+        float3 pix11 = yuv_2_rgb<matrix>(make_float_yuv3<TypeIn, in_bit_depth, fullRange>(srcY11, srcU001[1], srcV001[1]));
 
         TypeOut2 dstR0, dstR1, dstG0, dstG1, dstB0, dstB1;
         dstR0.x = scaleRGBFloatToPix<TypeOut, out_bit_depth>(pix00.x); dstG0.x = scaleRGBFloatToPix<TypeOut, out_bit_depth>(pix00.y); dstB0.x = scaleRGBFloatToPix<TypeOut, out_bit_depth>(pix00.z);
@@ -2166,7 +2215,7 @@ void crop_nv12_rgb(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, 
     kernel_crop_nv12_rgb<TypeOut, out_bit_depth, TypeIn, in_bit_depth, aligned, matrix, fullRange> << <gridSize, blockSize, 0, stream >> > (
         planeOutputR.ptr[0], planeOutputG.ptr[0], planeOutputB.ptr[0], planeOutputR.pitch[0], planeOutputG.pitch[0], planeOutputB.pitch[0], planeOutputR.width, planeOutputR.height,
         planeInputY.ptr[0], planeInputC.ptr[0], planeInputY.pitch[0], planeInputC.pitch[0],
-        pCrop->e.left, pCrop->e.up);
+        pCrop->e.left, pCrop->e.up, interlaced(*pInputFrame));
 }
 
 template<typename TypeOut, int out_bit_depth, typename TypeIn, int in_bit_depth, CspMatrix matrix, bool fullRange = false>
@@ -2504,10 +2553,6 @@ RGY_ERR NVEncFilterCspCrop::convertCspFromNV12(RGYFrameInfo *pOutputFrame, const
             { RGY_CSP_2(RGY_CSP_NV12,    RGY_CSP_BGR_F32).i, crop_nv12_rgb<float,    32, uint8_t,   8> },
             { RGY_CSP_2(RGY_CSP_P010,    RGY_CSP_BGR_F32).i, crop_nv12_rgb<float,    32, uint16_t, 16> }
         };
-        if (interlaced(*pInputFrame)) {
-            AddMessage(RGY_LOG_ERROR, _T("unsupported interlaced csp conversion: %s -> %s.\n"), RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp]);
-            return RGY_ERR_UNSUPPORTED;
-        }
         const auto cspconv = RGY_CSP_2(pInputFrame->csp, pOutputFrame->csp);
         if (convert_from_nv12_to_rgb_list.count(cspconv.i) == 0) {
             AddMessage(RGY_LOG_ERROR, _T("unsupported csp conversion: %s -> %s.\n"), RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp]);
@@ -2660,10 +2705,6 @@ RGY_ERR NVEncFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const
             { RGY_CSP_2(RGY_CSP_YV12_12, RGY_CSP_RGB32  ).i, { crop_yuv420_rgb_packed<uint8_t,   8, uint16_t, 12>, crop_yuv420_rgb_packed<uint8_t,   8, uint16_t, 12, false, true> } },
             { RGY_CSP_2(RGY_CSP_YV12_10, RGY_CSP_RGB32  ).i, { crop_yuv420_rgb_packed<uint8_t,   8, uint16_t, 10>, crop_yuv420_rgb_packed<uint8_t,   8, uint16_t, 10, false, true> } },
         };
-        if (interlaced(*pInputFrame)) {
-            AddMessage(RGY_LOG_ERROR, _T("unsupported interlaced csp conversion: %s -> %s.\n"), RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp]);
-            return RGY_ERR_UNSUPPORTED;
-        }
         const auto cspconv = RGY_CSP_2(pInputFrame->csp, pOutputFrame->csp);
         if (convert_from_yv12_to_rgb_list.count(cspconv.i) == 0) {
             AddMessage(RGY_LOG_ERROR, _T("unsupported csp conversion: %s -> %s.\n"), RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp]);
