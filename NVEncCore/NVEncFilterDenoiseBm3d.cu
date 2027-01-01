@@ -531,13 +531,24 @@ __global__ void kernelBm3dFilter(const uint8_t *src, int srcPitch,
     }
 }
 
-__device__ __forceinline__ float bm3dWeight(const float *map, int pitch, int x, int y) {
+__device__ __forceinline__ float bm3dWeight(const float *map, int pitch, int width, int height) {
+    // 32×8画素に必要な重みを周辺7画素まで共同で読み込む。
+    __shared__ float tile[15][39];
+    const int bx = blockIdx.x * 32, by = blockIdx.y * 8;
+    for (int j = threadIdx.y; j < 15; j += 8) {
+        for (int i = threadIdx.x; i < 39; i += 32) {
+            tile[j][i] = bx + i < width + 7 && by + j < height + 7
+                ? ((const float *)((const uint8_t *)map + (size_t)(by + j) * pitch))[bx + i] : 0.0f;
+        }
+    }
+    __syncthreads();
+    const int x = threadIdx.x, y = threadIdx.y;
     // 左上座標に7を足して保存したため、画素に寄与する8×8個の重みは(x,y)から始まる。
     float weight = 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-        const float *a = (const float *)((const uint8_t *)map + (size_t)(y + i) * pitch) + x;
-        const float *b = (const float *)((const uint8_t *)map + (size_t)(y + 7 - i) * pitch) + x;
+        const float *a = tile[y + i] + x;
+        const float *b = tile[y + 7 - i] + x;
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             weight += c_bm3dKaiser[i][j] * ((a[j] + b[j]) + (a[7 - j] + b[7 - j]));
@@ -548,31 +559,33 @@ __device__ __forceinline__ float bm3dWeight(const float *map, int pitch, int x, 
 
 template<typename Type>
 __global__ void kernelBm3dNormalizeF32(float *dst, int dstPitch, const uint8_t *src, int srcPitch,
-    int width, int height, const float *accumulator, int accPitch, const float *weightMap, int weightPitch) {
+    int width, int height, float *accumulator, int accPitch, const float *weightMap, int weightPitch) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const float weight = bm3dWeight(weightMap, weightPitch, width, height);
     if (x >= width || y >= height) return;
-    const float *accRow = (const float *)((const uint8_t *)accumulator + (size_t)y * accPitch);
+    float *accRow = (float *)((uint8_t *)accumulator + (size_t)y * accPitch);
     float *dstRow = (float *)((uint8_t *)dst + (size_t)y * dstPitch);
-    const float weight = bm3dWeight(weightMap, weightPitch, x, y);
     dstRow[x] = (weight <= 0.0f) ? (float)((const Type *)(src + (size_t)y * srcPitch))[x] : accRow[x] / weight;
+    accRow[x] = 0.0f;
 }
 
 template<typename Type>
 __global__ void kernelBm3dNormalize(uint8_t *dst, int dstPitch, const uint8_t *src, int srcPitch,
-    int width, int height, const float *accumulator, int accPitch, const float *weightMap, int weightPitch,
+    int width, int height, float *accumulator, int accPitch, const float *weightMap, int weightPitch,
     float pixelMax) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const float weight = bm3dWeight(weightMap, weightPitch, width, height);
     if (x >= width || y >= height) return;
-    const float *accRow = (const float *)((const uint8_t *)accumulator + (size_t)y * accPitch);
+    float *accRow = (float *)((uint8_t *)accumulator + (size_t)y * accPitch);
     Type *dstRow = (Type *)(dst + (size_t)y * dstPitch);
-    const float weight = bm3dWeight(weightMap, weightPitch, x, y);
     if (weight <= 0.0f) {
         dstRow[x] = ((const Type *)(src + (size_t)y * srcPitch))[x];
     } else {
         dstRow[x] = (Type)(fminf(fmaxf(accRow[x] / weight, 0.0f), pixelMax) + 0.5f);
     }
+    accRow[x] = 0.0f;
 }
 
 template<typename Type, bool temporal>
@@ -621,7 +634,6 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
         basic, basicPitch, input->ptr[0], input->pitch[0], width, height,
         accumulator, accPitch, weightMap, weightPitch);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
-    if ((cudaerr = cudaMemsetAsync(accumulator, 0, floatBytes, stream)) != cudaSuccess) return err_to_rgy(cudaerr);
     if ((cudaerr = cudaMemsetAsync(weightMap, 0, weightBytes, stream)) != cudaSuccess) return err_to_rgy(cudaerr);
     match(groupSize <= 8 ? kernelBm3dMatch<float, 8> : groupSize <= 16 ? kernelBm3dMatch<float, 16> : kernelBm3dMatch<float, 32>,
         basic, basicPitch, basicRing, basicRingPitch, basicSlotStride, groupSize, (float)distThreshold / 6.25f);
