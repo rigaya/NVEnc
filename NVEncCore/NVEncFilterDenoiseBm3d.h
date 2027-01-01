@@ -54,7 +54,7 @@ protected:
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) override;
     virtual void close() override;
 
-    RGY_ERR ensureScratch(int width, int height);
+    RGY_ERR ensureScratch(int width, int height, cudaStream_t stream);
     RGY_ERR ensureRingBuffers(int planeIdx, int width, int height);
     RGY_ERR procPlane(int planeIdx, RGYFrameInfo *pOutputPlane, const RGYFrameInfo *pInputPlane, cudaStream_t stream);
     RGY_ERR pushNoisyToRing(int planeIdx, const RGYFrameInfo *pInputPlane, cudaStream_t stream);

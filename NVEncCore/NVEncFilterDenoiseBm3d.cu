@@ -557,9 +557,17 @@ __device__ __forceinline__ float bm3dWeight(const float *map, int pitch, int wid
     return weight;
 }
 
+// 読み込み中の重みは隣のブロックからも参照されるため、次の段で使う別の面を消去する。
+__device__ __forceinline__ void bm3dClearWeights(float *map, int pitch, int width, int height, int x, int y) {
+    for (int j = y; j < height + BM3D_BLOCK_SIZE; j += height) {
+        auto row = (float *)((uint8_t *)map + (size_t)j * pitch);
+        for (int i = x; i < width + BM3D_BLOCK_SIZE; i += width) row[i] = 0.0f;
+    }
+}
+
 template<typename Type>
 __global__ void kernelBm3dNormalizeF32(float *dst, int dstPitch, const uint8_t *src, int srcPitch,
-    int width, int height, float *accumulator, int accPitch, const float *weightMap, int weightPitch) {
+    int width, int height, float *accumulator, int accPitch, const float *weightMap, float *clearMap, int weightPitch) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     const float weight = bm3dWeight(weightMap, weightPitch, width, height);
@@ -568,11 +576,12 @@ __global__ void kernelBm3dNormalizeF32(float *dst, int dstPitch, const uint8_t *
     float *dstRow = (float *)((uint8_t *)dst + (size_t)y * dstPitch);
     dstRow[x] = (weight <= 0.0f) ? (float)((const Type *)(src + (size_t)y * srcPitch))[x] : accRow[x] / weight;
     accRow[x] = 0.0f;
+    bm3dClearWeights(clearMap, weightPitch, width, height, x, y);
 }
 
 template<typename Type>
 __global__ void kernelBm3dNormalize(uint8_t *dst, int dstPitch, const uint8_t *src, int srcPitch,
-    int width, int height, float *accumulator, int accPitch, const float *weightMap, int weightPitch,
+    int width, int height, float *accumulator, int accPitch, const float *weightMap, float *clearMap, int weightPitch,
     float pixelMax) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -586,12 +595,13 @@ __global__ void kernelBm3dNormalize(uint8_t *dst, int dstPitch, const uint8_t *s
         dstRow[x] = (Type)(fminf(fmaxf(accRow[x] / weight, 0.0f), pixelMax) + 0.5f);
     }
     accRow[x] = 0.0f;
+    bm3dClearWeights(clearMap, weightPitch, width, height, x, y);
 }
 
 template<typename Type, bool temporal>
 static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *input,
     short *similarCoords, uint8_t *similarFrameIdx, uint8_t *blockCounts,
-    float *accumulator, int accPitch, float *weightMap, int weightPitch, float *basic, int basicPitch,
+    float *accumulator, int accPitch, float *weightMap, float *weightMap2, int weightPitch, float *basic, int basicPitch,
     const uint8_t *noisyRing, int noisyRingPitch, const float *basicRing, int basicRingPitch,
     int ringCursor, int ringRadius, int ringFilled,
     int blockStep, int groupSize, int bmRange, float sigmaScaled, int distThreshold, int bitDepth,
@@ -609,13 +619,7 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
     const auto stackBytes = [](int count) { return (size_t)divCeil(count, 8) * 8 * 64 * sizeof(float); };
     const dim3 blockPixel(32, 8);
     const dim3 gridPixel(divCeil(width, (int)blockPixel.x), divCeil(height, (int)blockPixel.y));
-    const int weightPad = BM3D_BLOCK_SIZE;
-    const size_t weightBytes = (size_t)weightPitch * (height + weightPad);
-    const size_t floatBytes = (size_t)accPitch * height;
-    auto cudaerr = cudaMemsetAsync(accumulator, 0, floatBytes, stream);
-    if (cudaerr != cudaSuccess) return err_to_rgy(cudaerr);
-    cudaerr = cudaMemsetAsync(weightMap, 0, weightBytes, stream);
-    if (cudaerr != cudaSuccess) return err_to_rgy(cudaerr);
+    cudaError_t cudaerr;
     const auto match = [&](auto kernel, auto src, int pitch, auto ring, int ringPitch, int stride, int count, float threshold) {
         kernel<<<gridRef, blockRef, 0, stream>>>(src, pitch, ring, ringPitch, stride,
             ringCursor, ringRadius, ringFilled, width, height, refCountX, refCountY,
@@ -632,9 +636,8 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
     kernelBm3dNormalizeF32<Type><<<gridPixel, blockPixel, 0, stream>>>(
         basic, basicPitch, input->ptr[0], input->pitch[0], width, height,
-        accumulator, accPitch, weightMap, weightPitch);
+        accumulator, accPitch, weightMap, weightMap2, weightPitch);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
-    if ((cudaerr = cudaMemsetAsync(weightMap, 0, weightBytes, stream)) != cudaSuccess) return err_to_rgy(cudaerr);
     match(groupSize <= 8 ? kernelBm3dMatch<float, 8> : groupSize <= 16 ? kernelBm3dMatch<float, 16> : kernelBm3dMatch<float, 32>,
         basic, basicPitch, basicRing, basicRingPitch, basicSlotStride, groupSize, (float)distThreshold / 6.25f);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
@@ -642,12 +645,12 @@ static RGY_ERR bm3dProcessPlaneCuda(RGYFrameInfo *output, const RGYFrameInfo *in
         input->ptr[0], input->pitch[0], noisyRing, noisyRingPitch, noisySlotStride,
         basic, basicPitch, basicRing, basicRingPitch, basicSlotStride,
         ringCursor, ringRadius, width, height,
-        similarCoords, similarFrameIdx, blockCounts, accumulator, accPitch, weightMap, weightPitch,
+        similarCoords, similarFrameIdx, blockCounts, accumulator, accPitch, weightMap2, weightPitch,
         blockStep, groupSize, sigmaScaled);
     if ((cudaerr = cudaGetLastError()) != cudaSuccess) return err_to_rgy(cudaerr);
     kernelBm3dNormalize<Type><<<gridPixel, blockPixel, 0, stream>>>(
         output->ptr[0], output->pitch[0], input->ptr[0], input->pitch[0], width, height,
-        accumulator, accPitch, weightMap, weightPitch, (float)((1 << bitDepth) - 1));
+        accumulator, accPitch, weightMap2, weightMap, weightPitch, (float)((1 << bitDepth) - 1));
     return err_to_rgy(cudaGetLastError());
 }
 
@@ -672,7 +675,7 @@ void NVEncFilterDenoiseBm3d::resetTemporalState() {
     m_ringFilled = 0;
 }
 
-RGY_ERR NVEncFilterDenoiseBm3d::ensureScratch(int width, int height) {
+RGY_ERR NVEncFilterDenoiseBm3d::ensureScratch(int width, int height, cudaStream_t stream) {
     auto prm = std::dynamic_pointer_cast<NVEncFilterParamDenoiseBm3d>(m_param);
     if (!prm) return RGY_ERR_INVALID_PARAM;
     const int blockStep = std::min(prm->bm3d.block_step, BM3D_BLOCK_SIZE);
@@ -701,7 +704,7 @@ RGY_ERR NVEncFilterDenoiseBm3d::ensureScratch(int width, int height) {
     auto similarCoords = allocBuffer(coordBytes);
     auto blockCounts = allocBuffer(countBytes);
     auto accumulator = allocBuffer(floatBytes);
-    auto weightMap = allocBuffer((size_t)(allocWidth + weightPad) * (allocHeight + weightPad) * sizeof(float));
+    auto weightMap = allocBuffer(2 * (size_t)(allocWidth + weightPad) * (allocHeight + weightPad) * sizeof(float));
     auto basicEstimate = allocBuffer(floatBytes);
     auto similarFrameIdx = (m_ringRadius > 0)
         ? allocBuffer(refCount * BM3D_MAX_GROUP_SIZE_TEMPORAL * sizeof(uint8_t))
@@ -711,6 +714,11 @@ RGY_ERR NVEncFilterDenoiseBm3d::ensureScratch(int width, int height) {
         AddMessage(RGY_LOG_ERROR, _T("BM3D用作業バッファの確保に失敗しました。\n"));
         return RGY_ERR_MEMORY_ALLOC;
     }
+    // 以降は各段の正規化が次の面を消去する。プレーン切替時も2面の境界は動かさない。
+    auto err = cudaMemsetAsync(accumulator->ptr, 0, floatBytes, stream);
+    if (err != cudaSuccess) return err_to_rgy(err);
+    err = cudaMemsetAsync(weightMap->ptr, 0, weightMap->nSize / 2, stream);
+    if (err != cudaSuccess) return err_to_rgy(err);
     m_bufSimilarCoords = std::move(similarCoords);
     m_bufBlockCounts = std::move(blockCounts);
     m_bufAccumulator = std::move(accumulator);
@@ -777,13 +785,14 @@ RGY_ERR NVEncFilterDenoiseBm3d::pushBasicToRing(int planeIdx, cudaStream_t strea
 RGY_ERR NVEncFilterDenoiseBm3d::procPlane(int planeIdx, RGYFrameInfo *output, const RGYFrameInfo *input, cudaStream_t stream) {
     auto prm = std::dynamic_pointer_cast<NVEncFilterParamDenoiseBm3d>(m_param);
     if (!prm) return RGY_ERR_INVALID_PARAM;
-    auto sts = ensureScratch(input->width, input->height);
+    auto sts = ensureScratch(input->width, input->height, stream);
     if (sts != RGY_ERR_NONE) return sts;
     const bool temporal = m_ringRadius > 0;
     if (temporal) {
         sts = ensureRingBuffers(planeIdx, input->width, input->height);
         if (sts != RGY_ERR_NONE) return sts;
     }
+    auto weightMap2 = (float *)((uint8_t *)m_bufWeightMap->ptr + m_bufWeightMap->nSize / 2);
     const int bitDepth = RGY_CSP_BIT_DEPTH[prm->frameOut.csp];
     const float pixelScale = (float)(1 << (bitDepth - 8));
     const float sigmaScaled = prm->bm3d.sigma * pixelScale;
@@ -799,14 +808,14 @@ RGY_ERR NVEncFilterDenoiseBm3d::procPlane(int planeIdx, RGYFrameInfo *output, co
         if (temporal) {
             sts = bm3dProcessPlaneCuda<uint16_t, true>(output, input,
                 (short *)m_bufSimilarCoords->ptr, (uint8_t *)m_bufSimilarFrameIdx->ptr, (uint8_t *)m_bufBlockCounts->ptr,
-                (float *)m_bufAccumulator->ptr, m_accPitch, (float *)m_bufWeightMap->ptr, m_wmapPitch,
+                (float *)m_bufAccumulator->ptr, m_accPitch, (float *)m_bufWeightMap->ptr, weightMap2, m_wmapPitch,
                 (float *)m_bufBasicEstimate->ptr, m_basicPitch,
                 noisyRing, noisyPitch, basicRing, basicRingPitch, m_ringSlotCursor, m_ringRadius, m_ringFilled,
                 m_scratchBlockStep, groupSize, prm->bm3d.bm_range, sigmaScaled, distThreshold, bitDepth, stream);
         } else {
             sts = bm3dProcessPlaneCuda<uint16_t, false>(output, input,
                 (short *)m_bufSimilarCoords->ptr, nullptr, (uint8_t *)m_bufBlockCounts->ptr,
-                (float *)m_bufAccumulator->ptr, m_accPitch, (float *)m_bufWeightMap->ptr, m_wmapPitch,
+                (float *)m_bufAccumulator->ptr, m_accPitch, (float *)m_bufWeightMap->ptr, weightMap2, m_wmapPitch,
                 (float *)m_bufBasicEstimate->ptr, m_basicPitch,
                 nullptr, 0, nullptr, 0, 0, 0, 0,
                 m_scratchBlockStep, groupSize, prm->bm3d.bm_range, sigmaScaled, distThreshold, bitDepth, stream);
@@ -815,14 +824,14 @@ RGY_ERR NVEncFilterDenoiseBm3d::procPlane(int planeIdx, RGYFrameInfo *output, co
         if (temporal) {
             sts = bm3dProcessPlaneCuda<uint8_t, true>(output, input,
                 (short *)m_bufSimilarCoords->ptr, (uint8_t *)m_bufSimilarFrameIdx->ptr, (uint8_t *)m_bufBlockCounts->ptr,
-                (float *)m_bufAccumulator->ptr, m_accPitch, (float *)m_bufWeightMap->ptr, m_wmapPitch,
+                (float *)m_bufAccumulator->ptr, m_accPitch, (float *)m_bufWeightMap->ptr, weightMap2, m_wmapPitch,
                 (float *)m_bufBasicEstimate->ptr, m_basicPitch,
                 noisyRing, noisyPitch, basicRing, basicRingPitch, m_ringSlotCursor, m_ringRadius, m_ringFilled,
                 m_scratchBlockStep, groupSize, prm->bm3d.bm_range, sigmaScaled, distThreshold, bitDepth, stream);
         } else {
             sts = bm3dProcessPlaneCuda<uint8_t, false>(output, input,
                 (short *)m_bufSimilarCoords->ptr, nullptr, (uint8_t *)m_bufBlockCounts->ptr,
-                (float *)m_bufAccumulator->ptr, m_accPitch, (float *)m_bufWeightMap->ptr, m_wmapPitch,
+                (float *)m_bufAccumulator->ptr, m_accPitch, (float *)m_bufWeightMap->ptr, weightMap2, m_wmapPitch,
                 (float *)m_bufBasicEstimate->ptr, m_basicPitch,
                 nullptr, 0, nullptr, 0, 0, 0, 0,
                 m_scratchBlockStep, groupSize, prm->bm3d.bm_range, sigmaScaled, distThreshold, bitDepth, stream);
