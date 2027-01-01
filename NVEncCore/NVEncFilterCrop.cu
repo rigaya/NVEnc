@@ -1587,8 +1587,9 @@ __global__ void kernel_crop_rgb3_yv12(uint8_t *__restrict__ pDstY, uint8_t *__re
         float3 yuv10 = rgb3_2_yuv<TypeIn, in_bit_depth, matrix>((const TypeIn *)pSrc1);
         float3 yuv11 = rgb3_2_yuv<TypeIn, in_bit_depth, matrix>((const TypeIn *)pSrc1 + 3);
 
-        float chromaU = (yuv00.y + yuv01.y + yuv10.y + yuv11.y) * 0.25f;
-        float chromaV = (yuv00.z + yuv01.z + yuv10.z + yuv11.z) * 0.25f;
+        // 色差の位置はCPU版の444→420と同じ左の列とし、縦の2点を平均する。
+        float chromaU = (yuv00.y + yuv10.y) * 0.5f;
+        float chromaV = (yuv00.z + yuv10.z) * 0.5f;
         if (interlaced) {
             const float3 chroma = rgb_field_chroma<TypeIn, in_bit_depth, matrix>(pSrc, pSrc + sizeof(TypeIn), pSrc + 2 * sizeof(TypeIn),
                 srcPitch, srcPitch, srcPitch, (x * 2 + offsetX) * 3 * sizeof(TypeIn), y, dstHeight, offsetY);
@@ -1650,8 +1651,9 @@ __global__ void kernel_crop_rgb3_nv12(uint8_t *__restrict__ pDstY, uint8_t *__re
         float3 yuv10 = rgb3_2_yuv<TypeIn, in_bit_depth, matrix>((const TypeIn *)pSrc1);
         float3 yuv11 = rgb3_2_yuv<TypeIn, in_bit_depth, matrix>((const TypeIn *)pSrc1 + 3);
 
-        float chromaU = (yuv00.y + yuv01.y + yuv10.y + yuv11.y) * 0.25f;
-        float chromaV = (yuv00.z + yuv01.z + yuv10.z + yuv11.z) * 0.25f;
+        // 色差の位置はCPU版の444→420と同じ左の列とし、縦の2点を平均する。
+        float chromaU = (yuv00.y + yuv10.y) * 0.5f;
+        float chromaV = (yuv00.z + yuv10.z) * 0.5f;
         if (interlaced) {
             const float3 chroma = rgb_field_chroma<TypeIn, in_bit_depth, matrix>(pSrc, pSrc + sizeof(TypeIn), pSrc + 2 * sizeof(TypeIn),
                 srcPitch, srcPitch, srcPitch, (x * 2 + offsetX) * 3 * sizeof(TypeIn), y, dstHeight, offsetY);
@@ -1717,8 +1719,9 @@ __global__ void kernel_crop_rgb4_yv12(uint8_t *__restrict__ pDstY, uint8_t *__re
         float3 yuv10 = rgb4_2_yuv<TypeIn, in_bit_depth, matrix>(pSrc + (y * 2 + 1 + offsetY) * srcPitch + (x * 2 + 0 + offsetX) * 4 * sizeof(TypeIn));
         float3 yuv11 = rgb4_2_yuv<TypeIn, in_bit_depth, matrix>(pSrc + (y * 2 + 1 + offsetY) * srcPitch + (x * 2 + 1 + offsetX) * 4 * sizeof(TypeIn));
 
-        float chromaU = (yuv00.y + yuv01.y + yuv10.y + yuv11.y) * 0.25f;
-        float chromaV = (yuv00.z + yuv01.z + yuv10.z + yuv11.z) * 0.25f;
+        // 色差の位置はCPU版の444→420と同じ左の列とし、縦の2点を平均する。
+        float chromaU = (yuv00.y + yuv10.y) * 0.5f;
+        float chromaV = (yuv00.z + yuv10.z) * 0.5f;
         if (interlaced) {
             const float3 chroma = rgb_field_chroma<TypeIn, in_bit_depth, matrix>(pSrc, pSrc + sizeof(TypeIn), pSrc + 2 * sizeof(TypeIn),
                 srcPitch, srcPitch, srcPitch, (x * 2 + offsetX) * 4 * sizeof(TypeIn), y, dstHeight, offsetY);
@@ -1776,8 +1779,9 @@ __global__ void kernel_crop_rgb4_nv12(uint8_t *__restrict__ pDstY, uint8_t *__re
         float3 yuv10 = rgb4_2_yuv<TypeIn, in_bit_depth, matrix>(pSrc + (y * 2 + 1 + offsetY) * srcPitch + (x * 2 + 0 + offsetX) * 4 * sizeof(TypeIn));
         float3 yuv11 = rgb4_2_yuv<TypeIn, in_bit_depth, matrix>(pSrc + (y * 2 + 1 + offsetY) * srcPitch + (x * 2 + 1 + offsetX) * 4 * sizeof(TypeIn));
 
-        float chromaU = (yuv00.y + yuv01.y + yuv10.y + yuv11.y) * 0.25f;
-        float chromaV = (yuv00.z + yuv01.z + yuv10.z + yuv11.z) * 0.25f;
+        // 色差の位置はCPU版の444→420と同じ左の列とし、縦の2点を平均する。
+        float chromaU = (yuv00.y + yuv10.y) * 0.5f;
+        float chromaV = (yuv00.z + yuv10.z) * 0.5f;
         if (interlaced) {
             const float3 chroma = rgb_field_chroma<TypeIn, in_bit_depth, matrix>(pSrc, pSrc + sizeof(TypeIn), pSrc + 2 * sizeof(TypeIn),
                 srcPitch, srcPitch, srcPitch, (x * 2 + offsetX) * 4 * sizeof(TypeIn), y, dstHeight, offsetY);
@@ -1854,10 +1858,11 @@ __global__ void kernel_crop_rgb_yv12(uint8_t *__restrict__ pDstY, uint8_t *__res
         float3 yuv_x2_y1 = rgb_2_yuv<matrix>(make_float_rgb3<TypeIn, in_bit_depth>(r_x0123_y1.z, g_x0123_y1.z, b_x0123_y1.z));
         float3 yuv_x3_y1 = rgb_2_yuv<matrix>(make_float_rgb3<TypeIn, in_bit_depth>(r_x0123_y1.w, g_x0123_y1.w, b_x0123_y1.w));
 
-        float chromaU0 = (yuv_x0_y0.y + yuv_x1_y0.y + yuv_x0_y1.y + yuv_x1_y1.y) * 0.25f;
-        float chromaV0 = (yuv_x0_y0.z + yuv_x1_y0.z + yuv_x0_y1.z + yuv_x1_y1.z) * 0.25f;
-        float chromaU1 = (yuv_x2_y0.y + yuv_x3_y0.y + yuv_x2_y1.y + yuv_x3_y1.y) * 0.25f;
-        float chromaV1 = (yuv_x2_y0.z + yuv_x3_y0.z + yuv_x2_y1.z + yuv_x3_y1.z) * 0.25f;
+        // 色差の位置はCPU版の444→420と同じ左の列とし、縦の2点を平均する。
+        float chromaU0 = (yuv_x0_y0.y + yuv_x0_y1.y) * 0.5f;
+        float chromaV0 = (yuv_x0_y0.z + yuv_x0_y1.z) * 0.5f;
+        float chromaU1 = (yuv_x2_y0.y + yuv_x2_y1.y) * 0.5f;
+        float chromaV1 = (yuv_x2_y0.z + yuv_x2_y1.z) * 0.5f;
         if (interlaced) {
             const int xByte = (x * 4 + offsetX) * sizeof(TypeIn);
             const float3 chroma0 = rgb_field_chroma<TypeIn, in_bit_depth, matrix>(pSrcR, pSrcG, pSrcB,
@@ -2312,10 +2317,11 @@ __global__ void kernel_crop_rgb_nv12(uint8_t *__restrict__ pDstY, uint8_t *__res
         float3 yuv_x2_y1 = rgb_2_yuv<matrix>(make_float_rgb3<TypeIn, in_bit_depth>(r_x0123_y1.z, g_x0123_y1.z, b_x0123_y1.z));
         float3 yuv_x3_y1 = rgb_2_yuv<matrix>(make_float_rgb3<TypeIn, in_bit_depth>(r_x0123_y1.w, g_x0123_y1.w, b_x0123_y1.w));
 
-        float chromaU0 = (yuv_x0_y0.y + yuv_x1_y0.y + yuv_x0_y1.y + yuv_x1_y1.y) * 0.25f;
-        float chromaV0 = (yuv_x0_y0.z + yuv_x1_y0.z + yuv_x0_y1.z + yuv_x1_y1.z) * 0.25f;
-        float chromaU1 = (yuv_x2_y0.y + yuv_x3_y0.y + yuv_x2_y1.y + yuv_x3_y1.y) * 0.25f;
-        float chromaV1 = (yuv_x2_y0.z + yuv_x3_y0.z + yuv_x2_y1.z + yuv_x3_y1.z) * 0.25f;
+        // 色差の位置はCPU版の444→420と同じ左の列とし、縦の2点を平均する。
+        float chromaU0 = (yuv_x0_y0.y + yuv_x0_y1.y) * 0.5f;
+        float chromaV0 = (yuv_x0_y0.z + yuv_x0_y1.z) * 0.5f;
+        float chromaU1 = (yuv_x2_y0.y + yuv_x2_y1.y) * 0.5f;
+        float chromaV1 = (yuv_x2_y0.z + yuv_x2_y1.z) * 0.5f;
         if (interlaced) {
             const int xByte = (x * 4 + offsetX) * sizeof(TypeIn);
             const float3 chroma0 = rgb_field_chroma<TypeIn, in_bit_depth, matrix>(pSrcR, pSrcG, pSrcB,

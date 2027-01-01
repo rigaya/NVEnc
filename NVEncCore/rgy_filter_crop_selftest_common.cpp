@@ -317,7 +317,7 @@ static Result compareFrames(const HostFrame& expect, const HostFrame& actual, co
 // ---- 420⇔RGBの検査専用のCPU参照 ----
 // この組はconvert_cspに変換がないので、GPUの結果を確かめるためだけの参照をここに持つ。本番の変換には使わない。
 // 色差の補間/間引きはconvert_cspの420→444・444→420と同じ(crop後の範囲で端を複製、インタレはフィールド単位)。
-// ただしprogressiveのRGB→420は、GPUの実装に合わせて2x2の平均とする(444→420は左の列の縦2点平均)。
+// progressiveのRGB→420も、444→420と同じく左の列の縦2点平均とする。
 // 行列の係数は、GPU側の定数の誤りを検出できるよう、各規格のKr,Kbから標準の式で求める(GPU側の定数は写さない)。
 // 演算順はfloatの行ごとの積和とする。
 
@@ -531,11 +531,9 @@ static void convertReferenceRGBTo420(const HostFrame& input, HostFrame& output, 
                 const auto b = toYUV(cx * 2, second);
                 for (int i = 0; i < 2; i++) chroma[i] = (a[1 + i] * weight + b[1 + i] * (4.0f - weight)) * 0.25f;
             } else {
-                const auto p00 = toYUV(cx * 2 + 0, cy * 2 + 0);
-                const auto p01 = toYUV(cx * 2 + 1, cy * 2 + 0);
-                const auto p10 = toYUV(cx * 2 + 0, cy * 2 + 1);
-                const auto p11 = toYUV(cx * 2 + 1, cy * 2 + 1);
-                for (int i = 0; i < 2; i++) chroma[i] = (p00[1 + i] + p01[1 + i] + p10[1 + i] + p11[1 + i]) * 0.25f;
+                const auto top = toYUV(cx * 2, cy * 2 + 0);
+                const auto bottom = toYUV(cx * 2, cy * 2 + 1);
+                for (int i = 0; i < 2; i++) chroma[i] = (top[1 + i] + bottom[1 + i]) * 0.5f;
             }
             for (int i = 0; i < 2; i++) {
                 output.write(out[1 + i], cx, cy, (uint32_t)clampf(chroma[i] * range.cRange + range.cOffset + 0.5f, 0.0f, outMax));
