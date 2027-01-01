@@ -1085,13 +1085,14 @@ RGY_ERR NVEncFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFram
 RGY_ERR NVEncFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) {
     *pOutputFrameNum = 0;
     auto firstOutput = ppOutputFrames[0];
+    auto prm = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(m_param);
+    auto secondOutput = prm && prm->skipUnprocessedChromaCopy && firstOutput ? ppOutputFrames[1] : nullptr;
     ppOutputFrames[0] = nullptr;
     ppOutputFrames[1] = nullptr;
     if (pInputFrame == nullptr || pInputFrame->ptr[0] == nullptr) {
         return RGY_ERR_NONE;
     }
 
-    auto prm = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(m_param);
     if (!prm) {
         return RGY_ERR_INVALID_PARAM;
     }
@@ -1147,8 +1148,8 @@ RGY_ERR NVEncFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
             return err;
         }
         // RTGMCの輝度専用経路だけ、先頭フィールドを指定先へ直接生成する。
-        auto pOut = i == 0 && prm->skipUnprocessedChromaCopy && firstOutput
-            ? firstOutput : &m_frameBuf[i]->frame;
+        auto direct = i == 0 ? firstOutput : secondOutput;
+        auto pOut = prm->skipUnprocessedChromaCopy && direct ? direct : &m_frameBuf[i]->frame;
         err = prepareFieldReference(pInputFrame, i, pOut, frameMap, stream);
         if (err != RGY_ERR_NONE) {
             return err;

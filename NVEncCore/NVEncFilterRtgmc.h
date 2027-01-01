@@ -284,6 +284,7 @@ protected:
     std::vector<RtgmcSourceCacheFrame> m_sourceCache;
     std::shared_ptr<NVRtgmcSharedFramePool> m_sharedFramePool;
     std::shared_ptr<NVRtgmcSharedFramePool> m_ediSideDataFramePool;
+    std::shared_ptr<CUFrameBuf> m_ediDirectNextBuf;
     std::unique_ptr<CUFrameBuf> m_borderFrame;
     std::unique_ptr<NVEncFilterRtgmcPrimitive> m_noiseDiffFilter;
     std::deque<RtgmcPendingFrameRef> m_pendingNoiseRefs;

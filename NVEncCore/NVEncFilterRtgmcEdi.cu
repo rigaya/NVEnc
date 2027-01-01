@@ -841,7 +841,8 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, cons
     const FrameKey sourceKey(pNnediSourceFrame);
     const bool first = FrameKey(pNnediSourceFrame).matchesFrameIdentity(pBobInputFrame);
     if (!state.cacheValid || !state.cachedKey.matches(pNnediSourceFrame) || (first && !state.cachedFrames[0])) {
-        RGYFrameInfo *nnediOut[2] = { first && !state.outputCsp ? direct : nullptr, nullptr };
+        RGYFrameInfo *nnediOut[2] = { first && !state.outputCsp ? direct : nullptr,
+            first && !chroma && !state.outputCsp && direct ? m_nextDirectOutput : nullptr };
         int nnediOutNum = 0;
         auto sts = state.filter->filter(const_cast<RGYFrameInfo *>(pNnediSourceFrame), nnediOut, &nnediOutNum, stream);
         if (sts != RGY_ERR_NONE) {
@@ -891,7 +892,11 @@ RGY_ERR NVEncFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, cons
         return RGY_ERR_INVALID_CALL;
     }
     // 呼び出し側の画像は次回まで保持しない。
-    if (selected == direct) state.cachedFrames[0] = nullptr;
+    if (selected == direct) {
+        for (auto& cached : state.cachedFrames) {
+            if (cached == selected) cached = nullptr;
+        }
+    }
     if (ppSelectedFrame) {
         *ppSelectedFrame = selected;
     }

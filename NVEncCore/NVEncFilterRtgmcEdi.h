@@ -55,7 +55,14 @@ protected:
     virtual void close() override;
 public:
     virtual void resetTemporalState() override;
+    void setNextDirectOutput(RGYFrameInfo *frame) { m_nextDirectOutput = frame; }
+    bool consumeNextDirectOutput() {
+        const bool used = m_nextDirectOutput && m_nnediStates[0].cachedFrames[1] == m_nextDirectOutput;
+        m_nextDirectOutput = nullptr;
+        return used;
+    }
 protected:
+    RGYFrameInfo *m_nextDirectOutput = nullptr;
 
     class FrameSource {
     public:

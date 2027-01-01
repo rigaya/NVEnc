@@ -2476,15 +2476,35 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
         && (storePending || *pOutputFrameNum < RGY_RTGMC_MAX_OUT_FRAMES);
     auto directOutput = canWriteDirect ? getOutputFrame(m_outputBufferIndex) : nullptr;
     if (canWriteDirect && !directOutput) return RGY_ERR_MEMORY_ALLOC;
-    std::shared_ptr<CUFrameBuf> ediDirectBuf;
+    std::shared_ptr<CUFrameBuf> ediDirectBuf, ediNext;
+    NVEncFilterRtgmcEdi *edi = nullptr;
     if (filterIdx == RTGMC_FILTER_EDI && pInputFrame && pInputFrame->ptr[0] && m_ediSideDataFramePool) {
-        ediDirectBuf = m_ediSideDataFramePool->acquire(pInputFrame);
+        if (prm && prm->rtgmc.edi.mode == VppRtgmcEdiMode::NNEDI3) {
+            edi = dynamic_cast<NVEncFilterRtgmcEdi *>(m_filters[filterIdx].get());
+        }
+        if (edi && m_ediDirectNextBuf && !cmpFrameInfoCspResolution(&m_ediDirectNextBuf->frame, pInputFrame)
+            && m_ediDirectNextBuf->frame.inputFrameId == pInputFrame->inputFrameId
+            && m_ediDirectNextBuf->frame.timestamp == pInputFrame->timestamp) {
+            // 2フィールド目のYと時刻は前回のNNEDI3が書き込み済み。
+            ediDirectBuf = std::move(m_ediDirectNextBuf);
+            ediDirectBuf->frame.dataList.clear();
+        } else {
+            m_ediDirectNextBuf.reset();
+            ediDirectBuf = m_ediSideDataFramePool->acquire(pInputFrame);
+            if (edi && ediDirectBuf) {
+                ediNext = m_ediSideDataFramePool->acquire(pInputFrame);
+                if (ediNext) edi->setNextDirectOutput(&ediNext->frame);
+            }
+        }
     }
     int childOutFrameNum = 0;
     RGYFrameInfo *childOutFrames[RGY_RTGMC_MAX_OUT_FRAMES] = { 0 };
     childOutFrames[0] = directOutput ? directOutput : (ediDirectBuf ? &ediDirectBuf->frame : nullptr);
     RGYCudaEvent childEvent;
     auto sts = runNestedFilter(filterIdx, pInputFrame, childOutFrames, &childOutFrameNum, stream, wait_events, &childEvent);
+    if (ediNext && edi->consumeNextDirectOutput()) {
+        m_ediDirectNextBuf = std::move(ediNext);
+    }
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
@@ -2917,6 +2937,7 @@ void NVEncFilterRtgmc::resetTemporalState() {
     m_pendingNoiseRefs.clear();
     m_pendingOutputFrames.clear();
     m_pendingSourceMatchFrameProps.clear();
+    m_ediDirectNextBuf.reset();
     if (m_ediSideDataFramePool) {
         const auto prm = std::dynamic_pointer_cast<NVEncFilterParamRtgmc>(m_param);
         if (prm && prm->ediPoolResetRetainFrames > 0) {
@@ -2971,6 +2992,7 @@ void NVEncFilterRtgmc::close() {
     if (m_sharedFramePool) {
         m_sharedFramePool->clear();
     }
+    m_ediDirectNextBuf.reset();
     if (m_ediSideDataFramePool) {
         m_ediSideDataFramePool->clear();
     }
