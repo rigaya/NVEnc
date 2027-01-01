@@ -8,8 +8,8 @@
 - Fix correction direction and scene-change detection of [--vpp-stab](./NVEncC_Options.en.md#--vpp-stab-param1value1param2value2), and process from motion estimation to correction on the GPU. ( QSVEnc#357 )
 - Round CUDA output to the specified bit depth, and align luma and chroma rounding in P010 raw output. ( QSVEnc#358 )
 - Synchronize the output header and error state between threads, and reflect mux failures during shutdown in the exit code. ( QSVEnc#360 )
-- Fix audio or subtitles being dropped on short videos when the output thread is delayed. ( QSVEnc#360 )
-- Support multiple HEVC SEI messages, temporal layers, and AV1 HDR10+ version 0 in [--dhdr10-info copy](./NVEncC_Options.en.md#--dhdr10-info-copy-hevc-av1). ( QSVEnc#353 )
+- Fix audio or subtitles being dropped on short videos when the output thread is delayed. ( QSVEnc#360 ) by @teaching-droid
+- Support multiple HEVC SEI messages, temporal layers, and AV1 HDR10+ version 0 in [--dhdr10-info copy](./NVEncC_Options.en.md#--dhdr10-info-copy-hevc-av1). ( QSVEnc#353 ) by @teaching-droid
 - Fix HDR10+ metadata being lost or shifted during denoise, deinterlace, [--vpp-ivtc](./NVEncC_Options.en.md#--vpp-ivtc-param1value1param2value2), and frame decimation with [--dhdr10-info copy](./NVEncC_Options.en.md#--dhdr10-info-copy-hevc-av1). ( QSVEnc#352 )
 - Keep NV12 and P010 UV pitch for [--raw](./NVEncC_Options.en.md#--raw) and shared-memory input.
 - Fix row-end handling and rounding in color conversion, and add scalar/AVX512BW conversion and `--check-csp`. ( QSVEnc#351 )
