@@ -4599,47 +4599,38 @@ __device__ __forceinline__ void degrainDegrainOverlapPlaneRampFixedU8x4(
     if (usePrevX && usePrevY && !planEqual(sPlan[3], p0)) allSame = false;
 
     const uint32_t src = degrainLoadFourU8(cur + y * pitch + x);
-    int srcSample[4];
-    #pragma unroll
-    for (int px = 0; px < 4; ++px) {
-        srcSample[px] = (int)((src >> (px * 8)) & 0xffu);
-    }
-
-    auto evalBlock = [&](const DegrainRampBlockPlan &bp, int outSample[4]) {
-        float value[4];
+    // 元画素と参照画素を4画素単位で保持し、積和演算の直前に展開する。
+    const auto pixel = [](uint32_t word, int i) { return (int)((word >> (8 * i)) & 255u); };
+    const auto loadRef = [&](const DegrainRampBlockPlan& bp, int dir) {
+        const auto *ref = dir == 0 ? refBackward : refForward;
+        const int refX = x + bp.dx[dir];
+        const int refY = degrainMirrorCoord(y + bp.dy[dir], height);
+        const auto *row = ref + refY * pitch;
+        if (refX >= 0 && refX <= width - 4) return degrainLoadFourU8(row + refX);
+        uint32_t word = 0;
         #pragma unroll
-        for (int px = 0; px < 4; ++px) {
-            value[px] = (float)srcSample[px] * bp.srcW;
+        for (int i = 0; i < 4; i++) {
+            word |= (uint32_t)row[degrainMirrorCoord(refX + i, width)] << (8 * i);
         }
+        return word;
+    };
+    const auto evalBlock = [&](const DegrainRampBlockPlan& bp) {
+        const auto r0 = bp.refW[0] > 0.0f ? loadRef(bp, 0) : 0u;
+        const auto r1 = bp.refW[1] > 0.0f ? loadRef(bp, 1) : 0u;
+        uint32_t word = 0;
         #pragma unroll
-        for (int refDirection = 0; refDirection < refs; ++refDirection) {
-            const float refWeight = bp.refW[refDirection];
-            if (refWeight <= 0.0f) continue;
-            const auto *ref = refDirection == 0 ? refBackward : refForward;
-            const int refX = x + bp.dx[refDirection];
-            const int refY = degrainMirrorCoord(y + bp.dy[refDirection], height);
-            const auto *refRow = ref + refY * pitch;
-            const bool rowInBounds = refX >= 0 && refX <= width - 4;
-            #pragma unroll
-            for (int px = 0; px < 4; ++px) {
-                const int sampleX = rowInBounds ? refX + px : degrainMirrorCoord(refX + px, width);
-                value[px] = __fmaf_rn((float)refRow[sampleX], refWeight, value[px]);
-            }
+        for (int i = 0; i < 4; ++i) {
+            float v = (float)pixel(src, i) * bp.srcW;
+            if (bp.refW[0] > 0.0f) v = __fmaf_rn((float)pixel(r0, i), bp.refW[0], v);
+            if (bp.refW[1] > 0.0f) v = __fmaf_rn((float)pixel(r1, i), bp.refW[1], v);
+            word |= (uint32_t)degrainClampPixel<uint8_t>(degrainRoundFloatToInt(v)) << (8 * i);
         }
-        #pragma unroll
-        for (int px = 0; px < 4; ++px) {
-            outSample[px] = degrainClampPixel<uint8_t>(degrainRoundFloatToInt(value[px]));
-        }
+        return word;
     };
 
     uint32_t packed = 0;
     if (allSame) {
-        int outSample[4];
-        evalBlock(p0, outSample);
-        #pragma unroll
-        for (int px = 0; px < 4; ++px) {
-            packed |= (uint32_t)outSample[px] << (px * 8);
-        }
+        packed = evalBlock(p0);
     } else {
         const int localX = (int)threadIdx.x * 4;
         const int localY = (int)threadIdx.y;
@@ -4654,18 +4645,17 @@ __device__ __forceinline__ void degrainDegrainOverlapPlaneRampFixedU8x4(
         for (int by = 0; by < cntY; ++by) {
             const float wy = by == 0 ? 1.0f - wyPrev : wyPrev;
             for (int bx = 0; bx < cntX; ++bx) {
-                int blkSample[4];
-                evalBlock(sPlan[by * 2 + bx], blkSample);
+                const auto blkSample = evalBlock(sPlan[by * 2 + bx]);
                 #pragma unroll
                 for (int px = 0; px < 4; ++px) {
                     const float wx = bx == 0 ? 1.0f - wxPrev[px] : wxPrev[px];
-                    degrainAccumulateWeightedSampleFp32(&sampleSum[px], &weightSum[px], blkSample[px], wx * wy);
+                    degrainAccumulateWeightedSampleFp32(&sampleSum[px], &weightSum[px], pixel(blkSample, px), wx * wy);
                 }
             }
         }
         #pragma unroll
         for (int px = 0; px < 4; ++px) {
-            const int result = degrainFinalizeWeightedSampleFp32(sampleSum[px], weightSum[px], srcSample[px]);
+            const int result = degrainFinalizeWeightedSampleFp32(sampleSum[px], weightSum[px], pixel(src, px));
             packed |= (uint32_t)degrainClampPixel<uint8_t>(result) << (px * 8);
         }
     }
