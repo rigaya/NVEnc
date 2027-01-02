@@ -236,9 +236,11 @@ RGY_ERR NVEncFilterRifeOV::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<
     }
     if (m_fpsConv) {
         m_prevYuv = std::make_unique<CUFrameBuf>(prm->frameOut);
-        if (!m_prevYuv || !m_prevYuv->frame.ptr[0]) {
-            AddMessage(RGY_LOG_ERROR, _T("rife-ov: failed to allocate the previous frame.\n"));
-            return RGY_ERR_MEMORY_ALLOC;
+        m_prevYuv->releasePtr();
+        err = m_prevYuv->alloc();
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("rife-ov: failed to allocate the previous frame: %s.\n"), get_err_mes(err));
+            return err;
         }
     }
     for (int i = 0; i < RGY_CSP_PLANES[m_frameBuf[0]->frame.csp]; i++) {
